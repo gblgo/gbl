@@ -50,8 +50,13 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
+      - name: Build all packages
+        run: go build ./...
+
+      - name: Run shuffled repeated tests
+        run: go test ./... -shuffle=on -count=2 -timeout=10m
+
       - name: Run tests with trimpath
-        if: matrix.os == 'ubuntu-latest'
         run: go test ./... -trimpath -count=1 -timeout=10m
 
       - name: Run tests with race
@@ -78,10 +83,19 @@ jobs:
 
       - name: Enforce coverage target
         run: |
-          go tool cover -func=coverage-${{ matrix.os }}.out | awk '
-            $1 == "total:" { found = 1; if ($3 != "100.0%") exit 1 }
-            END { if (!found) exit 1 }
-          '
+          awk '
+            /^mode:/ { next }
+            {
+              location = $1
+              sub(/^.*:/, "", location)
+              split(location, span, ",")
+              split(span[2], statements, ".")
+              total += statements[1]
+              if ($3 > 0) covered += statements[1]
+              found = 1
+            }
+            END { if (!found || covered != total) exit 1 }
+          ' coverage-${{ matrix.os }}.out
 
       - name: Upload coverage artifact
         if: always()

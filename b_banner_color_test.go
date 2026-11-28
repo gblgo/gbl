@@ -45,13 +45,8 @@ func (l *bannerTestLogger) Error(msg string, kv ...any) {
 	l.records = append(l.records, bannerTestRecord{level: "ERROR", msg: msg, kv: append([]any(nil), kv...)})
 }
 
-type bannerTestBannerLogger struct {
-	*bannerTestLogger
-	blocks []string
-}
-
-func (l *bannerTestBannerLogger) Banner(block string) {
-	l.blocks = append(l.blocks, block)
+func (l *bannerTestLogger) Print(msg string, kv ...any) {
+	l.records = append(l.records, bannerTestRecord{level: "PRINT", msg: msg, kv: append([]any(nil), kv...)})
 }
 
 type bannerTestErrorWriter struct{ err error }
@@ -232,56 +227,39 @@ func TestYesNo(t *testing.T) {
 	}
 }
 
-func TestPrintBannerPrefersBannerLogger(t *testing.T) {
+func TestPrintBannerUsesPrint(t *testing.T) {
 	e := newEngine()
 	defer e.cancelStreams()
-	logger := &bannerTestBannerLogger{bannerTestLogger: &bannerTestLogger{}}
+	logger := &bannerTestLogger{}
 	logTestStoreLogger(e, logger)
 	cfg := defaultConfig()
 	addr := bannerTestAddr(":9801")
 	block := e.renderBanner(cfg, addr)
 
 	e.printBanner(cfg, addr)
-	if len(logger.blocks) != 1 || logger.blocks[0] != block {
-		t.Fatalf("Banner calls = %#v, want one exact block", logger.blocks)
-	}
 	if len(logger.records) != 1 {
-		t.Fatalf("Info calls = %#v, want only the startup success record", logger.records)
+		t.Fatalf("Print calls = %#v, want one banner record", logger.records)
 	}
-	record := logger.records[0]
-	if record.level != "INFO" || record.msg != startupSuccessMessage || len(record.kv) != 0 {
-		t.Fatalf("startup success record = %#v", record)
+	if logger.records[0].level != "PRINT" || logger.records[0].msg != block || len(logger.records[0].kv) != 0 {
+		t.Fatalf("banner record = %#v", logger.records[0])
 	}
-}
-
-func TestPrintBannerFallsBackToSingleInfoRecord(t *testing.T) {
-	e := newEngine()
-	defer e.cancelStreams()
-	logger := &bannerTestLogger{}
-	logTestStoreLogger(e, logger)
-	cfg := defaultConfig()
-	addr := bannerTestAddr("127.0.0.1:9801")
-	block := e.renderBanner(cfg, addr)
-
-	e.printBanner(cfg, addr)
+	e.logStartupSuccess()
 	if len(logger.records) != 2 {
-		t.Fatalf("Info calls = %#v, want banner and startup success", logger.records)
-	}
-	if logger.records[0].level != "INFO" || logger.records[0].msg != block || len(logger.records[0].kv) != 0 {
-		t.Fatalf("banner fallback record = %#v", logger.records[0])
+		t.Fatalf("log calls = %#v, want banner and startup success", logger.records)
 	}
 	if logger.records[1].level != "INFO" || logger.records[1].msg != startupSuccessMessage {
 		t.Fatalf("startup success record = %#v", logger.records[1])
 	}
 }
 
-func TestStdLoggerBannerBypassesTimestamp(t *testing.T) {
+func TestStdLoggerPrintBypassesTimestamp(t *testing.T) {
 	var out bytes.Buffer
-	logger := stdLogger{l: log.New(&out, "", log.LstdFlags)}
-	block := "art\n  version     v1.0.0"
-	logger.Banner(block)
-	if got, want := out.String(), "\n"+block+"\n"; got != want {
-		t.Fatalf("Banner output = %q, want verbatim %q", got, want)
+	logger := stdLogger{l: log.New(&out, "", log.LstdFlags), raw: &out}
+	block := "art\n  version     v1.0.0\n"
+	logger.Print(block)
+	logger.Print("line")
+	if got, want := out.String(), block+"line\n"; got != want {
+		t.Fatalf("Print output = %q, want verbatim %q", got, want)
 	}
 }
 
