@@ -163,6 +163,7 @@ type routeHandler struct {
 // no marker in the middle ("a:b", "a{b"), no empty name (":", "{}"), and braces
 // must be paired. Variable names must be non-keyword Go identifiers and unique
 // within the path, because one params map key cannot represent two positions.
+// Paths exceeding maxRoutePathSegments are rejected before full allocation.
 // Any violation aborts startup; the reason is logged through the engine before
 // the panic, so a bad registration stays explainable after deploy. In the error
 // texts `***` stands for any offending characters.
@@ -172,15 +173,14 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 		e.failStartup("when registering a route, the path cannot be empty")
 	}
 
-	parts := strings.Split(path, slash)
+	parts, ok := splitPathIntoLimited(nil, path)
+	if !ok {
+		e.failStartup(fmt.Sprintf("when registering a route, the path cannot exceed %d segments", maxRoutePathSegments))
+	}
 	segmentMetas := make([]segmentMeta, 0, len(parts))
-	segments := make([]string, 0, len(parts))
 	var paramNames map[string]struct{}
 
 	for _, part := range parts {
-		if part == empty {
-			continue
-		}
 		meta := segmentMeta{segment: part}
 		switch {
 		case strings.Contains(part, colon):
@@ -220,14 +220,13 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 		}
 
 		segmentMetas = append(segmentMetas, meta)
-		segments = append(segments, part)
 	}
 
 	if len(segmentMetas) == 0 {
 		e.failStartup("when registering a route, the path cannot be empty or '/'")
 	}
 
-	return segmentMetas, slash + strings.Join(segments, slash)
+	return segmentMetas, slash + strings.Join(parts, slash)
 }
 
 // Name signals from runtime.FuncForPC that identify an unsupported handler
@@ -405,6 +404,11 @@ func (e *engine) generateRoute() {
 			} else {
 				handler.paramNames = normalizeParamNames(nil, t.NumIn())
 			}
+			if index, missing := handler.plan.missingParamName(handler.paramNames); missing {
+				e.failStartup(fmt.Sprintf("gbl: handler for %s %s has no usable name for parameter %d; "+
+					"name every business and file parameter or bind through a single self-describing struct",
+					methodName, meta.path, index))
+			}
 			handler.plan.prepareKeys(handler.paramNames)
 		}
 
@@ -529,30 +533,11 @@ func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string)
 	return entry.names, true, empty
 }
 
-// normalizeParamNames pads names to exactly count entries, one per parameter.
-//
-// Position-aware recovery preserves unnamed inputs as empty slots; callers that
-// have no positional information may still supply a short or empty list. Every
-// gap gets a positional placeholder ("arg0", "arg1", ...), keeping binding
-// deterministic and avoiding a later index-out-of-range panic. The placeholder
-// is an ordinary string, so a request key literally named "arg0" could still
-// match it; name your parameters to avoid that.
+// normalizeParamNames copies recovered names to exactly count entries without
+// inventing placeholders. Missing names remain empty so route generation can
+// reject name-based binding instead of guessing.
 func normalizeParamNames(names []string, count int) []string {
 	normalized := make([]string, count)
-
-	for i := range normalized {
-		if i < len(names) {
-			normalized[i] = names[i]
-		}
-		if normalized[i] == empty {
-			normalized[i] = unnamedParamName(i)
-		}
-	}
-
+	copy(normalized, names)
 	return normalized
-}
-
-// unnamedParamName is the placeholder for a parameter DWARF did not name.
-func unnamedParamName(index int) string {
-	return "arg" + strconv.Itoa(index)
 }

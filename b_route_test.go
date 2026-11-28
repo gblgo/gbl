@@ -19,34 +19,11 @@ import (
 	"testing"
 )
 
-type routeTestDiscardLogger struct{}
-
-func (routeTestDiscardLogger) Info(string, ...any)  {}
-func (routeTestDiscardLogger) Warn(string, ...any)  {}
-func (routeTestDiscardLogger) Error(string, ...any) {}
-
 func routeTestNewEngine(t *testing.T) *engine {
 	t.Helper()
-	e := newEngine()
-	logTestStoreLogger(e, routeTestDiscardLogger{})
-	t.Cleanup(e.cancelStreams)
-	t.Cleanup(e.hijacks.closeAll)
+	e := testNewEngine(t)
+	logTestStoreLogger(e, testDiscardLogger{})
 	return e
-}
-
-func routeTestCapturePanic(fn func()) (recovered any) {
-	defer func() { recovered = recover() }()
-	fn()
-	return nil
-}
-
-func routeTestRequirePanic(t *testing.T, fn func()) any {
-	t.Helper()
-	value := routeTestCapturePanic(fn)
-	if value == nil {
-		t.Fatal("expected a panic")
-	}
-	return value
 }
 
 func routeTestServe(e *engine, method, target string) *httptest.ResponseRecorder {
@@ -140,9 +117,9 @@ func TestRouteServeHTTPNormalizesPathBeforeMiddleware(t *testing.T) {
 	e := routeTestNewEngine(t)
 	var middlewarePath, handlerPath, requestURI, rawPath string
 	e.use(func(c *Context) {
-		middlewarePath = c.Request.URL.Path
-		requestURI = c.Request.RequestURI
-		rawPath = c.Request.URL.RawPath
+		middlewarePath = c.Path()
+		requestURI = c.RequestURI()
+		rawPath = c.request.URL.RawPath
 		c.Next()
 	})
 	e.register(methodGet, "/users/:id", func(id string) string {
@@ -301,7 +278,7 @@ func TestRouteDealPathRejectsMalformedSegments(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
-			routeTestRequirePanic(t, func() { e.dealPath(tt.path) })
+			testRequirePanic(t, func() { e.dealPath(tt.path) })
 		})
 	}
 }
@@ -431,7 +408,7 @@ func TestRouteConflicts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			tt.setup(e)
-			routeTestRequirePanic(t, e.generateRoute)
+			testRequirePanic(t, e.generateRoute)
 		})
 	}
 }
@@ -441,7 +418,7 @@ func TestRouteDuplicatePathParameterNamesRejected(t *testing.T) {
 	e.register(methodGet, "/users/{id}/posts/{id}", routeTestEchoID)
 	// One map key cannot represent two distinct path positions. Startup must
 	// reject the pattern instead of silently binding both arguments to the last.
-	routeTestRequirePanic(t, e.generateRoute)
+	testRequirePanic(t, e.generateRoute)
 }
 
 func TestRouteCompatibleAndCrossMethodRegistrations(t *testing.T) {
@@ -505,6 +482,23 @@ func TestRouteHEADFallbackAndExplicitOverride(t *testing.T) {
 			t.Fatalf("explicit HEAD = (%d, %q), want (200, explicit-head)", recorder.Code, recorder.Body.String())
 		}
 	})
+}
+
+func TestRouteExplicitHeadPrecedesGetFallback(t *testing.T) {
+	e := routeTestNewEngine(t)
+	e.register(methodGet, "/users/me", func() string { return "get-static" })
+	e.register(methodHead, "/users/{id}", func(id string) string { return "head-dynamic:" + id })
+	e.register(methodGet, "/fallback/{id}", func(id string) string { return "get-fallback:" + id })
+	e.generateRoute()
+
+	recorder := routeTestServe(e, http.MethodHead, "/users/me")
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "head-dynamic:me" {
+		t.Fatalf("explicit HEAD dynamic route = (%d, %q), want (200, head-dynamic:me)", recorder.Code, recorder.Body.String())
+	}
+	recorder = routeTestServe(e, http.MethodHead, "/fallback/42")
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "get-fallback:42" {
+		t.Fatalf("GET fallback = (%d, %q), want (200, get-fallback:42)", recorder.Code, recorder.Body.String())
+	}
 }
 
 func TestRouteAutomaticOptionsAndAllow(t *testing.T) {
@@ -868,6 +862,31 @@ func TestRouteSourceParamNameDefensiveBranches(t *testing.T) {
 	}
 }
 
+func TestPathParamsPoolDropsLargeMaps(t *testing.T) {
+	large := make(map[string]string, maxPooledPathParams+1)
+	for i := range maxPooledPathParams + 1 {
+		large[strconv.Itoa(i)] = "value"
+	}
+	releasePathParams(large)
+	if len(large) != maxPooledPathParams+1 {
+		t.Fatal("large path parameter map was cleared and pooled")
+	}
+	small := map[string]string{"id": "42"}
+	releasePathParams(small)
+	if len(small) != 0 {
+		t.Fatal("small path parameter map was not cleared before pooling")
+	}
+}
+
+func TestRouteRegistrationRejectsTooManySegments(t *testing.T) {
+	e := routeTestNewEngine(t)
+	path := "/" + strings.Repeat("a/", maxRoutePathSegments) + "a"
+	panicValue := testRequirePanic(t, func() { e.dealPath(path) })
+	if !strings.Contains(fmt.Sprint(panicValue), "cannot exceed 1024 segments") {
+		t.Fatalf("deep route registration panic = %v", panicValue)
+	}
+}
+
 func TestRouteDynamicMatchRejectsTooManySegments(t *testing.T) {
 	e := routeTestNewEngine(t)
 	e.register(methodGet, "/root/:id", func() string { return "ok" })
@@ -917,10 +936,10 @@ func TestRouteNormalizeParamNames(t *testing.T) {
 		want  []string
 	}{
 		{"exact", []string{"id", "count"}, 2, []string{"id", "count"}},
-		{"padding", []string{"id"}, 3, []string{"id", "arg1", "arg2"}},
-		{"empty slot", []string{"id", "", "count"}, 3, []string{"id", "arg1", "count"}},
+		{"padding", []string{"id"}, 3, []string{"id", "", ""}},
+		{"empty slot", []string{"id", "", "count"}, 3, []string{"id", "", "count"}},
 		{"truncation", []string{"a", "b", "c"}, 2, []string{"a", "b"}},
-		{"all unnamed", nil, 2, []string{"arg0", "arg1"}},
+		{"all unnamed", nil, 2, []string{"", ""}},
 		{"zero", nil, 0, []string{}},
 	}
 	for _, tt := range tests {
@@ -930,6 +949,35 @@ func TestRouteNormalizeParamNames(t *testing.T) {
 				t.Fatalf("normalizeParamNames(%v, %d) = %v, want %v", tt.names, tt.count, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRouteRejectsMissingBusinessParameterName(t *testing.T) {
+	for _, name := range []string{"", "_"} {
+		t.Run("name="+name, func(t *testing.T) {
+			e := routeTestNewEngine(t)
+			e.paramNameResolver = func(reflect.Value) ([]string, bool, string) {
+				return []string{name}, true, empty
+			}
+			e.register(methodGet, "/strict", func(id int) string { return "" })
+			panicValue := testRequirePanic(t, e.generateRoute)
+			if !strings.Contains(fmt.Sprint(panicValue), "has no usable name for parameter 0") {
+				t.Fatalf("missing-name startup panic = %v", panicValue)
+			}
+		})
+	}
+}
+
+func TestRouteAllowsSingleSelfDescribingStructWithoutName(t *testing.T) {
+	type payload struct {
+		Name string
+	}
+	e := routeTestNewEngine(t)
+	e.register(methodGet, "/struct", func(payload) string { return "ok" })
+	e.generateRoute()
+	recorder := routeTestServe(e, http.MethodGet, "/struct?name=value")
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "ok" {
+		t.Fatalf("self-describing struct response = (%d, %q)", recorder.Code, recorder.Body.String())
 	}
 }
 
@@ -1064,9 +1112,9 @@ func routeTestSourceClosure() func(string) string {
 //go:noinline
 func routeTestDWARFNamed(id string, count int) string { return id }
 
-func routeTestRequirePanicMessage(t *testing.T, want string, fn func()) any {
+func testRequirePanicMessage(t *testing.T, want string, fn func()) any {
 	t.Helper()
-	panicValue := routeTestRequirePanic(t, fn)
+	panicValue := testRequirePanic(t, fn)
 	if message := fmt.Sprint(panicValue); !strings.Contains(message, want) {
 		t.Fatalf("panic = %v, want substring %q", panicValue, want)
 	}
@@ -1160,7 +1208,7 @@ func TestRouteGenerationRejectsInvalidHandlers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			e.register(methodGet, "/invalid", tt.fn)
-			routeTestRequirePanicMessage(t, tt.want, e.generateRoute)
+			testRequirePanicMessage(t, tt.want, e.generateRoute)
 			if e.routeMetaSlice == nil {
 				t.Fatal("invalid handler cleared the registration queue")
 			}
@@ -1178,7 +1226,7 @@ func TestRouteGenerationRejectsExplosiveFormPointerTree(t *testing.T) {
 	}
 	e := routeTestNewEngine(t)
 	e.register(methodGet, "/wide", routeTestHandlerForParameterType(typ))
-	panicValue := routeTestRequirePanicMessage(t, "invalid handler parameter type", e.generateRoute)
+	panicValue := testRequirePanicMessage(t, "invalid handler parameter type", e.generateRoute)
 	if message := fmt.Sprint(panicValue); !strings.Contains(message, "form pointer expansion") {
 		t.Fatalf("startup panic = %v, want pointer expansion rejection", panicValue)
 	}
@@ -1217,7 +1265,7 @@ func TestRouteGenerationRejectsAmbiguousStructFields(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			e.register(methodGet, "/ambiguous", routeTestHandlerForParameterType(tt.typ))
-			panicValue := routeTestRequirePanicMessage(t, "invalid handler parameter type", e.generateRoute)
+			panicValue := testRequirePanicMessage(t, "invalid handler parameter type", e.generateRoute)
 			message := fmt.Sprint(panicValue)
 			for _, want := range append([]string{"GET", "/ambiguous"}, tt.want...) {
 				if !strings.Contains(message, want) {
@@ -1285,7 +1333,7 @@ func TestRouteGenerationRejectsUnsupportedWritersAndSSE(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			e.register(tt.method, "/invalid", tt.fn)
-			routeTestRequirePanicMessage(t, tt.want, e.generateRoute)
+			testRequirePanicMessage(t, tt.want, e.generateRoute)
 		})
 	}
 }
@@ -1399,7 +1447,7 @@ func TestRouteGenerationRejectsUnreliableParameterNames(t *testing.T) {
 			e.paramNameResolver = e.lookupParamNamesDWARF
 			tt.setup(t, e, tt.fn)
 			e.register(methodGet, "/names/:id", tt.fn)
-			routeTestRequirePanicMessage(t, tt.want, e.generateRoute)
+			testRequirePanicMessage(t, tt.want, e.generateRoute)
 		})
 	}
 }

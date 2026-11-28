@@ -300,7 +300,8 @@ func splitPathIntoLimited(dst []string, path string) ([]string, bool) {
 }
 
 // matchRequestNode preserves the exact-static fast path while ensuring every
-// path that reaches middleware has already been normalized.
+// path that reaches middleware has already been normalized. HEAD first matches
+// its own static and dynamic routes; only a complete HEAD miss falls back to GET.
 func (e *engine) matchRequestNode(method httpMethod, r *http.Request,
 	params map[string]string) (*routeHandler, map[string]string, error) {
 	if hasEncodedPathSlash(r.URL.RawPath) {
@@ -310,15 +311,13 @@ func (e *engine) matchRequestNode(method httpMethod, r *http.Request,
 	if handler, ok := e.staticRoutes[method][path]; ok {
 		return handler, params, nil
 	}
-	if method == methodHead {
-		if handler, ok := e.staticRoutes[methodGet][path]; ok {
-			return handler, params, nil
-		}
-	}
 	if err := normalizeRequestPath(r); err != nil {
 		return nil, params, err
 	}
 	handler, params := e.matchNode(method, r.URL.Path, params)
+	if handler == nil && method == methodHead {
+		handler, params = e.matchNode(methodGet, r.URL.Path, params)
+	}
 	return handler, params, nil
 }
 

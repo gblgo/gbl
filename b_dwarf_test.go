@@ -449,6 +449,24 @@ func TestMachoCPUForArch(t *testing.T) {
 	}
 }
 
+func TestSelectMachOArchPrefersOrdinarySlice(t *testing.T) {
+	variant := macho.FatArch{FatArchHeader: macho.FatArchHeader{Cpu: macho.CpuArm64, SubCpu: 1}}
+	ordinary := macho.FatArch{FatArchHeader: macho.FatArchHeader{Cpu: macho.CpuArm64}}
+	arches := []macho.FatArch{variant, ordinary}
+	selected, ok := selectMachOArchIndex(arches, macho.CpuArm64)
+	if !ok || arches[selected].SubCpu != 0 {
+		t.Fatalf("selected Mach-O slice = (%+v, %t), want ordinary arm64", arches[selected], ok)
+	}
+	arches = []macho.FatArch{variant}
+	selected, ok = selectMachOArchIndex(arches, macho.CpuArm64)
+	if !ok || arches[selected].SubCpu != 1 {
+		t.Fatalf("fallback Mach-O slice = (%+v, %t), want variant arm64", arches[selected], ok)
+	}
+	if _, ok := selectMachOArchIndex([]macho.FatArch{ordinary}, macho.CpuAmd64); ok {
+		t.Fatal("Mach-O selection ignored missing CPU")
+	}
+}
+
 func TestOpenMachOForArchRejectsUnsupportedAndMissingSlices(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "amd64.macho")
 	if err := os.WriteFile(path, dwarfTestFatMachO(t, []macho.Cpu{macho.CpuAmd64}), 0o600); err != nil {

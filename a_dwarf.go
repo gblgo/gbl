@@ -324,13 +324,27 @@ func openMachOForArch(path, arch string) (dwarfFile, error) {
 		_ = fat.Close()
 		return nil, fmt.Errorf("gbl: unsupported Mach-O architecture %s", arch)
 	}
-	for _, candidate := range fat.Arches {
-		if candidate.Cpu == cpu {
-			return &fatMachOFile{File: candidate.File, fat: fat}, nil
+	sliceIndex, ok := selectMachOArchIndex(fat.Arches, cpu)
+	if !ok {
+		_ = fat.Close()
+		return nil, fmt.Errorf("gbl: universal Mach-O has no %s slice", arch)
+	}
+	return &fatMachOFile{File: fat.Arches[sliceIndex].File, fat: fat}, nil
+}
+
+// selectMachOArchIndex prefers the ordinary CPU slice over variants such as arm64e.
+func selectMachOArchIndex(arches []macho.FatArch, cpu macho.Cpu) (int, bool) {
+	for index, candidate := range arches {
+		if candidate.Cpu == cpu && candidate.SubCpu == 0 {
+			return index, true
 		}
 	}
-	_ = fat.Close()
-	return nil, fmt.Errorf("gbl: universal Mach-O has no %s slice", arch)
+	for index, candidate := range arches {
+		if candidate.Cpu == cpu {
+			return index, true
+		}
+	}
+	return 0, false
 }
 
 func machoCPUForArch(arch string) (macho.Cpu, bool) {
