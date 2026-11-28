@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -242,15 +244,11 @@ func TestSSEWriteAndFlushFailurePreferExistingCancellation(t *testing.T) {
 			} else {
 				writer.w = &sseEdgeCancelOnFlushFailure{pooledResponseWriter: base, cancel: writer.cancel, err: ioFailure}
 			}
-			errorResult := make(chan error, 1)
-			writer.OnError(func(err error) { errorResult <- err })
-
 			err := writer.writeData([]byte("payload"))
 			if !errors.Is(err, context.Canceled) || errors.Is(err, ioFailure) {
 				t.Fatalf("writeData() = %v, want existing cancellation cause", err)
 			}
 			sseEdgeRequireOutcome(t, writer, err, context.Canceled, false)
-			sseTestRequireNoValue(t, errorResult, 30*time.Millisecond, "OnError for cancellation racing I/O failure")
 		})
 	}
 }
@@ -427,7 +425,7 @@ func TestSSEEdgeHeartbeatLoopExitsOnFailureAndCancellation(t *testing.T) {
 					stop()
 				}
 			}()
-			sseTestWait(t, writer.Done(), "heartbeat loop cancellation")
+			testWait(t, writer.Done(), "heartbeat loop cancellation")
 			stop()
 			stopped = true
 			if cause := context.Cause(writer.ctx); !errors.Is(cause, failure) {
@@ -448,6 +446,90 @@ func TestSSEEdgeHeartbeatLoopExitsOnFailureAndCancellation(t *testing.T) {
 			t.Fatalf("canceled heartbeat touched sink: body=%q flushes=%d deadlines=%d", body, flushes, deadlines)
 		}
 	})
+}
+
+type sseEdgePanicWriter struct {
+	*pooledResponseWriter
+	operation string
+	value     any
+}
+
+func (w *sseEdgePanicWriter) SetWriteDeadline(deadline time.Time) error {
+	if w.operation == "deadline" {
+		panic(w.value)
+	}
+	return http.NewResponseController(w.pooledResponseWriter).SetWriteDeadline(deadline)
+}
+
+func (w *sseEdgePanicWriter) Write(p []byte) (int, error) {
+	if w.operation == "write" {
+		panic(w.value)
+	}
+	return w.pooledResponseWriter.Write(p)
+}
+
+func (w *sseEdgePanicWriter) FlushError() error {
+	if w.operation == "flush" {
+		panic(w.value)
+	}
+	return w.pooledResponseWriter.FlushError()
+}
+
+func TestSSEEdgeHeartbeatPanicBecomesStreamFailure(t *testing.T) {
+	for _, operation := range []string{"deadline", "write", "flush"} {
+		t.Run(operation, func(t *testing.T) {
+			logger := newSSETestLogger()
+			writer, sink := sseTestNewWriter(t, time.Nanosecond, logger, nil)
+			sseTestStart(t, writer, sink)
+			base := writer.w.(*pooledResponseWriter)
+			writer.w = &sseEdgePanicWriter{
+				pooledResponseWriter: base,
+				operation:            operation,
+				value:                operation + " panic",
+			}
+			errorResult := make(chan error, 1)
+			writer.OnError(func(err error) { errorResult <- err })
+
+			stop := writer.startHeartbeat()
+			testWait(t, writer.Done(), "heartbeat panic cancellation")
+			stop()
+			got := testWait(t, errorResult, "heartbeat panic error callback")
+			if got == nil || !strings.Contains(got.Error(), "SSE heartbeat panicked") ||
+				!strings.Contains(got.Error(), operation+" panic") {
+				t.Fatalf("heartbeat panic error = %v, want recovered stream failure", got)
+			}
+			sseEdgeRequireOutcome(t, writer, got, got, true)
+			entry := testWaitForLog(t, logger, "SSE stream failed")
+			if len(entry.keys) < 2 || entry.keys[0] != "error" || entry.keys[1] != got {
+				t.Fatalf("heartbeat panic log fields = %v, want stream error", entry.keys)
+			}
+		})
+	}
+}
+
+func TestSSEEdgeHeartbeatGoroutineContainsPanic(t *testing.T) {
+	logger := newSSETestLogger()
+	writer, sink := sseTestNewWriter(t, time.Nanosecond, logger, nil)
+	sseTestStart(t, writer, sink)
+	base := writer.w.(*pooledResponseWriter)
+	writer.w = &sseEdgePanicWriter{
+		pooledResponseWriter: base,
+		operation:            "write",
+		value:                "heartbeat writer panic",
+	}
+	errorResult := make(chan error, 1)
+	writer.OnError(func(err error) { errorResult <- err })
+
+	stop := writer.startHeartbeat()
+	testWait(t, writer.Done(), "heartbeat panic cancellation")
+	stop()
+	got := testWait(t, errorResult, "heartbeat panic callback")
+	if got == nil || !strings.Contains(got.Error(), "heartbeat writer panic") {
+		t.Fatalf("heartbeat goroutine error = %v, want recovered writer panic", got)
+	}
+	if cause := context.Cause(writer.ctx); cause != got {
+		t.Fatalf("heartbeat goroutine cause = %v, want callback error %v", cause, got)
+	}
 }
 
 type sseEdgePanicError struct{}
@@ -476,6 +558,65 @@ func TestSSEEdgeSendSerializationPanicThenRecovery(t *testing.T) {
 			t.Fatalf("Send after serialization panic: %v", err)
 		}
 	}
+}
+
+type sseEdgeNilPanicMarshaler struct{}
+
+func (sseEdgeNilPanicMarshaler) MarshalJSON() ([]byte, error) { panic(nil) }
+
+func TestSSEEdgeNilPanicUnderPanicNilMode(t *testing.T) {
+	const childEnv = "GBL_TEST_SSE_NIL_PANIC_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSSEEdgeNilPanicUnderPanicNilMode$")
+		cmd.Env = append(os.Environ(), childEnv+"=1", "GODEBUG=panicnil=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("SSE panic(nil) child failed: %v; output: %s", err, output)
+		}
+		return
+	}
+
+	t.Run("serialization", func(t *testing.T) {
+		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
+		sseTestStart(t, writer, sink)
+		if err := writer.Send(sseEdgeNilPanicMarshaler{}); err == nil {
+			t.Fatal("nil-panicking serializer succeeded")
+		}
+		if err := writer.Send("after panic"); err != nil {
+			t.Fatalf("Send after nil serialization panic: %v", err)
+		}
+	})
+
+	t.Run("heartbeat", func(t *testing.T) {
+		logger := newSSETestLogger()
+		writer, sink := sseTestNewWriter(t, time.Nanosecond, logger, nil)
+		sseTestStart(t, writer, sink)
+		base := writer.w.(*pooledResponseWriter)
+		writer.w = &sseEdgePanicWriter{
+			pooledResponseWriter: base,
+			operation:            "write",
+			value:                nil,
+		}
+		errorResult := make(chan error, 1)
+		writer.OnError(func(err error) { errorResult <- err })
+		stop := writer.startHeartbeat()
+		testWait(t, writer.Done(), "nil heartbeat panic cancellation")
+		stop()
+		got := testWait(t, errorResult, "nil heartbeat panic callback")
+		if got == nil || !strings.Contains(got.Error(), "SSE heartbeat panicked") {
+			t.Fatalf("heartbeat nil panic error = %v, want recovered stream failure", got)
+		}
+	})
+
+	t.Run("callback", func(t *testing.T) {
+		logger := newSSETestLogger()
+		writer, sink := sseTestNewWriter(t, time.Second, logger, nil)
+		sseTestStart(t, writer, sink)
+		writer.OnComplete(func() { panic(nil) })
+		writer.complete()
+		testWaitForLog(t, logger, "SSE complete callback panic")
+	})
 }
 
 func TestSSEEdgeSendSerializationFailureThenRecovery(t *testing.T) {

@@ -8,11 +8,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"runtime/debug"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -85,14 +87,16 @@ type sseWriter struct {
 	sendMu sync.Mutex
 	// sends tracks business writes that may still touch the response writer.
 	sends sync.WaitGroup
-	// closing rejects new sends before cleanup starts.
-	closing bool
 	// guards callback registration and terminal state
 	callbackMu sync.Mutex
 	// serializes heartbeat and business frames
 	mu sync.Mutex
+	// closing rejects new sends before cleanup starts.
+	closing bool
 	// prevents duplicate terminal callbacks and failure logs
 	completed bool
+	// handlerDone is set only when complete runs after the handler exits.
+	handlerDone bool
 	// drained is true after all in-flight business sends have finished.
 	drained bool
 	// records a successful header flush so startup errors are not logged twice
@@ -155,15 +159,18 @@ func (s *sseWriter) Send(v any) error {
 	return s.writeData(buf.Bytes())
 }
 
-// serializeSSEValue contains panics from user Error and MarshalJSON methods so
-// concurrent Send calls cannot escape and terminate the process.
+// serializeSSEValue contains panics, including panic(nil), from user Error and
+// MarshalJSON methods so concurrent Send calls cannot escape and terminate the process.
 func serializeSSEValue(buf *bytes.Buffer, value any) (err error) {
+	panicked := true
 	defer func() {
-		if recover() != nil {
+		if panicked {
+			_ = recover()
 			err = errors.New("SSE value serialization panicked")
 		}
 	}()
 	_, err = convertToBuffer(buf, reflect.ValueOf(value))
+	panicked = false
 	return err
 }
 
@@ -208,11 +215,11 @@ func (s *sseWriter) OnError(fn func(error)) {
 }
 
 // OnComplete sets the callback for stream termination. A callback registered
-// after termination runs immediately.
+// after the handler exits runs immediately.
 func (s *sseWriter) OnComplete(fn func()) {
 	s.callbackMu.Lock()
 	s.onComplete = fn
-	if s.completed && s.drained && !s.completeNotified && fn != nil {
+	if s.completed && s.drained && s.handlerDone && !s.completeNotified && fn != nil {
 		s.completeNotified = true
 		s.callbackMu.Unlock()
 		go s.runCallback("complete", fn)
@@ -252,22 +259,33 @@ func (s *sseWriter) start() error {
 }
 
 // startHeartbeat launches the idle heartbeat and returns a function that stops
-// it and waits for any in-progress write to finish.
+// it and waits for any in-progress write to finish. A single goroutine-level
+// recovery, including panic(nil), keeps response-writer panics on the stream error path.
 func (s *sseWriter) startHeartbeat() func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		panicked := true
+		defer func() {
+			if panicked {
+				recovered := recover()
+				_ = s.fail(fmt.Errorf("SSE heartbeat panicked (%T): %v", recovered, recovered))
+			}
+		}()
 		ticker := time.NewTicker(sseHeartbeatInterval(s.writeTimeout))
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stop:
+				panicked = false
 				return
 			case <-s.ctx.Done():
+				panicked = false
 				return
 			case <-ticker.C:
 				if err := s.writeHeartbeat(); err != nil {
+					panicked = false
 					return
 				}
 			}
@@ -367,7 +385,7 @@ func (s *sseWriter) fail(err error) error {
 	s.callbackMu.Unlock()
 
 	if started && s.logger != nil {
-		safeLog(func() { s.logger.Error("SSE stream failed", "error", err) })
+		s.logger.Error("SSE stream failed", "error", err)
 	}
 	go s.notifyErrorAfterDrain()
 	return err
@@ -401,6 +419,7 @@ func (s *sseWriter) complete() {
 	s.callbackMu.Lock()
 	s.drained = true
 	s.completed = true
+	s.handlerDone = true
 	onError := s.onError
 	onComplete := s.onComplete
 	if s.terminalErr == nil || s.errorNotified {
@@ -423,26 +442,30 @@ func (s *sseWriter) complete() {
 	}
 }
 
-// runCallback isolates user callback panics so a heartbeat goroutine or deferred
-// cleanup cannot crash the process.
+// runCallback isolates user callback panics, including panic(nil), and reports
+// them through the Logger. A custom Logger panic follows its diagnostic and fatal path.
 func (s *sseWriter) runCallback(kind string, fn func()) {
+	panicked := true
 	defer func() {
-		if recovered := recover(); recovered != nil {
+		if panicked {
+			recovered := recover()
 			if s.logger != nil {
-				safeLog(func() {
-					s.logger.Error("SSE "+kind+" callback panic", "error", recovered,
-						"stack", string(debug.Stack()))
-				})
+				s.logger.Error("SSE "+kind+" callback panic", "error", recovered,
+					"stack", string(debug.Stack()))
 			}
 		}
 	}()
 	fn()
+	panicked = false
 }
 
-// frameSSEData frames every payload line as a data field. CRLF and bare CR are
-// normalized to LF, and a trailing line break produces a final empty data field
-// so the decoded event preserves the original payload.
+// frameSSEData frames every payload line as a data field. Invalid UTF-8 is
+// replaced, CRLF and bare CR are normalized to LF, and a trailing line break
+// produces a final empty data field so the decoded event preserves the payload.
 func frameSSEData(dst *bytes.Buffer, data []byte) {
+	if !utf8.Valid(data) {
+		data = bytes.ToValidUTF8(data, []byte("\xef\xbf\xbd"))
+	}
 	start := 0
 	for {
 		end := start
