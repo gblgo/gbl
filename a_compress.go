@@ -53,12 +53,15 @@ const (
 //  1. The client sent Accept-Encoding: gzip (a q=0 refusal is honored)
 //  2. The response Content-Type is compressible (text, JSON, XML, etc.)
 //  3. The response body is at least minCompressSize bytes
+//  4. The response is not a 206 Partial Content representation
 //
 // Compression happens after c.Next() returns, so the handler has already
 // produced its result. The middleware replaces c.bytes only when the compressed
-// data is smaller and sets Content-Encoding: gzip. NoCompression explicitly
-// requests store-only gzip and keeps that behavior. Every response passing
-// through also gains Vary: Accept-Encoding, whether compressed or not: whether a cached
+// data is smaller and sets Content-Encoding: gzip. A successful replacement also
+// removes length, digest and range metadata tied to the plaintext bytes and
+// weakens a strong Etag. NoCompression explicitly requests store-only gzip and
+// keeps that behavior. Every response passing through also gains
+// Vary: Accept-Encoding, whether compressed or not: whether a cached
 // representation fits depends on the client encoding, so caches must key
 // on it. An invalid level yields a middleware that never compresses.
 //
@@ -99,7 +102,7 @@ func Compress(level int) HandlerFunc {
 
 		// Only compress if the handler produced a result and nothing wrote yet
 		if c.Aborted() || !c.handled || c.writer.written() || c.writer.flushed() ||
-			!bodyAllowedForStatus(c.writer.status()) {
+			c.writer.status() == http.StatusPartialContent || !bodyAllowedForStatus(c.writer.status()) {
 			return
 		}
 
@@ -111,7 +114,7 @@ func Compress(level int) HandlerFunc {
 
 		// Header.Values preserves repeated field lines; joining them keeps the
 		// second and later lines in the same negotiation as the first.
-		if !acceptsGzipValues(c.Request.Header.Values(acceptEncoding)) {
+		if !acceptsGzipValues(c.HeaderValues(acceptEncoding)) {
 			return
 		}
 
@@ -157,11 +160,18 @@ func Compress(level int) HandlerFunc {
 		}
 		c.bytes = buf.Bytes()
 		c.responseBuf = buf
-		c.writer.Header().Set(contentEncoding, encodingGzip)
-		c.writer.Header().Del("Content-Length")
-		if etag := c.writer.Header().Get("Etag"); strings.HasPrefix(etag, `"`) {
-			c.writer.Header().Set("Etag", "W/"+etag)
-		}
+		prepareCompressedResponseHeaders(c.writer.Header())
+	}
+}
+
+// prepareCompressedResponseHeaders advertises gzip and invalidates metadata
+// bound to the replaced plaintext bytes. Strong ETags must become weak because
+// their validator no longer identifies the representation sent on the wire.
+func prepareCompressedResponseHeaders(header http.Header) {
+	clearBodyMetadata(header)
+	header.Set(contentEncoding, encodingGzip)
+	if etag := header.Get("Etag"); strings.HasPrefix(etag, `"`) {
+		header.Set("Etag", "W/"+etag)
 	}
 }
 

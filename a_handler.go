@@ -24,12 +24,14 @@ var (
 	responseWriterPool = sync.Pool{
 		New: func() any { return &pooledResponseWriter{} },
 	}
-	// pathParamsPool recycles the map of captured path parameters, sized for
-	// typical routes.
+	// pathParamsPool recycles small maps of captured path parameters.
 	pathParamsPool = sync.Pool{
 		New: func() any { return make(map[string]string, 4) },
 	}
 )
+
+// maxPooledPathParams bounds retained map buckets after unusually deep routes.
+const maxPooledPathParams = 8
 
 // recycle clears all per-request state — including the wrapped writer and any
 // hijack marker — so the pool never pins a finished request or leaks connection
@@ -43,29 +45,36 @@ func (rw *pooledResponseWriter) recycle() {
 
 // releasePathParams empties and recycles a pooled path-parameter map.
 func releasePathParams(params map[string]string) {
+	if len(params) > maxPooledPathParams {
+		return
+	}
 	clear(params)
 	pathParamsPool.Put(params)
 }
 
-// serveHTTP is the full request pipeline: method check, route match, HEAD
-// fallback to GET, raw-body limit preparation, then the frozen route middleware
-// chain, whose terminal endpoint runs the business handler; finally the staged
-// result is written. Any panic raised below is recovered and rendered by the
-// deferred catchRuntimePanic.
-//
-// The response wrapper and Context are drawn from pools and returned on every
-// exit path. Dynamic routes also borrow a path-parameter map, while static hits
-// avoid that pool entirely. The wrapper handed to middleware and handlers
-// therefore must not be retained past the request.
+// serveHTTP owns the pooled response wrapper and the panic boundary. The
+// pipeline runs in a separate function so a single normal-return marker also
+// distinguishes panic(nil) under GODEBUG=panicnil=1.
 func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rw := responseWriterPool.Get().(*pooledResponseWriter)
 	*rw = pooledResponseWriter{w: w, hijacks: e.hijacks}
 
-	// Registered first so it runs last: the recover/deferred render below still
-	// needs rw.w, and only afterward may the wrapper be cleared and recycled.
+	// Registered first so it runs last: panic rendering still needs rw.w.
 	defer rw.recycle()
-	defer e.catchRuntimePanic(rw)
+	panicked := true
+	defer func() {
+		if panicked {
+			e.catchRuntimePanic(rw, recover())
+		}
+	}()
 
+	e.serveHTTPPipeline(rw, r)
+	panicked = false
+}
+
+// serveHTTPPipeline performs method checks, routing, body limiting, middleware
+// execution and final response writeback.
+func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 	method, known := methodOf(r.Method)
 	if !known {
 		// TRACE, CONNECT and custom verbs are not implemented at all, so this is
@@ -81,11 +90,6 @@ func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		abort(status, http.StatusText(status))
 	}
 
-	// An unregistered HEAD borrows the GET route: ordinary handlers run normally
-	// and net/http drops the body, while SSE routes only commit their headers.
-	if rh == nil && method == methodHead {
-		rh, pathParams = e.matchNode(methodGet, r.URL.Path, pathParams)
-	}
 	if pathParams != nil {
 		defer releasePathParams(pathParams)
 	}
@@ -95,12 +99,11 @@ func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	logger := e.currentLogger()
-	// Apply the body boundary before middleware runs. Parameter parsing and raw
-	// handlers prepare the body again, but the marker makes that check idempotent;
-	// a middleware replacement is still limited before application code consumes it.
+	logger := e.logger
+	// Apply the body boundary before middleware runs. Parameter parsing prepares
+	// the body again, but the marker makes that check idempotent.
 	if method.isBodyMethod() {
-		if err := prepareRequestBody(w, r); err != nil {
+		if err := prepareRequestBody(rw, r); err != nil {
 			writeRequestError(err, logger)
 			return
 		}
@@ -116,8 +119,7 @@ func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		rw.Header().Set(contentType, rh.contentType)
 	}
 
-	// Multipart temp files are removed by Context.recycle using the original
-	// request pointer, even if middleware later replaces c.Request.
+	// Multipart temp files are removed by Context.recycle.
 
 	c.Next()
 
@@ -193,12 +195,12 @@ func writeRequestError(err error, loggers ...Logger) {
 	}
 	status, body := requestErrorResponse(err)
 	if status == http.StatusInternalServerError {
-		logger := defaultEngine.currentLogger()
+		logger := defaultEngine.logger
 		if len(loggers) > 0 && loggers[0] != nil {
 			logger = loggers[0]
 		}
 		if logger != nil {
-			safeLog(func() { logger.Error("request parsing failed", "error", err) })
+			logger.Error("request parsing failed", "error", err)
 		}
 	}
 	abort(status, body)

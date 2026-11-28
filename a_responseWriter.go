@@ -216,16 +216,22 @@ func bodyAllowedForStatus(code int) bool {
 		code != http.StatusResetContent && code != http.StatusNotModified
 }
 
-// resetRepresentationHeaders removes metadata tied to a replaced response body.
-func resetRepresentationHeaders(header http.Header) {
-	header.Del(contentEncoding)
+// clearBodyMetadata removes length, range and digest fields tied to replaced
+// response bytes. Encoding and Etag policy remain with the caller.
+func clearBodyMetadata(header http.Header) {
 	header.Del("Content-Length")
-	header.Del("Etag")
 	header.Del("Content-Range")
 	header.Del("Content-MD5")
 	header.Del("Digest")
 	header.Del("Content-Digest")
 	header.Del("Repr-Digest")
+}
+
+// resetRepresentationHeaders removes metadata tied to a replaced response body.
+func resetRepresentationHeaders(header http.Header) {
+	header.Del(contentEncoding)
+	header.Del("Etag")
+	clearBodyMetadata(header)
 }
 
 // size reports how many body bytes have been written so far.

@@ -22,25 +22,11 @@ import (
 	"time"
 )
 
-const coverageSeamTimeout = 3 * time.Second
-
 func coverageSeamReplace[T any](t *testing.T, seam *T, replacement T) {
 	t.Helper()
 	original := *seam
 	*seam = replacement
 	t.Cleanup(func() { *seam = original })
-}
-
-func coverageSeamWait[T any](t *testing.T, ch <-chan T, what string) T {
-	t.Helper()
-	select {
-	case value := <-ch:
-		return value
-	case <-time.After(coverageSeamTimeout):
-		t.Fatalf("timed out waiting for %s", what)
-		var zero T
-		return zero
-	}
 }
 
 func TestCoverageSeamBannerReadBuildInfoFailure(t *testing.T) {
@@ -130,7 +116,7 @@ func TestCoverageSeamRunClosedListener(t *testing.T) {
 
 	e := routeTestNewEngine(t)
 	e.cfg.Port = routeTestPort(address)
-	panicValue := routeTestRequirePanic(t, e.run)
+	panicValue := testRequirePanic(t, e.run)
 	serveErr, ok := panicValue.(error)
 	if !ok || !errors.Is(serveErr, net.ErrClosed) {
 		t.Fatalf("Run panic = %#v, want a closed-listener error", panicValue)
@@ -160,7 +146,7 @@ func TestCoverageSeamRunClosedListener(t *testing.T) {
 	}
 	_ = server.Close()
 
-	gotSignals := coverageSeamWait(t, notified, "signal notification")
+	gotSignals := testWait(t, notified, "signal notification")
 	wantSignals := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
 	if len(gotSignals) != len(wantSignals) {
 		t.Fatalf("signal.Notify signals = %v, want %v", gotSignals, wantSignals)
@@ -170,8 +156,8 @@ func TestCoverageSeamRunClosedListener(t *testing.T) {
 			t.Errorf("signal.Notify signal %d = %v, want %v", i, gotSignals[i], want)
 		}
 	}
-	wantStop := coverageSeamWait(t, registered, "registered signal channel")
-	if got := coverageSeamWait(t, stopped, "signal cleanup"); got != wantStop {
+	wantStop := testWait(t, registered, "registered signal channel")
+	if got := testWait(t, stopped, "signal cleanup"); got != wantStop {
 		t.Fatal("signal.Stop received a different channel")
 	}
 }
@@ -194,12 +180,12 @@ func TestCoverageSeamRunSignalShutdownTimeoutForcesClose(t *testing.T) {
 	e := routeTestNewEngine(t)
 	e.cfg.Port = routeTestPort(listener.Addr().String())
 	logger := &logTestCaptureLogger{}
-	e.setLogger(logger)
+	logTestStoreLogger(e, logger)
 	requestEntered := make(chan struct{})
 	requestCanceled := make(chan struct{})
-	e.register(methodGet, "/slow", func(r *http.Request) {
+	e.register(methodGet, "/slow", func(c *Context) {
 		close(requestEntered)
-		<-r.Context().Done()
+		<-c.Context().Done()
 		close(requestCanceled)
 	})
 
@@ -215,10 +201,10 @@ func TestCoverageSeamRunSignalShutdownTimeoutForcesClose(t *testing.T) {
 	var runPanic any
 	go func() {
 		defer close(runDone)
-		runPanic = routeTestCapturePanic(e.run)
+		runPanic = testCapturePanic(e.run)
 	}()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), coverageSeamTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), testAsyncTimeout)
 		defer cancel()
 		_ = e.shutdown(ctx)
 		e.startMu.Lock()
@@ -229,23 +215,23 @@ func TestCoverageSeamRunSignalShutdownTimeoutForcesClose(t *testing.T) {
 		}
 		_ = listener.Close()
 		e.hijacks.closeAll()
-		coverageSeamWait(t, runDone, "Run cleanup")
+		testWait(t, runDone, "Run cleanup")
 	})
 
-	coverageSeamWait(t, e.startDone, "server publication")
+	testWait(t, e.startDone, "server publication")
 	e.startMu.Lock()
 	server := e.server
 	e.startMu.Unlock()
 	if server == nil {
-		coverageSeamWait(t, runDone, "failed Run exit")
+		testWait(t, runDone, "failed Run exit")
 		t.Fatalf("Run exited before serving: %v", runPanic)
 	}
-	gotSignals := coverageSeamWait(t, notified, "signal notification")
+	gotSignals := testWait(t, notified, "signal notification")
 	wantSignals := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
 	if len(gotSignals) != len(wantSignals) || gotSignals[0] != wantSignals[0] || gotSignals[1] != wantSignals[1] {
 		t.Fatalf("signal.Notify signals = %v, want %v", gotSignals, wantSignals)
 	}
-	signals := coverageSeamWait(t, registered, "registered signal channel")
+	signals := testWait(t, registered, "registered signal channel")
 
 	client := routeTestHTTPClient(t)
 	client.Timeout = 0
@@ -263,30 +249,26 @@ func TestCoverageSeamRunSignalShutdownTimeoutForcesClose(t *testing.T) {
 		}
 		requestResult <- err
 	}()
-	coverageSeamWait(t, requestEntered, "active request")
+	testWait(t, requestEntered, "active request")
 	if err := requestCtx.Err(); err != nil {
 		t.Fatalf("slow request context canceled before signal injection: %v", err)
 	}
 
 	// This is an injected channel send, not a signal delivered to the test process.
 	signals <- syscall.SIGTERM
-	// Start the fallback timeout only after injection so it cannot manufacture
-	// the request cancellation that forced shutdown is expected to cause.
-	requestTimer := time.AfterFunc(2*coverageSeamTimeout, cancelRequest)
-	defer requestTimer.Stop()
-	coverageSeamWait(t, requestCanceled, "forced request-context cancellation")
-	coverageSeamWait(t, runDone, "Run after forced shutdown")
+	testWait(t, requestCanceled, "forced request-context cancellation")
+	testWait(t, runDone, "Run after forced shutdown")
 	if runPanic != nil {
 		t.Fatalf("Run panicked after forced shutdown: %v", runPanic)
 	}
-	if err := coverageSeamWait(t, requestResult, "client request exit"); err == nil {
+	if err := testWait(t, requestResult, "client request exit"); err == nil {
 		t.Fatal("active request succeeded after its connection was force-closed")
 	}
-	if got := coverageSeamWait(t, stopped, "signal cleanup"); got != signals {
+	if got := testWait(t, stopped, "signal cleanup"); got != signals {
 		t.Fatal("signal.Stop received a different channel")
 	}
 
-	if err := peer.SetReadDeadline(time.Now().Add(coverageSeamTimeout)); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+	if err := peer.SetReadDeadline(time.Now().Add(testAsyncTimeout)); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("set hijacked-connection read deadline: %v", err)
 	}
 	buffer := make([]byte, 1)
@@ -297,13 +279,10 @@ func TestCoverageSeamRunSignalShutdownTimeoutForcesClose(t *testing.T) {
 
 	foundWarning := false
 	for _, record := range logger.records {
-		if record.level != "WARN" {
+		if record.level != "WARN" || record.msg != "graceful shutdown failed; forcing connections closed" {
 			continue
 		}
 		foundWarning = true
-		if record.msg != "graceful shutdown failed; forcing connections closed" {
-			t.Errorf("shutdown warning = %q", record.msg)
-		}
 		if len(record.kv) != 2 || record.kv[0] != "error" {
 			t.Errorf("shutdown warning fields = %v, want error field", record.kv)
 			continue

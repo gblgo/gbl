@@ -7,7 +7,6 @@ package gbl
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -222,8 +221,9 @@ type responseTestLogger struct {
 	entries []responseTestLogEntry
 }
 
-func (*responseTestLogger) Info(string, ...any) {}
-func (*responseTestLogger) Warn(string, ...any) {}
+func (*responseTestLogger) Info(string, ...any)  {}
+func (*responseTestLogger) Warn(string, ...any)  {}
+func (*responseTestLogger) Print(string, ...any) {}
 func (l *responseTestLogger) Error(msg string, kv ...any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -285,16 +285,6 @@ type responseTestStructError struct {
 
 func (e responseTestStructError) Error() string { return e.Message }
 
-func responseTestNewEngine(t *testing.T) *engine {
-	t.Helper()
-	e := newEngine()
-	t.Cleanup(func() {
-		e.cancelStreams()
-		e.hijacks.closeAll()
-	})
-	return e
-}
-
 func responseTestServe(t *testing.T, e *engine, method, path, body, contentType string) (*httptest.ResponseRecorder, any) {
 	t.Helper()
 	request := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -307,34 +297,9 @@ func responseTestServe(t *testing.T, e *engine, method, path, body, contentType 
 
 func responseTestServeWriter(t *testing.T, e *engine, writer http.ResponseWriter, request *http.Request) (panicValue any) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(request.Context())
-	defer cancel()
-	request = request.WithContext(ctx)
-	type result struct{ panicValue any }
-	done := make(chan result, 1)
-	go func() {
-		var escaped any
-		defer func() {
-			escaped = recover()
-			done <- result{panicValue: escaped}
-		}()
-		e.ServeHTTP(writer, request)
-	}()
-
-	timer := time.NewTimer(responseTestTimeout)
-	defer timer.Stop()
-	select {
-	case got := <-done:
-		return got.panicValue
-	case <-timer.C:
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(responseTestTimeout):
-		}
-		t.Fatal("request exceeded responseTestTimeout")
-		return nil
-	}
+	defer func() { panicValue = recover() }()
+	e.ServeHTTP(writer, request)
+	return nil
 }
 
 func responseTestCapturePanic(fn func()) (value any) {
@@ -344,9 +309,14 @@ func responseTestCapturePanic(fn func()) (value any) {
 }
 
 func responseTestCatchPanic(e *engine, rw responseWriter, fn func()) (escaped any) {
-	defer func() { escaped = recover() }()
-	defer e.catchRuntimePanic(rw)
+	panicked := true
+	defer func() {
+		if panicked {
+			e.catchRuntimePanic(rw, recover())
+		}
+	}()
 	fn()
+	panicked = false
 	return nil
 }
 
@@ -602,7 +572,7 @@ func TestResponsePipelineSerialization(t *testing.T) {
 		{name: "no return", handler: func() {}, body: "", mediaType: textPlainCharset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			e.register(methodGet, "/responseTest", tc.handler)
 			e.generateRoute()
 			rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
@@ -625,7 +595,7 @@ func TestResponsePipelineSerializationFailuresAreGeneric(t *testing.T) {
 		{name: "marshal failure", handler: func() responseTestBadJSON { return responseTestBadJSON{} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			logger := &responseTestLogger{}
 			e.setLogger(logger)
 			e.register(methodGet, "/responseTest", tc.handler)
@@ -646,7 +616,7 @@ func TestResponsePipelineSerializationFailuresAreGeneric(t *testing.T) {
 }
 
 func TestResponsePipelineMiddlewareObservesStagedResult(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	payload := responseTestPayload{Name: "alpha", Count: 2}
 	var gotResult any
 	var gotStatus, gotSize int
@@ -678,7 +648,7 @@ func TestResponsePipelineMiddlewareObservesStagedResult(t *testing.T) {
 }
 
 func TestResponsePipelineMiddlewareCanOverrideStagedResult(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.use(func(c *Context) {
 		c.Next()
 		if c.IsWritten() {
@@ -701,7 +671,7 @@ func TestResponsePipelineMiddlewareCanOverrideStagedResult(t *testing.T) {
 func TestResponsePipelineSuppressesBodiesForForbiddenStatuses(t *testing.T) {
 	for _, status := range []int{http.StatusNoContent, http.StatusResetContent, http.StatusNotModified} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			e.register(methodGet, "/responseTest", func(w http.ResponseWriter) string {
 				w.WriteHeader(status)
 				return "must not be sent"
@@ -717,7 +687,7 @@ func TestResponsePipelineSuppressesBodiesForForbiddenStatuses(t *testing.T) {
 }
 
 func TestResponsePipelineNoReturnPreservesContentType(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.register(methodGet, "/responseTest", func(w http.ResponseWriter) {
 		w.Header().Set(contentType, "application/x-responseTest")
 		w.WriteHeader(http.StatusCreated)
@@ -732,7 +702,7 @@ func TestResponsePipelineNoReturnPreservesContentType(t *testing.T) {
 }
 
 func TestResponsePipelineNoReturnUsesDefaultContentType(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.register(methodGet, "/responseTest", func(w http.ResponseWriter) {
 		w.Header().Set(contentType, "application/x-responseTest")
 		w.Header().Del(contentType)
@@ -746,7 +716,7 @@ func TestResponsePipelineNoReturnUsesDefaultContentType(t *testing.T) {
 }
 
 func TestResponsePipelineInterfaceResultFlushCommitsImmediately(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	sink := &responseTestFlushWriter{responseTestWriter: responseTestNewWriter()}
 	e.register(methodGet, "/responseTest", func(w http.ResponseWriter) any {
 		w.(http.Flusher).Flush()
@@ -788,7 +758,7 @@ func TestResponseBodyAllowedForStatus(t *testing.T) {
 }
 
 func TestResponseForbiddenStatusSkipsHandlerSerialization(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.use(func(c *Context) {
 		c.writer.WriteHeader(http.StatusNoContent)
 		c.Next()
@@ -1408,7 +1378,7 @@ func TestResponseErrorWritebackPanickingError(t *testing.T) {
 }
 
 func TestResponseCatchRuntimePanicWithoutPanic(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
 	escaped := responseTestCatchPanic(e, rw, func() {})
@@ -1418,7 +1388,7 @@ func TestResponseCatchRuntimePanicWithoutPanic(t *testing.T) {
 }
 
 func TestResponseCatchRuntimePanicAbort(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	logger := &responseTestLogger{}
 	e.setLogger(logger)
 	sink := responseTestNewWriter()
@@ -1478,7 +1448,7 @@ func TestResponseCatchRuntimePanicAbortAfterPriorState(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			logger := &responseTestLogger{}
 			e.setLogger(logger)
 			sink := responseTestNewWriter()
@@ -1501,7 +1471,7 @@ func TestResponseCatchRuntimePanicAbortAfterPriorState(t *testing.T) {
 }
 
 func TestResponseCatchRuntimePanicUnexpectedDoesNotLeak(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	logger := &responseTestLogger{}
 	e.setLogger(logger)
 	sink := responseTestNewWriter()
@@ -1537,7 +1507,7 @@ func TestResponseCatchRuntimePanicUnexpectedDoesNotLeak(t *testing.T) {
 func TestResponseCatchRuntimePanicAfterCommitOnlyLogs(t *testing.T) {
 	for _, state := range []string{"written", "flushed", "hijacked"} {
 		t.Run(state, func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			logger := &responseTestLogger{}
 			e.setLogger(logger)
 			sink := responseTestNewWriter()
@@ -1574,22 +1544,86 @@ func TestResponseCatchRuntimePanicAfterCommitOnlyLogs(t *testing.T) {
 	}
 }
 
-func TestResponseRecoveredPanicSurvivesLoggerPanic(t *testing.T) {
-	e := responseTestNewEngine(t)
+func TestResponseRecoveredPanicCallsLoggerFatal(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	e := testNewEngine(t)
 	logTestStoreLogger(e, &logTestPanicLogger{})
+	fatalCode := 0
+	coverageSeamReplace(t, &loggerFatal, func(code int) { fatalCode = code })
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
-	escaped := responseTestCatchPanic(e, rw, func() { panic("original panic") })
+	var escaped any
+	logTestCaptureStderr(t, func() {
+		escaped = responseTestCatchPanic(e, rw, func() { panic("original panic") })
+	})
 	if escaped != nil {
-		t.Fatalf("recovery leaked a panic: %v", escaped)
+		t.Fatalf("Logger failure escaped as panic: %v", escaped)
+	}
+	if fatalCode != 1 {
+		t.Fatalf("logger fatal code = %d, want 1", fatalCode)
 	}
 	if rw.status() != http.StatusInternalServerError || sink.body.String() != http.StatusText(http.StatusInternalServerError) {
-		t.Fatalf("response = (%d, %q), want generic 500", rw.status(), sink.body.String())
+		t.Fatalf("Logger failure response = (%d, %q), want generic 500 in hook test", rw.status(), sink.body.String())
+	}
+}
+
+func TestResponseNilPanicValueRendersGeneric500(t *testing.T) {
+	e := testNewEngine(t)
+	logger := &responseTestLogger{}
+	e.setLogger(logger)
+	sink := responseTestNewWriter()
+	rw := &pooledResponseWriter{w: sink}
+	e.catchRuntimePanic(rw, nil)
+	if rw.status() != http.StatusInternalServerError || sink.body.String() != http.StatusText(http.StatusInternalServerError) {
+		t.Fatalf("nil panic response = (%d, %q), want generic 500", rw.status(), sink.body.String())
+	}
+	entries := logger.snapshot()
+	if len(entries) != 1 || entries[0].msg != "recovered panic" || len(entries[0].kv) < 2 || entries[0].kv[1] != nil {
+		t.Fatalf("nil panic log = %+v, want recovered panic with nil value", entries)
+	}
+}
+
+func TestResponsePipelinePanicNilRendersGeneric500(t *testing.T) {
+	e := testNewEngine(t)
+	e.setLogger(&responseTestLogger{})
+	e.register(methodGet, "/panic-nil", func() { panic(nil) })
+	e.generateRoute()
+	recorder, escaped := responseTestServe(t, e, http.MethodGet, "/panic-nil", empty, empty)
+	if escaped != nil {
+		t.Fatalf("panic(nil) escaped: %v", escaped)
+	}
+	if recorder.Code != http.StatusInternalServerError || recorder.Body.String() != http.StatusText(http.StatusInternalServerError) {
+		t.Fatalf("panic(nil) response = (%d, %q), want generic 500", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestResponsePanicProcessorPanicRetainsOriginalCause(t *testing.T) {
+	e := testNewEngine(t)
+	logger := &responseTestLogger{}
+	e.setLogger(logger)
+	e.setPanicProcessor(func(any) (any, HttpStatus) { panic("render boom") })
+	sink := responseTestNewWriter()
+	rw := &pooledResponseWriter{w: sink}
+	escaped := responseTestCatchPanic(e, rw, func() { panic("original boom") })
+	if escaped != nil {
+		t.Fatalf("processor panic escaped: %v", escaped)
+	}
+	if rw.status() != http.StatusInternalServerError || sink.body.String() != http.StatusText(http.StatusInternalServerError) {
+		t.Fatalf("processor panic response = (%d, %q), want generic 500", rw.status(), sink.body.String())
+	}
+	entries := logger.snapshot()
+	if len(entries) != 1 || entries[0].msg != "panic rendering panicked" {
+		t.Fatalf("panic render logs = %+v, want one panic rendering panicked record", entries)
+	}
+	kv := entries[0].kv
+	if len(kv) != 6 || kv[0] != "original" || kv[1] != "original boom" ||
+		kv[2] != "render_error" || kv[3] != "render boom" || kv[4] != "stack" {
+		t.Fatalf("panic render fields = %v, want original and render errors with stack", kv)
 	}
 }
 
 func TestResponsePanicProcessorPanicIsContained(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.setLogger(&responseTestLogger{})
 	e.setPanicProcessor(func(any) (any, HttpStatus) { panic("processor boom") })
 	sink := responseTestNewWriter()
@@ -1604,7 +1638,7 @@ func TestResponsePanicProcessorPanicIsContained(t *testing.T) {
 }
 
 func TestResponsePanicProcessorPayloadPanicIsContained(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.setLogger(&responseTestLogger{})
 	e.setPanicProcessor(func(any) (any, HttpStatus) {
 		return responseTestPanicJSON{}, HttpStatus(http.StatusBadRequest)
@@ -1645,7 +1679,7 @@ func TestWriteGeneric500DoesNotRewriteCommittedResponse(t *testing.T) {
 }
 
 func TestResponsePipelineAbortAfterNextSuppressesStagedResult(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	var result any
 	e.use(func(c *Context) {
 		c.Next()
@@ -1667,7 +1701,7 @@ func TestResponsePipelineAbortAfterNextSuppressesStagedResult(t *testing.T) {
 }
 
 func TestResponsePipelineAbortAfterNextCommitsStagedStatus(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.use(func(c *Context) {
 		c.Next()
 		c.writer.WriteHeader(http.StatusCreated)
@@ -1716,7 +1750,7 @@ func TestErrorMediaTypeDepth(t *testing.T) {
 }
 
 func TestResponseErrorClearsRepresentationHeaders(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
 	rw.Header().Set(contentEncoding, encodingGzip)
@@ -1746,7 +1780,7 @@ func TestResponseErrorClearsRepresentationHeaders(t *testing.T) {
 }
 
 func TestResponsePanicThenNormalRequestRecoversPooledState(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	var leaked bool
 	e.register(methodGet, "/panic", func(c *Context) {
 		c.Set("leaked", "request value")
@@ -1793,7 +1827,7 @@ func TestResponsePanicProcessor(t *testing.T) {
 		{name: "no content skips bad JSON", payload: responseTestPanicJSON{}, status: HttpStatus(http.StatusNoContent), body: "", mediaType: applicationJsonCharset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			calls := 0
 			var recovered any
 			e.setPanicProcessor(func(value any) (any, HttpStatus) {
@@ -1822,7 +1856,7 @@ func TestResponsePanicProcessor(t *testing.T) {
 func TestResponsePanicProcessorSanitizesStatus(t *testing.T) {
 	for _, status := range []HttpStatus{0, 99, 100, 199, 200, 999, 1000} {
 		t.Run(fmt.Sprint(int(status)), func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			e.setPanicProcessor(func(any) (any, HttpStatus) { return "processor", status })
 			sink := responseTestNewWriter()
 			rw := &pooledResponseWriter{w: sink}
@@ -1842,7 +1876,7 @@ func TestResponsePanicProcessorSanitizesStatus(t *testing.T) {
 }
 
 func TestResponsePanicProcessorOwnsFrameworkAborts(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	var recovered any
 	e.setPanicProcessor(func(value any) (any, HttpStatus) {
 		recovered = value
@@ -1863,7 +1897,7 @@ func TestResponsePanicProcessorOwnsFrameworkAborts(t *testing.T) {
 func TestResponsePanicProcessorSkippedAfterCommit(t *testing.T) {
 	for _, state := range []string{"written", "flushed", "hijacked"} {
 		t.Run(state, func(t *testing.T) {
-			e := responseTestNewEngine(t)
+			e := testNewEngine(t)
 			logger := &responseTestLogger{}
 			e.setLogger(logger)
 			calls := 0
@@ -1895,7 +1929,7 @@ func TestResponsePanicProcessorSkippedAfterCommit(t *testing.T) {
 
 func TestResponsePipelinePanicHandling(t *testing.T) {
 	t.Run("unexpected panic is generic and logged", func(t *testing.T) {
-		e := responseTestNewEngine(t)
+		e := testNewEngine(t)
 		logger := &responseTestLogger{}
 		e.setLogger(logger)
 		e.register(methodGet, "/responseTest", func() string {
@@ -1916,7 +1950,7 @@ func TestResponsePipelinePanicHandling(t *testing.T) {
 	})
 
 	t.Run("staged status is replaced before commit", func(t *testing.T) {
-		e := responseTestNewEngine(t)
+		e := testNewEngine(t)
 		logger := &responseTestLogger{}
 		e.setLogger(logger)
 		e.use(func(c *Context) {
@@ -1933,7 +1967,7 @@ func TestResponsePipelinePanicHandling(t *testing.T) {
 	})
 
 	t.Run("written response is preserved", func(t *testing.T) {
-		e := responseTestNewEngine(t)
+		e := testNewEngine(t)
 		logger := &responseTestLogger{}
 		e.setLogger(logger)
 		e.register(methodGet, "/responseTest", func(w http.ResponseWriter) string {
@@ -1954,7 +1988,7 @@ func TestResponsePipelinePanicHandling(t *testing.T) {
 	})
 
 	t.Run("processor renders recovered panic", func(t *testing.T) {
-		e := responseTestNewEngine(t)
+		e := testNewEngine(t)
 		e.setPanicProcessor(func(value any) (any, HttpStatus) {
 			if value != "ctxTest processor input" {
 				t.Errorf("processor input = %v", value)
@@ -1974,7 +2008,7 @@ func TestResponsePipelinePanicHandling(t *testing.T) {
 }
 
 func TestResponsePipelineFrameworkAbort(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	logger := &responseTestLogger{}
 	e.setLogger(logger)
 	e.register(methodGet, "/responseTest", func() string {
@@ -1993,7 +2027,7 @@ func TestResponsePipelineFrameworkAbort(t *testing.T) {
 }
 
 func TestResponsePipelineStructErrorUsesTextContentTypeBeforeFlush(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.register(methodGet, "/responseTest", func(w http.ResponseWriter) responseTestStructError {
 		_ = http.NewResponseController(w).Flush()
 		return responseTestStructError{Message: "plain error"}
@@ -2008,7 +2042,7 @@ func TestResponsePipelineStructErrorUsesTextContentTypeBeforeFlush(t *testing.T)
 }
 
 func TestResponsePipelineNilPointerDoesNotPrecommitJSON(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.register(methodGet, "/responseTest", func(w http.ResponseWriter) *responseTestPayload {
 		_ = http.NewResponseController(w).Flush()
 		return nil
@@ -2028,7 +2062,7 @@ func TestResponsePipelineNilPointerDoesNotPrecommitJSON(t *testing.T) {
 }
 
 func TestResponsePipelineUnsupportedFlushIsContained(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	e.setLogger(&responseTestLogger{})
 	e.register(methodGet, "/responseTest", func(w http.ResponseWriter) string {
 		if err := http.NewResponseController(w).Flush(); err != nil {
