@@ -6,14 +6,19 @@ package gbl
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -38,6 +43,10 @@ func (l *logTestCaptureLogger) Warn(msg string, kv ...any) {
 
 func (l *logTestCaptureLogger) Error(msg string, kv ...any) {
 	l.records = append(l.records, logTestRecord{level: "ERROR", msg: msg, kv: append([]any(nil), kv...)})
+}
+
+func (l *logTestCaptureLogger) Print(msg string, kv ...any) {
+	l.records = append(l.records, logTestRecord{level: "PRINT", msg: msg, kv: append([]any(nil), kv...)})
 }
 
 type logTestStringer struct{ text string }
@@ -85,11 +94,116 @@ type logTestPanicLogger struct{}
 func (*logTestPanicLogger) Info(string, ...any)  { panic("info boom") }
 func (*logTestPanicLogger) Warn(string, ...any)  { panic("warn boom") }
 func (*logTestPanicLogger) Error(string, ...any) { panic("error boom") }
+func (*logTestPanicLogger) Print(string, ...any) { panic("print boom") }
+
+type logTestValuePanicLogger struct{ value any }
+
+func (l *logTestValuePanicLogger) Info(string, ...any)  { panic(l.value) }
+func (l *logTestValuePanicLogger) Warn(string, ...any)  { panic(l.value) }
+func (l *logTestValuePanicLogger) Error(string, ...any) { panic(l.value) }
+func (l *logTestValuePanicLogger) Print(string, ...any) { panic(l.value) }
+
+type logTestFatalSignal struct{}
+
+type logTestProbeLogger struct {
+	calls      []string
+	panicStage string
+}
+
+func (l *logTestProbeLogger) Info(string, ...any) {
+	l.calls = append(l.calls, "info")
+	if l.panicStage == "info" {
+		panic("info probe boom")
+	}
+}
+
+func (l *logTestProbeLogger) Warn(string, ...any) {
+	l.calls = append(l.calls, "warn")
+	if l.panicStage == "warn" {
+		panic("warn probe boom")
+	}
+}
+
+func (l *logTestProbeLogger) Error(string, ...any) {
+	l.calls = append(l.calls, "error")
+	if l.panicStage == "error" {
+		panic("error probe boom")
+	}
+}
+
+func (l *logTestProbeLogger) Print(string, ...any) {
+	l.calls = append(l.calls, "print")
+	if l.panicStage == "print" {
+		panic("print probe boom")
+	}
+}
+
+type logTestDiagnosticWriter struct {
+	writeErr error
+	closeErr error
+}
+
+func (w *logTestDiagnosticWriter) Write([]byte) (int, error) { return 0, w.writeErr }
+func (w *logTestDiagnosticWriter) Close() error              { return w.closeErr }
 
 func logTestPanicValue(fn func()) (recovered any) {
 	defer func() { recovered = recover() }()
 	fn()
 	return nil
+}
+
+func logTestCaptureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "gbl-stderr-*")
+	if err != nil {
+		t.Fatalf("create stderr capture file: %v", err)
+	}
+	previous := os.Stderr
+	os.Stderr = file
+	defer func() {
+		os.Stderr = previous
+		_ = file.Close()
+	}()
+	fn()
+	os.Stderr = previous
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("seek stderr capture file: %v", err)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatalf("read stderr capture file: %v", err)
+	}
+	return string(data)
+}
+
+func logTestCaptureFatal(t *testing.T) <-chan int {
+	t.Helper()
+	calls := make(chan int, 16)
+	coverageSeamReplace(t, &loggerFatal, func(code int) {
+		select {
+		case calls <- code:
+		default:
+			t.Errorf("unexpected extra logger fatal call with status %d", code)
+		}
+	})
+	return calls
+}
+
+func logTestAbortOnFatal(t *testing.T) {
+	t.Helper()
+	coverageSeamReplace(t, &loggerFatal, func(int) { panic(logTestFatalSignal{}) })
+}
+
+func logTestRequireFatal(t *testing.T, calls <-chan int) {
+	t.Helper()
+	select {
+	case code := <-calls:
+		if code != 1 {
+			t.Fatalf("logger fatal status = %d, want 1", code)
+		}
+	default:
+		t.Fatal("logger fatal hook was not called")
+	}
 }
 
 func logTestAppend(value any) (line string, recovered any) {
@@ -100,86 +214,487 @@ func logTestAppend(value any) (line string, recovered any) {
 	return b.String(), nil
 }
 
-// logTestStoreLogger installs a logger without taking the assembly lock. A nil
-// logger stores a nil holder so fallback behavior can be tested explicitly.
+// logTestStoreLogger installs a decorated logger without taking the assembly
+// lock. A nil logger is stored explicitly to exercise fallback behavior.
 func logTestStoreLogger(e *engine, logger Logger) {
+	e.loggerCustom.Store(logger != nil)
 	if logger == nil {
-		e.logger.Store(nil)
+		e.logger = nil
 		return
 	}
-	e.logger.Store(newLoggerHolder(logger))
+	e.logger = decorateLogger(logger)
 }
 
-// logTestReplaceLogger installs a test logger and restores the exact atomic
-// holder afterwards, including when the test fails or panics.
+// logTestReplaceLogger installs a test logger and restores the exact previous
+// logger and custom-install marker afterwards.
 func logTestReplaceLogger(t *testing.T, e *engine, logger Logger) {
 	t.Helper()
-	previous := e.logger.Load()
+	previous := e.logger
+	previousCustom := e.loggerCustom.Load()
 	logTestStoreLogger(e, logger)
-	t.Cleanup(func() { e.logger.Store(previous) })
+	t.Cleanup(func() {
+		e.logger = previous
+		e.loggerCustom.Store(previousCustom)
+	})
 }
 
-func TestEngineCurrentLoggerTracksAtomicHolder(t *testing.T) {
+func logTestDisableDiagnosticFile(t *testing.T) {
+	t.Helper()
+	coverageSeamReplace(t, &loggerFailureOpenFile, func(string) (io.WriteCloser, error) {
+		return nil, errors.New("diagnostic file disabled")
+	})
+}
+
+func TestEngineLoggerInstallation(t *testing.T) {
 	e := newEngine()
 	t.Cleanup(e.cancelStreams)
 	first := &logTestCaptureLogger{}
 	second := &logTestCaptureLogger{}
 	logTestStoreLogger(e, first)
-	if got := e.currentLogger(); got != first {
-		t.Fatalf("currentLogger = %v, want first logger", got)
+	e.logger.Info("first")
+	if len(first.records) != 1 || first.records[0].msg != "first" {
+		t.Fatalf("first logger records = %#v", first.records)
 	}
 	logTestStoreLogger(e, second)
-	if got := e.currentLogger(); got != second {
-		t.Fatalf("currentLogger after replacement = %v, want second logger", got)
+	e.logger.Info("second")
+	if len(second.records) != 1 || second.records[0].msg != "second" {
+		t.Fatalf("second logger records = %#v", second.records)
 	}
 	logTestStoreLogger(e, nil)
-	if got := e.currentLogger(); got != nil {
-		t.Fatalf("currentLogger with nil holder = %v, want nil", got)
+	if got := e.logger; got != nil {
+		t.Fatalf("engine logger = %v, want nil", got)
 	}
 }
 
 func TestSetLoggerRejectsNilValues(t *testing.T) {
-	e := newEngine()
-	t.Cleanup(e.cancelStreams)
-	original := &logTestCaptureLogger{}
-	logTestStoreLogger(e, original)
 	var typedNil *logTestCaptureLogger
 	for _, tc := range []struct {
 		name   string
 		logger Logger
+		want   string
 	}{
-		{name: "nil", logger: nil},
-		{name: "typed-nil pointer", logger: typedNil},
+		{name: "nil", logger: nil, want: "requires a non-nil Logger"},
+		{name: "typed-nil pointer", logger: typedNil, want: "typed-nil"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if recovered := logTestPanicValue(func() { e.setLogger(tc.logger) }); recovered == nil {
-				t.Fatalf("SetLogger accepted %s", tc.name)
+			e := newEngine()
+			t.Cleanup(e.cancelStreams)
+			recovered := logTestPanicValue(func() { e.setLogger(tc.logger) })
+			if recovered == nil || !strings.Contains(fmt.Sprint(recovered), tc.want) {
+				t.Fatalf("SetLogger(%s) panic = %v, want %q", tc.name, recovered, tc.want)
 			}
-			if e.currentLogger() != original {
-				t.Fatalf("SetLogger(%s) replaced the installed logger", tc.name)
+			if e.logger == nil {
+				t.Fatal("rejected SetLogger cleared the default logger")
+			}
+			var probeOutput bytes.Buffer
+			e.logger = &stdLogger{l: log.New(&probeOutput, "", 0), raw: &probeOutput}
+			e.probeLogger()
+			if probeOutput.Len() != 0 {
+				t.Fatalf("invalid SetLogger caused default Logger probes: %q", probeOutput.String())
+			}
+			recovered = logTestPanicValue(func() { e.setLogger(&logTestCaptureLogger{}) })
+			if recovered != "gbl.SetLogger may only be called once" {
+				t.Fatalf("second SetLogger panic = %#v", recovered)
 			}
 		})
 	}
 }
 
-func TestSafeLogContainsSinkPanic(t *testing.T) {
-	safeLog(func() { panic("logger boom") })
+func TestLoggerDecoratorReportsAndTerminates(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+
+	probe := &logTestProbeLogger{}
+	wrapped := decorateLogger(probe)
+	wrapped.Info("info")
+	wrapped.Warn("warn")
+	wrapped.Error("error")
+	wrapped.Print("print")
+	if got := strings.Join(probe.calls, ","); got != "info,warn,error,print" {
+		t.Fatalf("decorated logger calls = %q", got)
+	}
+
+	tests := []struct {
+		stage string
+		call  func(Logger)
+	}{
+		{stage: "info", call: func(l Logger) { l.Info("boom") }},
+		{stage: "warn", call: func(l Logger) { l.Warn("boom") }},
+		{stage: "error", call: func(l Logger) { l.Error("boom") }},
+		{stage: "print", call: func(l Logger) { l.Print("boom") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.stage, func(t *testing.T) {
+			fatalCalls := logTestCaptureFatal(t)
+			wrapped := decorateLogger(&logTestPanicLogger{})
+			var recovered any
+			output := logTestCaptureStderr(t, func() {
+				recovered = logTestPanicValue(func() { tt.call(wrapped) })
+			})
+			if recovered != nil {
+				t.Fatalf("decorated logger panic = %T %v, want fatal hook without loggerFailure panic", recovered, recovered)
+			}
+			logTestRequireFatal(t, fatalCalls)
+			if !strings.Contains(output, "gbl logger failure: stage="+tt.stage) ||
+				!strings.Contains(output, "event=boom") {
+				t.Fatalf("logger failure diagnostic = %q", output)
+			}
+		})
+	}
 }
 
-func TestPackageLogFunctionsContainSinkPanic(t *testing.T) {
+func TestLoggerFailureRetainsEventStageValueAndCause(t *testing.T) {
+	cause := errors.New("original logger error")
+	failure := newLoggerFailure("warn", "request slow", []any{"route", "/x"}, cause)
+	if failure.stage != "warn" || failure.msg != "request slow" || len(failure.kv) != 2 || failure.value != cause {
+		t.Fatalf("loggerFailure fields = (%q, %q, %v, %#v)", failure.stage, failure.msg, failure.kv, failure.value)
+	}
+	if got, want := failure.Error(), fmt.Sprintf("gbl logger warn failed for %q (%T): %v", "request slow", cause, cause); got != want {
+		t.Fatalf("loggerFailure.Error() = %q, want %q", got, want)
+	}
+	if failure.Unwrap() != cause {
+		t.Fatalf("loggerFailure.Unwrap() = %v, want original error %v", failure.Unwrap(), cause)
+	}
+
+	nonError := newLoggerFailure("print", "banner", nil, 42)
+	if nonError.Unwrap() != nil {
+		t.Fatalf("non-error loggerFailure.Unwrap() = %v, want nil", nonError.Unwrap())
+	}
+	if got, want := nonError.Error(), "gbl logger print failed for \"banner\" (int): 42"; got != want {
+		t.Fatalf("non-error loggerFailure.Error() = %q, want %q", got, want)
+	}
+}
+
+func TestEngineProbeLoggerChecksWarnAndError(t *testing.T) {
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	if e.loggerCustom.Load() {
+		t.Fatal("new engine marked the default logger as custom")
+	}
+	if _, ok := e.logger.(*loggerDecorator); ok {
+		t.Fatal("default logger was wrapped")
+	}
+	defaultProbe := &logTestProbeLogger{}
+	e.logger = defaultProbe
+	e.probeLogger()
+	if len(defaultProbe.calls) != 0 {
+		t.Fatalf("default logger probe calls = %#v, want none", defaultProbe.calls)
+	}
+
+	logger := &logTestProbeLogger{}
+	logTestStoreLogger(e, logger)
+	e.probeLogger()
+	if got := strings.Join(logger.calls, ","); got != "warn,error" {
+		t.Fatalf("custom logger probe calls = %q", got)
+	}
+	e.logger = nil
+	e.probeLogger()
+	(&engine{}).probeLogger()
+}
+
+func TestEngineProbeLoggerReportsStageFailure(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	for _, stage := range []string{"warn", "error"} {
+		t.Run(stage, func(t *testing.T) {
+			fatalCalls := logTestCaptureFatal(t)
+			e := newEngine()
+			t.Cleanup(e.cancelStreams)
+			logTestStoreLogger(e, &logTestProbeLogger{panicStage: stage})
+			var recovered any
+			output := logTestCaptureStderr(t, func() {
+				recovered = logTestPanicValue(e.probeLogger)
+			})
+			if recovered != nil {
+				t.Fatalf("probe panic = %T %v, want fatal hook without loggerFailure panic", recovered, recovered)
+			}
+			logTestRequireFatal(t, fatalCalls)
+			if !strings.Contains(output, "gbl logger failure: stage="+stage) {
+				t.Fatalf("probe diagnostic = %q", output)
+			}
+		})
+	}
+}
+
+func TestRunLogsBannerProbeThenStartupSuccess(t *testing.T) {
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	logger := &logTestProbeLogger{}
+	logTestStoreLogger(e, logger)
+	listener := routeTestHoldListener(t)
+	server := routeTestStartServer(t, e, listener)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown after logger probes: %v", err)
+	}
+	routeTestWaitDone(t, server.done, "Run after logger probes")
+	if server.panicValue != nil {
+		t.Fatalf("Run panicked after logger probes: %v", server.panicValue)
+	}
+	if got := strings.Join(logger.calls, ","); got != "print,warn,error,info" {
+		t.Fatalf("startup logger calls = %q, want print,warn,error,info", got)
+	}
+}
+
+func TestRunProbeFailureSkipsStartupSuccess(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	logTestAbortOnFatal(t)
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	logger := &logTestProbeLogger{panicStage: "warn"}
+	logTestStoreLogger(e, logger)
+	listener := routeTestHoldListener(t)
+	e.cfg.Port = routeTestPort(listener.Addr().String())
+	routeTestInjectListener(t, listener)
+
+	done := make(chan any, 1)
+	go func() { done <- testCapturePanic(e.run) }()
+	var recovered any
+	select {
+	case recovered = <-done:
+	case <-time.After(routeTestLifecycleTimeout):
+		t.Fatal("Run did not stop after logger probe failure")
+	}
+	if _, ok := recovered.(logTestFatalSignal); !ok {
+		t.Fatalf("Run panic = %T %v, want test fatal signal", recovered, recovered)
+	}
+	if got := strings.Join(logger.calls, ","); got != "print,warn" {
+		t.Fatalf("startup logger calls = %q, want no success log after failed probe", got)
+	}
+}
+
+func TestLoggerDecoratorDefaultFatalHook(t *testing.T) {
+	const childEnv = "GBL_TEST_LOGGER_FATAL_CHILD"
+	const dirEnv = "GBL_TEST_LOGGER_FATAL_DIR"
+	if os.Getenv(childEnv) == "1" {
+		dir := os.Getenv(dirEnv)
+		osExecutable = func() (string, error) { return filepath.Join(dir, "gbl.test"), nil }
+		decorateLogger(&logTestPanicLogger{}).Info("boom", "key", 1)
+		os.Exit(2)
+	}
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerDecoratorDefaultFatalHook$")
+	cmd.Env = append(os.Environ(), childEnv+"=1", dirEnv+"="+dir)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("default logger fatal hook returned instead of terminating the child process")
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("child process error = %v, want exit status 1; output: %s", err, output)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, loggerFailureFileName))
+	if err != nil {
+		t.Fatalf("read child logger diagnostic: %v", err)
+	}
+	text := string(data)
+	for _, want := range []string{"stage=info", "event=boom key=1", "type=string", `value="info boom"`, "stack:"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("child logger diagnostic = %q, want %q", text, want)
+		}
+	}
+}
+
+func TestLoggerDecoratorNilPanicDefaultFatalHook(t *testing.T) {
+	const childEnv = "GBL_TEST_LOGGER_NIL_PANIC_CHILD"
+	const dirEnv = "GBL_TEST_LOGGER_NIL_PANIC_DIR"
+	if os.Getenv(childEnv) == "1" {
+		dir := os.Getenv(dirEnv)
+		osExecutable = func() (string, error) { return filepath.Join(dir, "gbl.test"), nil }
+		decorateLogger(&logTestValuePanicLogger{}).Info("nil panic")
+		os.Exit(2)
+	}
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerDecoratorNilPanicDefaultFatalHook$")
+	cmd.Env = append(os.Environ(), childEnv+"=1", dirEnv+"="+dir, "GODEBUG=panicnil=1")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("nil-panicking logger returned instead of terminating the child process")
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("child process error = %v, want exit status 1; output: %s", err, output)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, loggerFailureFileName))
+	if err != nil {
+		t.Fatalf("read child logger diagnostic: %v", err)
+	}
+	text := string(data)
+	for _, want := range []string{"stage=info", "event=nil panic", "type=<nil>", "value=<nil>", "stack:"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("child logger diagnostic = %q, want %q", text, want)
+		}
+	}
+}
+
+func TestLoggerDecoratorWritesDiagnosticBeforeFatal(t *testing.T) {
+	dir := t.TempDir()
+	coverageSeamReplace(t, &osExecutable, func() (string, error) {
+		return filepath.Join(dir, "gbl.test"), nil
+	})
+	path := filepath.Join(dir, loggerFailureFileName)
+	var (
+		hookCalled bool
+		hookCode   int
+		hookBody   []byte
+		hookErr    error
+	)
+	coverageSeamReplace(t, &loggerFatal, func(code int) {
+		hookCalled = true
+		hookCode = code
+		hookBody, hookErr = os.ReadFile(path)
+	})
+	cause := errors.New("sink write failed")
+	wrapped := decorateLogger(&logTestValuePanicLogger{value: cause})
+	if recovered := logTestPanicValue(func() { wrapped.Error("request parsing failed", "route", "/x") }); recovered != nil {
+		t.Fatalf("decorated logger panic = %T %v, want no panic after fatal hook", recovered, recovered)
+	}
+	if !hookCalled || hookCode != 1 {
+		t.Fatalf("fatal hook called=%t status=%d, want true and 1", hookCalled, hookCode)
+	}
+	if hookErr != nil {
+		t.Fatalf("read diagnostic from fatal hook: %v", hookErr)
+	}
+	text := string(hookBody)
+	for _, want := range []string{"stage=error", "event=request parsing failed route=/x", fmt.Sprintf("type=%T", cause), `value="sink write failed"`, "stack:"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic visible to fatal hook = %q, want %q", text, want)
+		}
+	}
+}
+
+func TestLoggerFailureDiagnosticFile(t *testing.T) {
+	dir := t.TempDir()
+	coverageSeamReplace(t, &osExecutable, func() (string, error) {
+		return filepath.Join(dir, "gbl.test"), nil
+	})
+	path := filepath.Join(dir, loggerFailureFileName)
+	first := errors.New("first logger failure")
+
+	reportLoggerFailure(newLoggerFailure("info", "request failed", []any{"route", "/x"}, first))
+	reportLoggerFailure(newLoggerFailure("warn", "retry", []any{"attempt", 2}, 42))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read logger failure diagnostic: %v", err)
+	}
+	text := string(data)
+	for _, want := range []string{
+		"stage=info", "event=request failed route=/x", fmt.Sprintf("type=%T", first), `value="first logger failure"`,
+		"stage=warn", "event=retry attempt=2", "type=int", "value=42", "stack:", "TestLoggerFailureDiagnosticFile",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("logger failure file = %q, want %q", text, want)
+		}
+	}
+	if strings.Count(text, "gbl logger failure") != 2 {
+		t.Fatalf("logger failure file = %q, want two appended records", data)
+	}
+	if strings.Index(text, "first logger failure") > strings.Index(text, "value=42") {
+		t.Fatalf("logger failure records are out of order: %q", data)
+	}
+}
+
+func TestLoggerFailureDiagnosticEscapesPanicValue(t *testing.T) {
+	dir := t.TempDir()
+	coverageSeamReplace(t, &osExecutable, func() (string, error) {
+		return filepath.Join(dir, "gbl.test"), nil
+	})
+	reportLoggerFailure(newLoggerFailure("error", "event", nil,
+		"line one\ngbl logger failure forged"))
+	data, err := os.ReadFile(filepath.Join(dir, loggerFailureFileName))
+	if err != nil {
+		t.Fatalf("read logger failure diagnostic: %v", err)
+	}
+	text := string(data)
+	if strings.Count(text, "gbl logger failure: stage=") != 1 {
+		t.Fatalf("panic value forged diagnostic records: %q", text)
+	}
+	if !strings.Contains(text, `value="line one\ngbl logger failure forged"`) {
+		t.Fatalf("panic value was not single-line escaped: %q", text)
+	}
+}
+
+func TestLoggerFailureDiagnosticFileFallback(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*testing.T)
+	}{
+		{name: "executable error", setup: func(t *testing.T) {
+			coverageSeamReplace(t, &osExecutable, func() (string, error) {
+				return "", errors.New("executable unavailable")
+			})
+		}},
+		{name: "open error", setup: func(t *testing.T) {
+			coverageSeamReplace(t, &osExecutable, func() (string, error) {
+				return filepath.Join(t.TempDir(), "missing", "app"), nil
+			})
+		}},
+		{name: "write error", setup: func(t *testing.T) {
+			coverageSeamReplace(t, &loggerFailureOpenFile, func(string) (io.WriteCloser, error) {
+				return &logTestDiagnosticWriter{writeErr: errors.New("disk full")}, nil
+			})
+		}},
+		{name: "close error", setup: func(t *testing.T) {
+			coverageSeamReplace(t, &loggerFailureOpenFile, func(string) (io.WriteCloser, error) {
+				return &logTestDiagnosticWriter{closeErr: errors.New("close failed")}, nil
+			})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.setup(t)
+			output := logTestCaptureStderr(t, func() {
+				reportLoggerFailure(newLoggerFailure("error", "startup aborted", []any{"reason", "bad config"}, errors.New("permission denied")))
+			})
+			if !strings.Contains(output, "permission denied") ||
+				!strings.Contains(output, "diagnostic file failed") {
+				t.Fatalf("fallback diagnostic = %q", output)
+			}
+		})
+	}
+}
+
+func TestPackageLogFunctionsInvokeFatalHook(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
 	logTestReplaceLogger(t, defaultEngine, &logTestPanicLogger{})
-	Info("info")
-	Warn("warn")
-	Error("error")
+	fatalCalls := logTestCaptureFatal(t)
+	for _, call := range []func(){
+		func() { Info("info") },
+		func() { Warn("warn") },
+		func() { Error("error") },
+		func() { Print("print") },
+	} {
+		var recovered any
+		logTestCaptureStderr(t, func() { recovered = logTestPanicValue(call) })
+		if recovered != nil {
+			t.Fatalf("package log panic = %T %v, want fatal hook without loggerFailure panic", recovered, recovered)
+		}
+		logTestRequireFatal(t, fatalCalls)
+	}
 }
 
-func TestFailStartupPreservesReasonWhenLoggerPanics(t *testing.T) {
+func TestFailStartupInvokesLoggerFatalHook(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	logTestAbortOnFatal(t)
 	e := newEngine()
 	t.Cleanup(e.cancelStreams)
 	logTestStoreLogger(e, &logTestPanicLogger{})
 	reason := errors.New("original startup failure")
-	if recovered := logTestPanicValue(func() { e.failStartup(reason) }); recovered != reason {
-		t.Fatalf("failStartup panic = %v, want original reason %v", recovered, reason)
+	var recovered any
+	output := logTestCaptureStderr(t, func() {
+		recovered = logTestPanicValue(func() { e.failStartup(reason) })
+	})
+	if _, ok := recovered.(logTestFatalSignal); !ok {
+		t.Fatalf("failStartup panic = %T %v, want test fatal signal", recovered, recovered)
+	}
+	if !strings.Contains(output, "gbl logger failure: stage=error") {
+		t.Fatalf("failStartup diagnostic = %q", output)
 	}
 }
 
@@ -317,8 +832,9 @@ type logTestLockProbeLogger struct {
 	registered bool
 }
 
-func (*logTestLockProbeLogger) Info(string, ...any) {}
-func (*logTestLockProbeLogger) Warn(string, ...any) {}
+func (*logTestLockProbeLogger) Info(string, ...any)  {}
+func (*logTestLockProbeLogger) Warn(string, ...any)  {}
+func (*logTestLockProbeLogger) Print(string, ...any) {}
 func (l *logTestLockProbeLogger) Error(string, ...any) {
 	if l.engine.assemblyMu.TryLock() {
 		l.lockFree = true
@@ -347,49 +863,246 @@ type logTestReentrantAssemblyLogger struct {
 	calls  int
 }
 
-func (*logTestReentrantAssemblyLogger) Info(string, ...any) {}
-func (*logTestReentrantAssemblyLogger) Warn(string, ...any) {}
+func (*logTestReentrantAssemblyLogger) Info(string, ...any)  {}
+func (*logTestReentrantAssemblyLogger) Warn(string, ...any)  {}
+func (*logTestReentrantAssemblyLogger) Print(string, ...any) {}
 func (l *logTestReentrantAssemblyLogger) Error(string, ...any) {
 	l.calls++
 	l.engine.use(func(*Context) {})
 }
 
 func TestAssemblingFailureLoggerReentryDoesNotRecurse(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	logTestAbortOnFatal(t)
 	e := newEngine()
 	defer e.cancelStreams()
 	e.runState.Store(runStateRunning)
 	logger := &logTestReentrantAssemblyLogger{engine: e}
 	logTestStoreLogger(e, logger)
 
-	if recovered := logTestPanicValue(func() { e.use(func(*Context) {}) }); recovered == nil {
-		t.Fatal("post-Run assembly did not panic")
+	var recovered any
+	logTestCaptureStderr(t, func() {
+		recovered = logTestPanicValue(func() { e.use(func(*Context) {}) })
+	})
+	if _, ok := recovered.(logTestFatalSignal); !ok {
+		t.Fatalf("post-Run assembly panic = %T %v, want Logger fatal signal", recovered, recovered)
 	}
 	if logger.calls != 1 {
 		t.Fatalf("assembly failure logger calls = %d, want 1", logger.calls)
 	}
 }
 
-func TestStdLoggerLevelsAndBanner(t *testing.T) {
+type logTestReentrantStartupLogger struct {
+	engine *engine
+	calls  int
+}
+
+func (*logTestReentrantStartupLogger) Info(string, ...any)  {}
+func (*logTestReentrantStartupLogger) Warn(string, ...any)  {}
+func (*logTestReentrantStartupLogger) Print(string, ...any) {}
+func (l *logTestReentrantStartupLogger) Error(string, ...any) {
+	l.calls++
+	l.engine.failStartup(errors.New("reentrant startup failure"))
+}
+
+func TestFailStartupLoggerReentryDoesNotRecurse(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	logTestAbortOnFatal(t)
+	e := newEngine()
+	defer e.cancelStreams()
+	logger := &logTestReentrantStartupLogger{engine: e}
+	logTestStoreLogger(e, logger)
+	var recovered any
+	logTestCaptureStderr(t, func() {
+		recovered = logTestPanicValue(func() { e.failStartup(errors.New("original startup failure")) })
+	})
+	if _, ok := recovered.(logTestFatalSignal); !ok {
+		t.Fatalf("failStartup panic = %T %v, want Logger fatal signal", recovered, recovered)
+	}
+	if logger.calls != 1 {
+		t.Fatalf("startup failure logger calls = %d, want 1", logger.calls)
+	}
+}
+
+func TestStdLoggerLevelsAndPrint(t *testing.T) {
 	var out bytes.Buffer
-	logger := stdLogger{l: log.New(&out, "", 0)}
+	logger := &stdLogger{l: log.New(&out, "", 0), raw: &out}
 
 	logger.Info("ready", "attempt", 1)
 	logger.Warn("slow", "route", "/x", "duration", time.Second)
 	logger.Error("failed", "error", errors.New("boom"), "retry", true)
-	logger.Banner("line one\nline two")
+	logger.Print("line one\nline two")
 
 	want := "INFO ready attempt=1\n" +
 		"WARN slow route=/x duration=1s\n" +
 		"ERROR failed error=boom retry=true\n" +
-		"\nline one\nline two\n"
+		"line one\nline two\n"
 	if got := out.String(); got != want {
 		t.Fatalf("stdLogger output = %q, want %q", got, want)
 	}
 }
 
+type logTestSplitWriter struct {
+	mu        sync.Mutex
+	body      bytes.Buffer
+	active    int
+	maxActive int
+}
+
+func (w *logTestSplitWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.active++
+	w.maxActive = max(w.maxActive, w.active)
+	w.mu.Unlock()
+
+	middle := len(p) / 2
+	w.mu.Lock()
+	_, _ = w.body.Write(p[:middle])
+	w.mu.Unlock()
+	runtime.Gosched()
+	w.mu.Lock()
+	_, _ = w.body.Write(p[middle:])
+	w.active--
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *logTestSplitWriter) snapshot() (string, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.body.String(), w.maxActive
+}
+
+func TestStdLoggerSerializesPrintWithLevels(t *testing.T) {
+	const (
+		workers = 16
+		rounds  = 32
+	)
+	sink := &logTestSplitWriter{}
+	logger := &stdLogger{l: log.New(sink, "", 0), raw: sink}
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for round := range rounds {
+				event := fmt.Sprintf("%d-%d", worker, round)
+				switch (worker + round) % 4 {
+				case 0:
+					logger.Info(event)
+				case 1:
+					logger.Warn(event)
+				case 2:
+					logger.Error(event)
+				case 3:
+					logger.Print(event)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	body, maxActive := sink.snapshot()
+	if maxActive != 1 {
+		t.Fatalf("concurrent sink writes = %d, want serialized frames", maxActive)
+	}
+	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	if len(lines) != workers*rounds {
+		t.Fatalf("log line count = %d, want %d; body: %q", len(lines), workers*rounds, body)
+	}
+	seen := make(map[string]int, len(lines))
+	for _, line := range lines {
+		seen[line]++
+	}
+	for worker := range workers {
+		for round := range rounds {
+			event := fmt.Sprintf("%d-%d", worker, round)
+			var want string
+			switch (worker + round) % 4 {
+			case 0:
+				want = "INFO " + event
+			case 1:
+				want = "WARN " + event
+			case 2:
+				want = "ERROR " + event
+			case 3:
+				want = event
+			}
+			if seen[want] != 1 {
+				t.Errorf("frame %q count = %d, want 1; body: %q", want, seen[want], body)
+			}
+		}
+	}
+}
+
+type logTestBlockingStringer struct {
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (s logTestBlockingStringer) String() string {
+	close(s.entered)
+	<-s.release
+	return "blocked"
+}
+
+func TestStdLoggerFormatsOutsideWriteLock(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	logger := &stdLogger{l: log.New(io.Discard, "", 0), raw: io.Discard}
+	infoDone := make(chan struct{})
+	go func() {
+		logger.Info("event", "value", logTestBlockingStringer{entered: entered, release: release})
+		close(infoDone)
+	}()
+	testWait(t, entered, "blocked log formatting")
+	printDone := make(chan struct{})
+	go func() {
+		logger.Print("independent frame")
+		close(printDone)
+	}()
+	select {
+	case <-printDone:
+	case <-time.After(5 * time.Second):
+		unblock()
+		<-infoDone
+		t.Fatal("Print waited for log formatting to release the write lock")
+	}
+	unblock()
+	testWait(t, infoDone, "blocked log formatting to finish")
+}
+
+func TestStdLoggerPrintBypassesColorWriter(t *testing.T) {
+	var raw, colored bytes.Buffer
+	logger := &stdLogger{
+		l:   log.New(colorWriter{w: &colored, enabled: true}, "", 0),
+		raw: &raw,
+	}
+	logger.Print("prefix INFO text")
+	if got, want := raw.String(), "prefix INFO text\n"; got != want {
+		t.Fatalf("raw Print output = %q, want %q", got, want)
+	}
+	if colored.Len() != 0 {
+		t.Fatalf("Print reached colorWriter: %q", colored.String())
+	}
+}
+
+func TestStdLoggerPrintFormatsFieldsWithoutLevelOrTime(t *testing.T) {
+	var out bytes.Buffer
+	logger := &stdLogger{l: log.New(&out, "", log.LstdFlags), raw: &out}
+	logger.Print("raw\nblock", "key", "two words", "attempt", 3)
+	logger.Print("tail", "value")
+	if got, want := out.String(), "raw\nblock key=\"two words\" attempt=3\ntail value\n"; got != want {
+		t.Fatalf("Print output = %q, want %q", got, want)
+	}
+}
+
 func TestStdLoggerEscapesControlCharacters(t *testing.T) {
 	var out bytes.Buffer
-	logger := stdLogger{l: log.New(&out, "", 0)}
+	logger := &stdLogger{l: log.New(&out, "", 0), raw: &out}
 
 	logger.Info("line\nbreak", "key\r\n", "value\\literal\x1b[31m", "error", errors.New("bad\nline"))
 
@@ -404,20 +1117,20 @@ func TestStdLoggerDoesNotPanicForPanickingValues(t *testing.T) {
 	var nilStringer *logTestPanicStringer
 	tests := []struct {
 		name string
-		log  func(stdLogger)
+		log  func(*stdLogger)
 		want string
 	}{
-		{name: "Info", log: func(l stdLogger) { l.Info("event", "value", &logTestPanicStringer{}) }, want: "INFO event value=\"%!v(PANIC=String method: stringer boom)\"\n"},
-		{name: "Warn", log: func(l stdLogger) { l.Warn("event", "value", &logTestPanicError{}) }, want: "WARN event value=\"%!v(PANIC=Error method: error boom)\"\n"},
-		{name: "Error", log: func(l stdLogger) { l.Error("event", "value", &logTestPanicFormatter{}) }, want: "ERROR event value=\"%!v(PANIC=Format method: formatter boom)\"\n"},
-		{name: "typed nil error", log: func(l stdLogger) { l.Error("event", "value", nilError) }, want: "ERROR event value=<nil>\n"},
-		{name: "typed nil Stringer", log: func(l stdLogger) { l.Info("event", "value", nilStringer) }, want: "INFO event value=<nil>\n"},
+		{name: "Info", log: func(l *stdLogger) { l.Info("event", "value", &logTestPanicStringer{}) }, want: "INFO event value=\"%!v(PANIC=String method: stringer boom)\"\n"},
+		{name: "Warn", log: func(l *stdLogger) { l.Warn("event", "value", &logTestPanicError{}) }, want: "WARN event value=\"%!v(PANIC=Error method: error boom)\"\n"},
+		{name: "Error", log: func(l *stdLogger) { l.Error("event", "value", &logTestPanicFormatter{}) }, want: "ERROR event value=\"%!v(PANIC=Format method: formatter boom)\"\n"},
+		{name: "typed nil error", log: func(l *stdLogger) { l.Error("event", "value", nilError) }, want: "ERROR event value=<nil>\n"},
+		{name: "typed nil Stringer", log: func(l *stdLogger) { l.Info("event", "value", nilStringer) }, want: "INFO event value=<nil>\n"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
-			logger := stdLogger{l: log.New(&out, "", 0)}
+			logger := &stdLogger{l: log.New(&out, "", 0), raw: &out}
 			if recovered := logTestPanicValue(func() { tt.log(logger) }); recovered != nil {
 				t.Errorf("logger panicked: %v", recovered)
 			}
@@ -482,39 +1195,37 @@ func TestNewStdLoggerUsesPrivateSink(t *testing.T) {
 	}
 }
 
-func TestSetLoggerRoutesLevelsAndRejectsNil(t *testing.T) {
-	previous := defaultEngine.logger.Load()
+func TestSetLoggerRoutesLevelsAndRejectsRepeat(t *testing.T) {
+	previous := defaultEngine.logger
+	previousCustom := defaultEngine.loggerCustom.Load()
 	previousRunState := defaultEngine.runState.Load()
 	defaultEngine.runState.Store(runStateIdle)
 	t.Cleanup(func() {
-		defaultEngine.logger.Store(previous)
+		defaultEngine.logger = previous
+		defaultEngine.loggerCustom.Store(previousCustom)
 		defaultEngine.runState.Store(previousRunState)
 	})
 
 	first := &logTestCaptureLogger{}
 	SetLogger(first)
-	if defaultEngine.currentLogger() != first {
-		t.Fatal("SetLogger did not install the supplied logger")
-	}
 	Info("info event", "key", 1)
 	Warn("warn event", "key", 2)
 	Error("error event", "key", 3)
-	if recovered := logTestPanicValue(func() { SetLogger(nil) }); recovered == nil {
-		t.Fatal("SetLogger(nil) did not panic")
-	}
-	if defaultEngine.currentLogger() != first {
-		t.Fatal("rejected SetLogger(nil) replaced the working logger")
-	}
-
+	Print("print event", "key", 4)
 	second := &logTestCaptureLogger{}
-	SetLogger(second)
-	Info("replacement", "ok", true)
+	recovered := logTestPanicValue(func() { SetLogger(second) })
+	if recovered != "gbl.SetLogger may only be called once" {
+		t.Fatalf("second SetLogger panic = %#v", recovered)
+	}
+	Info("after rejected", "ok", true)
 
 	want := []logTestRecord{
 		{level: "INFO", msg: "info event", kv: []any{"key", 1}},
 		{level: "WARN", msg: "warn event", kv: []any{"key", 2}},
 		{level: "ERROR", msg: "error event", kv: []any{"key", 3}},
-		{level: "ERROR", msg: "startup aborted", kv: []any{"reason", "gbl: SetLogger requires a non-nil Logger"}},
+		{level: "PRINT", msg: "print event", kv: []any{"key", 4}},
+		{level: "ERROR", msg: "startup aborted", kv: []any{"reason", "gbl.SetLogger may only be called once"}},
+		{level: "INFO", msg: "after rejected", kv: []any{"ok", true}},
 	}
 	if len(first.records) != len(want) {
 		t.Fatalf("first logger received %d records, want %d", len(first.records), len(want))
@@ -524,18 +1235,20 @@ func TestSetLoggerRoutesLevelsAndRejectsNil(t *testing.T) {
 			t.Errorf("record %d = %#v, want %#v", i, record, want[i])
 		}
 	}
-	if len(second.records) != 1 || second.records[0].msg != "replacement" {
-		t.Fatalf("replacement logger records = %#v", second.records)
+	if len(second.records) != 0 {
+		t.Fatalf("rejected logger records = %#v", second.records)
 	}
 }
 
 func TestSetLoggerIsFrozenAfterRunClaim(t *testing.T) {
-	previous := defaultEngine.logger.Load()
-	previousLogger := defaultEngine.currentLogger()
+	previous := defaultEngine.logger
+	previousLogger := defaultEngine.logger
+	previousCustom := defaultEngine.loggerCustom.Load()
 	previousRunState := defaultEngine.runState.Load()
 	defaultEngine.runState.Store(runStateRunning)
 	t.Cleanup(func() {
-		defaultEngine.logger.Store(previous)
+		defaultEngine.logger = previous
+		defaultEngine.loggerCustom.Store(previousCustom)
 		defaultEngine.runState.Store(previousRunState)
 	})
 
@@ -543,23 +1256,14 @@ func TestSetLoggerIsFrozenAfterRunClaim(t *testing.T) {
 	if recovered != "gbl.SetLogger must be called before Run; the engine is read-only while serving" {
 		t.Fatalf("SetLogger panic = %#v", recovered)
 	}
-	if defaultEngine.currentLogger() != previousLogger {
+	if defaultEngine.logger != previousLogger {
 		t.Fatal("rejected SetLogger changed the logger")
 	}
 }
 
-func TestEngineSetLoggerRejectsNilAndFailStartup(t *testing.T) {
+func TestEngineSetLoggerInstallsOnceAndFailStartup(t *testing.T) {
 	e := newEngine()
 	defer e.cancelStreams()
-	initial := &logTestCaptureLogger{}
-	logTestStoreLogger(e, initial)
-	if recovered := logTestPanicValue(func() { e.setLogger(nil) }); recovered == nil {
-		t.Fatal("engine.setLogger(nil) did not panic")
-	}
-	if e.currentLogger() != initial {
-		t.Fatal("rejected engine.setLogger(nil) replaced the logger")
-	}
-
 	capture := &logTestCaptureLogger{}
 	e.setLogger(capture)
 	reason := errors.New("startup failure")
