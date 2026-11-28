@@ -52,11 +52,12 @@ func validMultipartBoundaryToken(boundary string) bool {
 }
 
 // parseRequestParameters collects handler-bindable inputs for the request:
-// form values, uploaded files, the JSON body buffer and whether a JSON body
-// with actual content is present. queryKeys may be the startup-prepared set from
-// a bind plan or a plain slice for direct callers. Route handlers parse only
-// planned form keys, and Request.Form/PostForm expose that selected namespace.
-// The body buffer is pooled; the caller must release it once binding is done.
+// selected form values, uploaded files, the JSON body buffer and whether a JSON
+// body with actual content is present. queryKeys may be the startup-prepared set
+// from a bind plan or a plain slice for direct callers. Route handlers parse only
+// planned form keys into an independent pooledForm, while Request.Form/PostForm
+// retain the complete native view for application code. The JSON body buffer is
+// pooled; the caller must release it once binding is done.
 // The returned flag already folds
 // in the non-empty check, so a whitespace-only JSON body fails here and a body
 // that passes is never scanned again downstream.
@@ -161,77 +162,59 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 		// larger amount to disk merely because the aggregate threshold is higher.
 		memory = min(memory, maxUpload)
 
-		if r.MultipartForm == nil {
-			if err := parseMultipartBody(r, boundary, maxUpload, memory, originalBody); err != nil {
-				return nil, nil, nil, false, err
-			}
-		}
-		if r.PostForm == nil {
-			r.PostForm = make(url.Values)
-		}
-		// ReadForm combines query and body values with query first. Binding uses
-		// body-wins precedence, so publish that same merged view on Request.Form.
-		merged := mergeFormBodyWins(queryValues(r), r.PostForm)
-		r.Form = merged
-		form = &pooledForm{values: merged, large: true}
 		if r.MultipartForm != nil {
-			files = r.MultipartForm.File
-		}
-		// Defense in depth for custom MultipartForm values installed by middleware.
-		for _, headers := range files {
-			for _, hdr := range headers {
-				if hdr != nil && hdr.Size > maxUpload {
-					cleanupParsedMultipart(r)
-					return nil, nil, nil, false, requestBodyTooLargeError
-				}
+			// A pre-populated form may own temporary files and bypasses GBL's
+			// bounded parser. Middleware must leave multipart parsing to GBL.
+			cleanupParsedMultipart(r)
+			r.MultipartForm = nil
+			return nil, nil, nil, false, &requestClientError{
+				err: errors.New("multipart parsing rejected pre-populated Request.MultipartForm"),
 			}
 		}
+		if err := parseMultipartBody(r, boundary, maxUpload, memory, originalBody); err != nil {
+			return nil, nil, nil, false, err
+		}
+		// Multipart ParseForm keeps query values before body values. PostForm
+		// retains every body field, while binding remains body-first and selective.
+		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(r.PostForm)))
+		if selective {
+			form = acquirePooledForm(keyCount)
+			form.appendSelectedValues(r.PostForm, keySet)
+			mergeQueryViews(r, r.Form, form, keySet)
+		} else {
+			appendQueryValues(r.Form, r.URL.RawQuery)
+		}
+		appendFormValues(r.Form, r.PostForm)
+		if !selective {
+			form = &pooledForm{values: r.Form, valuesExternal: true, large: true}
+		}
+		files = r.MultipartForm.File
 
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:
-		// The body is decoded directly rather than through r.ParseForm because
-		// ParseForm would parse the URL query a second time: queryValues below
-		// owns that single parse. prepareRequestBody rejects known oversized
-		// lengths early and bounds unknown-length streams with MaxBytesReader.
-		if r.Body != nil {
-			buf := bodyBufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
-			if r.ContentLength > int64(buf.Cap()) {
-				buf.Grow(int(r.ContentLength))
-			}
-			if _, readErr := buf.ReadFrom(r.Body); readErr != nil {
-				releaseBodyBuffer(buf)
-				return nil, nil, nil, false, classifyBodyReadError(readErr)
-			}
-			var parseErr error
-			if selective {
-				form, parseErr = formValuesForSet(buf.Bytes(), keySet)
-			} else {
-				values, queryErr := url.ParseQuery(string(buf.Bytes()))
-				parseErr = queryErr
-				if values != nil {
-					form = &pooledForm{values: values, large: true}
-				}
-			}
-			releaseBodyBuffer(buf)
-			if parseErr != nil {
-				return nil, nil, nil, false, &requestClientError{err: parseErr}
-			}
+		// The complete body is decoded for the native Request views, while the
+		// pooled binding form selects only planned keys from the same owned buffer.
+		// This avoids both ParseForm's second query parse and a second body copy.
+		form = acquirePooledForm(keyCount)
+		if err := form.readURLEncodedBody(r); err != nil {
+			releasePooledForm(form)
+			return nil, nil, nil, false, classifyBodyReadError(err)
 		}
-		if form == nil {
-			if selective {
-				form = acquirePooledForm(len(keySet))
-			} else {
-				form = &pooledForm{values: make(url.Values), large: true}
-			}
+		postForm, parseErr := form.parseNativeAndSelected(keySet, selective)
+		if parseErr != nil {
+			releasePooledForm(form)
+			return nil, nil, nil, false, &requestClientError{err: parseErr}
 		}
-		// Body fields win over query on shared keys; planned keys survive selection.
+		r.PostForm = postForm
+		// URL-encoded ParseForm keeps body values before query values.
+		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(postForm)))
+		appendFormValues(r.Form, postForm)
 		if selective {
-			form.mergeQuery(r, keySet)
+			mergeQueryViews(r, r.Form, form, keySet)
 		} else {
-			mergeSelectedFormInPlace(queryValues(r), form.values)
+			appendQueryValues(r.Form, r.URL.RawQuery)
+			form.values = r.Form
+			form.valuesExternal = true
 		}
-		r.PostForm = form.values
-		r.Form = form.values
 
 	default:
 		// Unsupported body media types are not interpreted as parameters.
@@ -314,7 +297,7 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 		return classifyMultipartParseError(err)
 	}
 	r.MultipartForm = parsed
-	r.PostForm = parsed.Value
+	r.PostForm = cloneFormValues(parsed.Value)
 	return nil
 }
 

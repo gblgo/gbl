@@ -391,6 +391,7 @@ func bindStructFieldsState(t reflect.Type, fields []structField, src *nameSource
 }
 
 // bindStructFieldsInto binds nested fields without allocating temporary field values.
+// Path values override text leaves; file fields keep their upload binding.
 func bindStructFieldsInto(result reflect.Value, fields []structField, src *nameSources,
 	state *formBindState) error {
 	t := result.Type()
@@ -407,7 +408,7 @@ func bindStructFieldsInto(result reflect.Value, fields []structField, src *nameS
 
 	for _, field := range fields {
 		dst := fieldByIndex(result, field.index)
-		if pathValue, ok := src.pathGet(field.name); ok {
+		if pathValue, ok := src.pathGet(field.name); ok && !isFileHeaderType(dst.Type()) {
 			if err := setTextValue(dst, []string{pathValue}); err != nil {
 				return fmt.Errorf("path field %q: %w", field.name, err)
 			}

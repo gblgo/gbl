@@ -14,25 +14,11 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 )
-
-const requestTestMultipartBoundary = "requestTestMultipartBoundary"
-
-type requestTestLogger struct{}
-
-func (requestTestLogger) Info(string, ...any)  {}
-func (requestTestLogger) Warn(string, ...any)  {}
-func (requestTestLogger) Error(string, ...any) {}
-
-type requestTestUpload struct {
-	field    string
-	filename string
-	body     []byte
-}
 
 type requestTestValidated struct {
 	Name string
@@ -59,11 +45,24 @@ func (r *requestTestReadCounter) Read(p []byte) (int, error) {
 
 func (*requestTestReadCounter) Close() error { return nil }
 
+type requestTestCapacityReader struct {
+	reader   io.Reader
+	firstCap int
+}
+
+func (r *requestTestCapacityReader) Read(p []byte) (int, error) {
+	if r.firstCap == 0 {
+		r.firstCap = cap(p)
+	}
+	return r.reader.Read(p)
+}
+
+func (*requestTestCapacityReader) Close() error { return nil }
+
 func requestTestEngine(t *testing.T, method, path string, fn any, names []string, middleware ...HandlerFunc) *engine {
 	t.Helper()
-	e := newEngine()
-	logTestStoreLogger(e, requestTestLogger{})
-	t.Cleanup(e.cancelStreams)
+	e := testNewEngine(t)
+	logTestStoreLogger(e, testDiscardLogger{})
 
 	m, ok := methodOf(method)
 	if !ok {
@@ -109,19 +108,6 @@ func requestTestEngine(t *testing.T, method, path string, fn any, names []string
 	return e
 }
 
-func requestTestLimits(t *testing.T, body, memory, upload int64) {
-	t.Helper()
-	oldBody, oldMemory, oldUpload := maxBodySize.Load(), maxFileMemory.Load(), maxUploadFileSize.Load()
-	maxBodySize.Store(body)
-	maxFileMemory.Store(memory)
-	maxUploadFileSize.Store(upload)
-	t.Cleanup(func() {
-		maxBodySize.Store(oldBody)
-		maxFileMemory.Store(oldMemory)
-		maxUploadFileSize.Store(oldUpload)
-	})
-}
-
 func requestTestParse(t *testing.T, r *http.Request, keys []string) (url.Values, filesMap, *bytes.Buffer, bool, error) {
 	t.Helper()
 	form, files, body, jsonMedia, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, keys)
@@ -135,48 +121,6 @@ func requestTestParse(t *testing.T, r *http.Request, keys []string) (url.Values,
 		}
 	})
 	return form.urlValues(), files, body, jsonMedia, err
-}
-
-func requestTestMultipartBody(tb testing.TB, fields url.Values, uploads ...requestTestUpload) []byte {
-	tb.Helper()
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	if err := writer.SetBoundary(requestTestMultipartBoundary); err != nil {
-		tb.Fatalf("set deterministic multipart boundary: %v", err)
-	}
-	keys := make([]string, 0, len(fields))
-	for key := range fields {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		for _, value := range fields[key] {
-			if err := writer.WriteField(key, value); err != nil {
-				tb.Fatalf("write multipart field %q: %v", key, err)
-			}
-		}
-	}
-	for _, upload := range uploads {
-		part, err := writer.CreateFormFile(upload.field, upload.filename)
-		if err != nil {
-			tb.Fatalf("create multipart file %q: %v", upload.filename, err)
-		}
-		if _, err := part.Write(upload.body); err != nil {
-			tb.Fatalf("write multipart file %q: %v", upload.filename, err)
-		}
-	}
-	if err := writer.Close(); err != nil {
-		tb.Fatalf("close multipart writer: %v", err)
-	}
-	return body.Bytes()
-}
-
-func requestTestNewMultipart(tb testing.TB, target string, fields url.Values, uploads ...requestTestUpload) (*http.Request, []byte) {
-	tb.Helper()
-	body := requestTestMultipartBody(tb, fields, uploads...)
-	r := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
-	r.Header.Set(contentType, multipartFormData+"; boundary="+requestTestMultipartBoundary)
-	return r, body
 }
 
 func requestTestReadHeader(tb testing.TB, header *multipart.FileHeader) ([]byte, string, error) {
@@ -246,26 +190,64 @@ func TestRequestURLEncodedFormAndPostForm(t *testing.T) {
 				"bodyOnly":  {"yes"},
 				"tag":       {"a", "b"},
 			}
-			wantPost := wantForm
+			wantPost := url.Values{
+				"name":     {"body"},
+				"bodyOnly": {"yes"},
+				"tag":      {"a", "b"},
+			}
 			if !reflect.DeepEqual(form, wantForm) {
 				t.Fatalf("merged form = %#v, want %#v", form, wantForm)
 			}
 			if !reflect.DeepEqual(r.PostForm, wantPost) {
 				t.Fatalf("Request.PostForm = %#v, want %#v", r.PostForm, wantPost)
 			}
-			if !reflect.DeepEqual(r.Form, wantForm) {
-				t.Fatalf("Request.Form = %#v, want merged body-wins form %#v", r.Form, wantForm)
+			wantNativeForm := url.Values{
+				"name":      {"body", "query"},
+				"queryOnly": {"yes"},
+				"bodyOnly":  {"yes"},
+				"tag":       {"a", "b"},
+			}
+			if !reflect.DeepEqual(r.Form, wantNativeForm) {
+				t.Fatalf("Request.Form = %#v, want native body-then-query view %#v", r.Form, wantNativeForm)
+			}
+		})
+	}
+}
+
+func TestRequestURLEncodedNativeSelectionBranches(t *testing.T) {
+	t.Run("empty pairs are ignored", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader("&name=ok&&tag=a&"))
+		r.Header.Set(contentType, xWwwFormUrlencoded)
+		form, _, _, _, err := requestTestParse(t, r, []string{"name", "tag"})
+		if err != nil {
+			t.Fatalf("parse empty query pairs: %v", err)
+		}
+		want := url.Values{"name": {"ok"}, "tag": {"a"}}
+		if !reflect.DeepEqual(form, want) {
+			t.Fatalf("selected form = %#v, want %#v", form, want)
+		}
+	})
+
+	for _, body := range []string{"name=ok;tag=a", "%zz=value", "name=%zz"} {
+		t.Run(body, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader(body))
+			r.Header.Set(contentType, xWwwFormUrlencoded)
+			_, _, _, _, err := requestTestParse(t, r, []string{"name"})
+			var clientError *requestClientError
+			if !errors.As(err, &clientError) {
+				t.Fatalf("parse error = %v, want requestClientError", err)
 			}
 		})
 	}
 }
 
 func TestRequestMultipartFormAndPostForm(t *testing.T) {
-	r, _ := requestTestNewMultipart(t, "/form?name=query&queryOnly=yes", url.Values{
+	r, _ := testNewMultipart(t, "/form?name=query&queryOnly=yes", url.Values{
 		"name":     {"body"},
 		"bodyOnly": {"yes"},
 		"tag":      {"a", "b"},
-	}, requestTestUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
+		"noise":    {"ignored"},
+	}, testUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
 	form, files, body, jsonMedia, err := requestTestParse(t, r, []string{"name", "queryOnly", "bodyOnly", "tag", "upload"})
 	if err != nil {
 		t.Fatalf("parse multipart body: %v", err)
@@ -283,15 +265,34 @@ func TestRequestMultipartFormAndPostForm(t *testing.T) {
 		"name":     {"body"},
 		"bodyOnly": {"yes"},
 		"tag":      {"a", "b"},
+		"noise":    {"ignored"},
 	}
 	if !reflect.DeepEqual(form, wantForm) {
-		t.Fatalf("merged form = %#v, want %#v", form, wantForm)
+		t.Fatalf("selected binding form = %#v, want %#v", form, wantForm)
 	}
 	if !reflect.DeepEqual(r.PostForm, wantPost) {
 		t.Fatalf("Request.PostForm = %#v, want %#v", r.PostForm, wantPost)
 	}
-	if !reflect.DeepEqual(r.Form, wantForm) {
-		t.Fatalf("Request.Form = %#v, want the same body-wins view as binding %#v", r.Form, wantForm)
+	if !reflect.DeepEqual(url.Values(r.MultipartForm.Value), wantPost) {
+		t.Fatalf("MultipartForm.Value = %#v, want complete body %#v", r.MultipartForm.Value, wantPost)
+	}
+	wantNativeForm := url.Values{
+		"name":      {"query", "body"},
+		"queryOnly": {"yes"},
+		"bodyOnly":  {"yes"},
+		"tag":       {"a", "b"},
+		"noise":     {"ignored"},
+	}
+	if !reflect.DeepEqual(r.Form, wantNativeForm) {
+		t.Fatalf("Request.Form = %#v, want the complete merged view %#v", r.Form, wantNativeForm)
+	}
+	r.PostForm.Set("post-only", "post")
+	if got := url.Values(r.MultipartForm.Value).Get("post-only"); got != empty {
+		t.Fatalf("PostForm mutation leaked into MultipartForm.Value: %q", got)
+	}
+	url.Values(r.MultipartForm.Value).Set("multipart-only", "multipart")
+	if got := r.PostForm.Get("multipart-only"); got != empty {
+		t.Fatalf("MultipartForm.Value mutation leaked into PostForm: %q", got)
 	}
 	headers := files["upload"]
 	if len(headers) != 1 || headers[0].Filename != "a.txt" || headers[0].Size != 3 {
@@ -299,31 +300,83 @@ func TestRequestMultipartFormAndPostForm(t *testing.T) {
 	}
 }
 
-func TestRequestURLEncodedFormAndPostFormShareSelectedView(t *testing.T) {
-	r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader("name=body&tag=a&tag=b"))
+func TestRequestNativeFormRepeatedValueOrder(t *testing.T) {
+	t.Run("urlencoded body then query", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/form?tag=q1&tag=q2",
+			strings.NewReader("tag=b1&tag=b2"))
+		r.Header.Set(contentType, xWwwFormUrlencoded)
+		form, _, _, _, err := requestTestParse(t, r, []string{"tag"})
+		if err != nil {
+			t.Fatalf("parse urlencoded repeated values: %v", err)
+		}
+		wantBinding := url.Values{"tag": {"b1", "b2"}}
+		if !reflect.DeepEqual(form, wantBinding) {
+			t.Fatalf("binding form = %#v, want body-first %#v", form, wantBinding)
+		}
+		wantNative := url.Values{"tag": {"b1", "b2", "q1", "q2"}}
+		if !reflect.DeepEqual(r.Form, wantNative) {
+			t.Fatalf("Request.Form = %#v, want native body-then-query %#v", r.Form, wantNative)
+		}
+	})
+
+	t.Run("multipart query then body", func(t *testing.T) {
+		r, _ := testNewMultipart(t, "/form?tag=q1&tag=q2", url.Values{
+			"tag": {"b1", "b2"},
+		})
+		form, _, _, _, err := requestTestParse(t, r, []string{"tag"})
+		if err != nil {
+			t.Fatalf("parse multipart repeated values: %v", err)
+		}
+		wantBinding := url.Values{"tag": {"b1", "b2"}}
+		if !reflect.DeepEqual(form, wantBinding) {
+			t.Fatalf("binding form = %#v, want body-first %#v", form, wantBinding)
+		}
+		wantNative := url.Values{"tag": {"q1", "q2", "b1", "b2"}}
+		if !reflect.DeepEqual(r.Form, wantNative) {
+			t.Fatalf("Request.Form = %#v, want native query-then-body %#v", r.Form, wantNative)
+		}
+	})
+}
+
+func TestRequestURLEncodedFormAndPostFormKeepIndependentNativeViews(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/form?name=query&queryOnly=yes",
+		strings.NewReader("name=body&tag=a&tag=b&noise=ignored"))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
-	_, _, _, _, err := requestTestParse(t, r, []string{"name", "tag"})
+	form, _, _, _, err := requestTestParse(t, r, []string{"name", "tag", "queryOnly"})
 	if err != nil {
 		t.Fatalf("parse urlencoded body: %v", err)
 	}
-	if r.Form == nil || r.PostForm == nil {
-		t.Fatalf("Request.Form/PostForm must both be populated: form=%#v post=%#v", r.Form, r.PostForm)
+	if !reflect.DeepEqual(form, url.Values{
+		"name": {"body"}, "tag": {"a", "b"}, "queryOnly": {"yes"},
+	}) {
+		t.Fatalf("binding selection = %#v, want planned fields only", form)
 	}
+	if !reflect.DeepEqual(r.PostForm, url.Values{
+		"name": {"body"}, "tag": {"a", "b"}, "noise": {"ignored"},
+	}) {
+		t.Fatalf("Request.PostForm = %#v, want the complete body", r.PostForm)
+	}
+	if !reflect.DeepEqual(r.Form, url.Values{
+		"name": {"body", "query"}, "tag": {"a", "b"}, "noise": {"ignored"}, "queryOnly": {"yes"},
+	}) {
+		t.Fatalf("Request.Form = %#v, want the complete merged view", r.Form)
+	}
+
 	r.Form.Set("formOnly", "value")
-	if got := r.PostForm.Get("formOnly"); got != "value" {
-		t.Fatalf("shared Request.Form/PostForm value = %q, want value", got)
+	if _, ok := r.PostForm["formOnly"]; ok {
+		t.Fatal("Request.Form mutation leaked into Request.PostForm")
 	}
 	r.PostForm.Set("postOnly", "value")
-	if got := r.Form.Get("postOnly"); got != "value" {
-		t.Fatalf("shared Request.PostForm/Form value = %q, want value", got)
+	if _, ok := r.Form["postOnly"]; ok {
+		t.Fatal("Request.PostForm mutation leaked into Request.Form")
 	}
 	r.Form["tag"][0] = "form"
-	if got := r.PostForm["tag"][0]; got != "form" {
-		t.Fatalf("shared Request.Form/PostForm slice value = %q, want form", got)
+	if got := r.PostForm["tag"][0]; got != "a" {
+		t.Fatalf("Request.Form slice mutation changed PostForm: %q", got)
 	}
 	r.PostForm["tag"][1] = "post"
-	if got := r.Form["tag"][1]; got != "post" {
-		t.Fatalf("shared Request.PostForm/Form slice value = %q, want post", got)
+	if got := r.Form["tag"][1]; got != "b" {
+		t.Fatalf("Request.PostForm slice mutation changed Form: %q", got)
 	}
 }
 
@@ -350,7 +403,7 @@ func TestRequestQuerySelectiveParsing(t *testing.T) {
 }
 
 func TestRequestBodyMethodPolicy(t *testing.T) {
-	requestTestLimits(t, 16, 8, 128)
+	testWithLimits(t, 16, 8, 128)
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete, http.MethodOptions} {
 		t.Run(method+" ignores body", func(t *testing.T) {
 			counter := &requestTestReadCounter{reader: strings.NewReader(strings.Repeat("x", 128))}
@@ -437,7 +490,7 @@ func TestClassifyBodyReadErrorPreservesSizeSentinel(t *testing.T) {
 
 func TestRequestBodyLimit(t *testing.T) {
 	const limit = 64
-	requestTestLimits(t, limit, 8, limit)
+	testWithLimits(t, limit, 8, limit)
 
 	jsonPrefix, jsonSuffix := `{"value":"`, `"}`
 	for _, mediaType := range []string{applicationJson, xWwwFormUrlencoded} {
@@ -473,14 +526,14 @@ func TestRequestBodyLimit(t *testing.T) {
 	})
 
 	t.Run("multipart total body", func(t *testing.T) {
-		r, payload := requestTestNewMultipart(t, "/limit", nil, requestTestUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
+		r, payload := testNewMultipart(t, "/limit", nil, testUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
 		maxBodySize.Store(int64(len(payload)))
 		_, _, _, _, err := requestTestParse(t, r, nil)
 		if err != nil {
 			t.Fatalf("multipart body exactly at limit rejected: %v", err)
 		}
 
-		r, _ = requestTestNewMultipart(t, "/limit", nil, requestTestUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
+		r, _ = testNewMultipart(t, "/limit", nil, testUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
 		maxBodySize.Store(int64(len(payload) - 1))
 		_, _, _, _, err = requestTestParse(t, r, nil)
 		if !errors.Is(err, requestBodyTooLargeError) {
@@ -513,7 +566,7 @@ func TestPooledFormValuesSurviveRelease(t *testing.T) {
 
 func TestRequestBodyLimitAppliedBeforeMiddleware(t *testing.T) {
 	const limit = 32
-	requestTestLimits(t, limit, 8, 128)
+	testWithLimits(t, limit, 8, 128)
 
 	t.Run("known oversize skips middleware", func(t *testing.T) {
 		middlewareCalled := false
@@ -541,7 +594,7 @@ func TestRequestBodyLimitAppliedBeforeMiddleware(t *testing.T) {
 		var readErr error
 		e := requestTestEngine(t, http.MethodPost, "/limited", func(name string) string { return name }, []string{"name"},
 			func(c *Context) {
-				_, readErr = io.ReadAll(c.Request.Body)
+				_, readErr = io.ReadAll(c.Body())
 				c.AbortWithStatusString(http.StatusRequestEntityTooLarge, "limited")
 			})
 		payload := "name=" + strings.Repeat("x", limit)
@@ -561,67 +614,6 @@ func TestRequestBodyLimitAppliedBeforeMiddleware(t *testing.T) {
 		}
 	})
 
-	t.Run("middleware replacement is limited during parsing", func(t *testing.T) {
-		handlerCalled := false
-		e := requestTestEngine(t, http.MethodPost, "/limited", func(name string) string {
-			handlerCalled = true
-			return name
-		}, []string{"name"}, func(c *Context) {
-			c.Request.Body = io.NopCloser(strings.NewReader("name=" + strings.Repeat("x", limit)))
-			c.Request.ContentLength = 1
-			c.Next()
-		})
-		r := httptest.NewRequest(http.MethodPost, "/limited", strings.NewReader("name=ok"))
-		r.Header.Set(contentType, xWwwFormUrlencoded)
-		recorder := httptest.NewRecorder()
-
-		e.ServeHTTP(recorder, r)
-
-		if recorder.Code != http.StatusRequestEntityTooLarge || handlerCalled {
-			t.Fatalf("replaced body response: status=%d handlerCalled=%t, want 413 and false", recorder.Code, handlerCalled)
-		}
-	})
-
-	t.Run("raw handler replacement is bounded", func(t *testing.T) {
-		var readErr error
-		e := requestTestEngine(t, http.MethodPost, "/raw", func(r *http.Request) string {
-			_, readErr = io.ReadAll(r.Body)
-			return "ok"
-		}, []string{"r"}, func(c *Context) {
-			c.Request.Body = io.NopCloser(strings.NewReader(strings.Repeat("x", limit+1)))
-			c.Request.ContentLength = 1
-			c.Next()
-		})
-		r := httptest.NewRequest(http.MethodPost, "/raw", strings.NewReader("ok"))
-		recorder := httptest.NewRecorder()
-
-		e.ServeHTTP(recorder, r)
-
-		var maxBytesErr *http.MaxBytesError
-		if !errors.As(readErr, &maxBytesErr) {
-			t.Fatalf("raw replacement read error = %v, want MaxBytesError", readErr)
-		}
-	})
-
-	t.Run("raw handler known oversize replacement skips handler", func(t *testing.T) {
-		handlerCalled := false
-		e := requestTestEngine(t, http.MethodPost, "/raw", func(r *http.Request) string {
-			handlerCalled = true
-			return "ok"
-		}, []string{"r"}, func(c *Context) {
-			c.Request.Body = io.NopCloser(strings.NewReader("replacement"))
-			c.Request.ContentLength = limit + 1
-			c.Next()
-		})
-		r := httptest.NewRequest(http.MethodPost, "/raw", strings.NewReader("ok"))
-		recorder := httptest.NewRecorder()
-
-		e.ServeHTTP(recorder, r)
-
-		if recorder.Code != http.StatusRequestEntityTooLarge || handlerCalled {
-			t.Fatalf("raw replacement response: status=%d handlerCalled=%t, want 413 and false", recorder.Code, handlerCalled)
-		}
-	})
 }
 
 func TestPooledFormParseReusesBodyBuffer(t *testing.T) {
@@ -640,8 +632,73 @@ func TestPooledFormParseReusesBodyBuffer(t *testing.T) {
 	}
 }
 
+func TestRequestURLEncodedBodyPreallocation(t *testing.T) {
+	testWithLimits(t, 2*maxPooledFormBytes, 8, 128)
+	for _, tc := range []struct {
+		name          string
+		contentLength int64
+		bodySize      int
+		wantPrealloc  bool
+	}{
+		{name: "small known", contentLength: 1024, bodySize: 1024, wantPrealloc: true},
+		{name: "large known", contentLength: maxPooledFormBytes + 1, bodySize: maxPooledFormBytes + 1},
+		{name: "unknown", contentLength: -1, bodySize: 1024},
+		{name: "stale zero", contentLength: 0, bodySize: 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := "name=" + strings.Repeat("x", tc.bodySize-len("name="))
+			reader := &requestTestCapacityReader{reader: strings.NewReader(payload)}
+			r := httptest.NewRequest(http.MethodPost, "/form", reader)
+			r.ContentLength = tc.contentLength
+			r.Header.Set(contentType, xWwwFormUrlencoded)
+			form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"name"})
+			if err != nil {
+				t.Fatalf("parse urlencoded body: %v", err)
+			}
+			defer releasePooledForm(form)
+			if tc.wantPrealloc {
+				if reader.firstCap < len(payload) {
+					t.Fatalf("first read capacity = %d, want at least ContentLength %d", reader.firstCap, len(payload))
+				}
+			} else if reader.firstCap >= len(payload) || reader.firstCap > maxPooledFormBytes {
+				t.Fatalf("first read capacity = %d for body %d, want actual growth without a large preallocation", reader.firstCap, len(payload))
+			}
+		})
+	}
+}
+
+func TestRequestURLEncodedBodyBufferOwnership(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader("name=alice&noise=ignored"))
+	r.Header.Set(contentType, xWwwFormUrlencoded)
+	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"name"})
+	if err != nil {
+		t.Fatalf("parse urlencoded body: %v", err)
+	}
+	if !form.bodyRetained {
+		t.Fatal("plain selected value did not retain the form-owned body buffer")
+	}
+	value := form.values["name"][0]
+	if got, want := unsafe.StringData(value), (*byte)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(form.body)), len("name="))); got != want {
+		t.Fatalf("selected value does not alias the read buffer: got %p, want %p", got, want)
+	}
+	nativeValue := r.PostForm["name"][0]
+	releasePooledForm(form)
+	if value != "alice" || nativeValue != "alice" {
+		t.Fatalf("retained values changed after release: selected=%q native=%q", value, nativeValue)
+	}
+
+	next := acquirePooledForm(1)
+	defer releasePooledForm(next)
+	if err := next.parse([]byte("name=bob"), newRequestKeySet([]string{"name"})); err != nil {
+		t.Fatalf("reuse pooled form: %v", err)
+	}
+	if value != "alice" || nativeValue != "alice" {
+		t.Fatalf("pool reuse corrupted retained values: selected=%q native=%q", value, nativeValue)
+	}
+}
+
 func TestRequestUnsupportedMediaHonorsBodyLimit(t *testing.T) {
-	requestTestLimits(t, 32, 8, 128)
+	testWithLimits(t, 32, 8, 128)
 	r := httptest.NewRequest(http.MethodPost, "/raw?name=query", strings.NewReader(strings.Repeat("x", 33)))
 	r.Header.Set(contentType, "text/plain")
 	r.ContentLength = -1
@@ -652,14 +709,14 @@ func TestRequestUnsupportedMediaHonorsBodyLimit(t *testing.T) {
 }
 
 func TestRequestRawUnknownBodyEnforcesLimitWhileStreaming(t *testing.T) {
-	requestTestLimits(t, 32, 8, 128)
+	testWithLimits(t, 32, 8, 128)
 	called := false
 	var readErr error
-	e := requestTestEngine(t, http.MethodPost, "/raw", func(r *http.Request) string {
+	e := requestTestEngine(t, http.MethodPost, "/raw", func(c *Context) string {
 		called = true
-		_, readErr = io.ReadAll(r.Body)
+		_, readErr = io.ReadAll(c.Body())
 		return "ok"
-	}, []string{"r"})
+	}, nil)
 	r := httptest.NewRequest(http.MethodPost, "/raw", strings.NewReader(strings.Repeat("x", 33)))
 	r.Header.Set(contentType, applicationJson)
 	r.ContentLength = -1
@@ -705,10 +762,10 @@ func TestMultipartReplayBody(t *testing.T) {
 }
 
 func TestRequestMultipartMemoryThresholdAndCleanup(t *testing.T) {
-	requestTestLimits(t, 4096, 1, 128)
+	testWithLimits(t, 4096, 1, 128)
 	tempDir := requestTestIsolateTempDir(t)
 	content := []byte("file content that must spill to disk")
-	r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{field: "upload", filename: "spill.txt", body: content})
+	r, _ := testNewMultipart(t, "/upload", nil, testUpload{field: "upload", filename: "spill.txt", body: content})
 	_, files, _, _, err := requestTestParse(t, r, nil)
 	if err != nil {
 		t.Fatalf("parse multipart below hard limits: %v", err)
@@ -732,9 +789,9 @@ func TestRequestMultipartMemoryThresholdAndCleanup(t *testing.T) {
 
 func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 	t.Run("at limit", func(t *testing.T) {
-		requestTestLimits(t, 4096, 1, 8)
+		testWithLimits(t, 4096, 1, 8)
 		tempDir := requestTestIsolateTempDir(t)
-		r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{field: "upload", filename: "exact.txt", body: []byte("12345678")})
+		r, _ := testNewMultipart(t, "/upload", nil, testUpload{field: "upload", filename: "exact.txt", body: []byte("12345678")})
 		_, files, _, _, err := requestTestParse(t, r, nil)
 		if err != nil {
 			t.Fatalf("file exactly at limit rejected: %v", err)
@@ -749,9 +806,9 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 	})
 
 	t.Run("pre-scan rejects before multipart parser", func(t *testing.T) {
-		requestTestLimits(t, 4096, 1, 8)
+		testWithLimits(t, 4096, 1, 8)
 		tempDir := requestTestIsolateTempDir(t)
-		r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{
+		r, _ := testNewMultipart(t, "/upload", nil, testUpload{
 			field: "upload", filename: "large.txt", body: []byte("123456789"),
 		})
 		_, _, _, _, err := requestTestParse(t, r, nil)
@@ -762,9 +819,9 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 	})
 
 	t.Run("over limit", func(t *testing.T) {
-		requestTestLimits(t, 4096, 1, 8)
+		testWithLimits(t, 4096, 1, 8)
 		tempDir := requestTestIsolateTempDir(t)
-		r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{field: "upload", filename: "large.txt", body: []byte("123456789")})
+		r, _ := testNewMultipart(t, "/upload", nil, testUpload{field: "upload", filename: "large.txt", body: []byte("123456789")})
 		t.Cleanup(func() {
 			if r.MultipartForm != nil {
 				_ = r.MultipartForm.RemoveAll()
@@ -779,8 +836,8 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 }
 
 func TestRequestMultipartProbeDoesNotTrustContentLength(t *testing.T) {
-	requestTestLimits(t, 4096, 128, 8)
-	r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{
+	testWithLimits(t, 4096, 128, 8)
+	r, _ := testNewMultipart(t, "/upload", nil, testUpload{
 		field: "file", filename: "large.txt", body: []byte("123456789"),
 	})
 	r.ContentLength = 1
@@ -791,7 +848,7 @@ func TestRequestMultipartProbeDoesNotTrustContentLength(t *testing.T) {
 }
 
 func TestRequestMultipartPipelineShapesAndCleanup(t *testing.T) {
-	requestTestLimits(t, 4096, 1, 128)
+	testWithLimits(t, 4096, 1, 128)
 	tempDir := requestTestIsolateTempDir(t)
 	contentA, contentB := []byte("first file content"), []byte("second file content")
 	var (
@@ -841,14 +898,14 @@ func TestRequestMultipartPipelineShapesAndCleanup(t *testing.T) {
 		}
 		return "ok"
 	}, []string{"value", "pointer", "pointers", "values", "noteValue"})
-	r, _ := requestTestNewMultipart(t, "/upload?noteValue=query", url.Values{"noteValue": {"body"}},
-		requestTestUpload{field: "value", filename: "a.txt", body: contentA},
-		requestTestUpload{field: "value", filename: "b.txt", body: contentB},
-		requestTestUpload{field: "pointer", filename: "p.txt", body: contentA},
-		requestTestUpload{field: "pointers", filename: "ps1.txt", body: contentA},
-		requestTestUpload{field: "pointers", filename: "ps2.txt", body: contentB},
-		requestTestUpload{field: "values", filename: "vs1.txt", body: contentA},
-		requestTestUpload{field: "values", filename: "vs2.txt", body: contentB},
+	r, _ := testNewMultipart(t, "/upload?noteValue=query", url.Values{"noteValue": {"body"}},
+		testUpload{field: "value", filename: "a.txt", body: contentA},
+		testUpload{field: "value", filename: "b.txt", body: contentB},
+		testUpload{field: "pointer", filename: "p.txt", body: contentA},
+		testUpload{field: "pointers", filename: "ps1.txt", body: contentA},
+		testUpload{field: "pointers", filename: "ps2.txt", body: contentB},
+		testUpload{field: "values", filename: "vs1.txt", body: contentA},
+		testUpload{field: "values", filename: "vs2.txt", body: contentB},
 	)
 	recorder := httptest.NewRecorder()
 	e.ServeHTTP(recorder, r)
@@ -871,32 +928,27 @@ func TestRequestMultipartPipelineShapesAndCleanup(t *testing.T) {
 	requestTestAssertTempDirEmpty(t, tempDir)
 }
 
-func TestRequestMultipartCleanupAfterContextRequestReplacement(t *testing.T) {
-	requestTestLimits(t, 4096, 1, 128)
-	tempDir := requestTestIsolateTempDir(t)
-	e := requestTestEngine(t, http.MethodPost, "/upload", func(value *multipart.FileHeader) string {
-		return value.Filename
-	}, []string{"value"}, func(c *Context) {
-		c.Next()
-		// Middleware is allowed to replace the public request. Cleanup must still
-		// retain and clean the request whose multipart body the framework parsed.
-		c.Request = httptest.NewRequest(http.MethodGet, "/replacement", nil)
-	})
-	r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{field: "value", filename: "original.txt", body: []byte("content that spills")})
-	t.Cleanup(func() {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
+func TestRequestNestedFileFieldIgnoresCollidingPath(t *testing.T) {
+	type uploadPayload struct {
+		Upload *multipart.FileHeader `json:"upload"`
+	}
+	testWithLimits(t, 4096, 8, 128)
+	e := requestTestEngine(t, http.MethodPost, "/u/{upload}", func(payload uploadPayload) string {
+		if payload.Upload == nil {
+			return "missing"
 		}
-	})
+		return payload.Upload.Filename
+	}, nil)
+	r, _ := testNewMultipart(t, "/u/path-value", nil,
+		testUpload{field: "upload", filename: "nested.txt", body: []byte("content")})
 	recorder := httptest.NewRecorder()
 	e.ServeHTTP(recorder, r)
-	if recorder.Code != http.StatusOK || recorder.Body.String() != "original.txt" {
-		t.Fatalf("response = %d %q, want 200 original.txt", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "nested.txt" {
+		t.Fatalf("nested file response = (%d, %q), want (200, nested.txt)", recorder.Code, recorder.Body.String())
 	}
-	requestTestAssertTempDirEmpty(t, tempDir)
 }
 
-func TestRequestFormExposesOnlyBoundFields(t *testing.T) {
+func TestRequestFormKeepsFullViewWhileBindingStaysSelected(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/parse?name=query&tracking=query",
 		strings.NewReader("name=body&avatar=alice&noise=ignored"))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
@@ -907,34 +959,42 @@ func TestRequestFormExposesOnlyBoundFields(t *testing.T) {
 	}
 	t.Cleanup(func() { releasePooledForm(form) })
 	if !reflect.DeepEqual(form.urlValues(), url.Values{"name": {"body"}}) {
-		t.Fatalf("selected form = %#v, want only body-winning name", form.urlValues())
+		t.Fatalf("selected binding form = %#v, want only body-winning name", form.urlValues())
 	}
-	if !reflect.DeepEqual(r.PostForm, url.Values{"name": {"body"}}) {
-		t.Fatalf("PostForm = %#v, want only bound body fields", r.PostForm)
+	wantPost := url.Values{"name": {"body"}, "avatar": {"alice"}, "noise": {"ignored"}}
+	if !reflect.DeepEqual(r.PostForm, wantPost) {
+		t.Fatalf("PostForm = %#v, want the complete body %#v", r.PostForm, wantPost)
 	}
-	if !reflect.DeepEqual(r.Form, form.urlValues()) {
-		t.Fatalf("Request.Form = %#v, want selected binding view %#v", r.Form, form.urlValues())
+	wantForm := url.Values{
+		"name":     {"body", "query"},
+		"avatar":   {"alice"},
+		"noise":    {"ignored"},
+		"tracking": {"query"},
+	}
+	if !reflect.DeepEqual(r.Form, wantForm) {
+		t.Fatalf("Request.Form = %#v, want the complete merged view %#v", r.Form, wantForm)
 	}
 }
 
-func TestRequestPooledFormIsClearedAfterRequest(t *testing.T) {
+func TestRequestNativeFormOutlivesPooledBindingSelection(t *testing.T) {
 	e := newEngine()
 	t.Cleanup(e.cancelStreams)
-	var captured url.Values
-	e.register(methodPost, "/pooled", func(r *http.Request, name string) string {
-		captured = r.Form
-		return captured.Get("name")
+	var capturedName, capturedNoise string
+	e.register(methodPost, "/pooled", func(c *Context, name string) string {
+		capturedName = c.FormValue("name")
+		capturedNoise = c.PostFormValue("noise")
+		return name
 	})
 	e.generateRoute()
-	r := httptest.NewRequest(http.MethodPost, "/pooled", strings.NewReader("name=alice"))
+	r := httptest.NewRequest(http.MethodPost, "/pooled", strings.NewReader("name=alice&noise=retained"))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
 	recorder := httptest.NewRecorder()
 	e.ServeHTTP(recorder, r)
 	if recorder.Code != http.StatusOK || recorder.Body.String() != "alice" {
 		t.Fatalf("pooled form response = (%d, %q)", recorder.Code, recorder.Body.String())
 	}
-	if len(captured) != 0 || captured.Get("name") != empty {
-		t.Fatalf("pooled form survived request cleanup: %#v", captured)
+	if capturedName != "alice" || capturedNoise != "retained" {
+		t.Fatalf("native form values after request = (%q, %q), want (alice, retained)", capturedName, capturedNoise)
 	}
 }
 
@@ -965,7 +1025,7 @@ func TestRequestPooledQueryEmptyAndUnsupportedBranches(t *testing.T) {
 }
 
 func TestMultipartReadTrackerRestoresOriginalBody(t *testing.T) {
-	r, _ := requestTestNewMultipart(t, "/upload", url.Values{"name": {"alice"}}, requestTestUpload{
+	r, _ := testNewMultipart(t, "/upload", url.Values{"name": {"alice"}}, testUpload{
 		field: "file", filename: "a.txt", body: []byte("content"),
 	})
 	original := r.Body
@@ -984,8 +1044,8 @@ func TestMultipartReadTrackerRestoresOriginalBody(t *testing.T) {
 }
 
 func TestMultipartMalformedQueryDoesNotRejectUpload(t *testing.T) {
-	requestTestLimits(t, 4096, 128, 128)
-	r, _ := requestTestNewMultipart(t, "/upload", url.Values{"name": {"body"}}, requestTestUpload{
+	testWithLimits(t, 4096, 128, 128)
+	r, _ := testNewMultipart(t, "/upload", url.Values{"name": {"body"}}, testUpload{
 		field: "file", filename: "a.txt", body: []byte("content"),
 	})
 	r.URL.RawQuery = "unrelated=%zz"
@@ -1012,7 +1072,7 @@ func TestValidateMultipartFileSizesRejectsMalformedBodies(t *testing.T) {
 }
 
 func TestRequestMultipartPreScanClassifiesMalformedBody(t *testing.T) {
-	requestTestLimits(t, 128, 8, 8)
+	testWithLimits(t, 128, 8, 8)
 	r := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader("not multipart"))
 	r.Header.Set(contentType, multipartFormData+"; boundary=boundary")
 	_, _, _, _, err := requestTestParse(t, r, nil)
@@ -1022,20 +1082,27 @@ func TestRequestMultipartPreScanClassifiesMalformedBody(t *testing.T) {
 	}
 }
 
-func TestRequestMultipartRejectsPreparsedOversizedHeader(t *testing.T) {
-	requestTestLimits(t, 4096, 128, 8)
-	r, _ := requestTestNewMultipart(t, "/upload", nil, requestTestUpload{
-		field: "file", filename: "small.txt", body: []byte("small"),
+func TestRequestMultipartRejectsAndCleansPreparsedForm(t *testing.T) {
+	testWithLimits(t, 4096, 128, 128)
+	tempDir := requestTestIsolateTempDir(t)
+	r, _ := testNewMultipart(t, "/upload", url.Values{"name": {"middleware"}}, testUpload{
+		field: "file", filename: "spilled.txt", body: []byte(strings.Repeat("x", 32)),
 	})
-	preparsed := &multipart.Form{File: map[string][]*multipart.FileHeader{
-		"file": {{Filename: "large.txt", Size: 9}},
-	}}
-	r.MultipartForm = preparsed
-	t.Cleanup(func() { _ = preparsed.RemoveAll() })
-	_, _, _, _, err := requestTestParse(t, r, nil)
-	if !errors.Is(err, requestBodyTooLargeError) {
-		t.Fatalf("preparsed oversized header error = %v, want requestBodyTooLargeError", err)
+	if err := r.ParseMultipartForm(1); err != nil {
+		t.Fatalf("prepare middleware-owned multipart form: %v", err)
 	}
+	if r.MultipartForm == nil {
+		t.Fatal("standard parser did not populate MultipartForm")
+	}
+	_, _, _, _, err := requestTestParse(t, r, nil)
+	var clientErr *requestClientError
+	if !errors.As(err, &clientErr) || !strings.Contains(err.Error(), "pre-populated Request.MultipartForm") {
+		t.Fatalf("preparsed multipart error = %T %v, want explicit rejection", err, err)
+	}
+	if r.MultipartForm != nil {
+		t.Fatal("rejected MultipartForm was not cleared")
+	}
+	requestTestAssertTempDirEmpty(t, tempDir)
 }
 
 func TestMultipartStorageErrorsRemainInternal(t *testing.T) {
@@ -1053,7 +1120,7 @@ func TestMultipartStorageErrorsRemainInternal(t *testing.T) {
 }
 
 func TestRequestParseErrorClassification(t *testing.T) {
-	requestTestLimits(t, 128, 8, 128)
+	testWithLimits(t, 128, 8, 128)
 	tests := []struct {
 		name        string
 		contentType string
@@ -1079,7 +1146,7 @@ func TestRequestParseErrorClassification(t *testing.T) {
 }
 
 func TestRequestHTTPErrorClassification(t *testing.T) {
-	requestTestLimits(t, 64, 8, 64)
+	testWithLimits(t, 64, 8, 64)
 	tests := []struct {
 		name        string
 		contentType string
@@ -1155,7 +1222,7 @@ func TestRequestHTTPErrorClassification(t *testing.T) {
 }
 
 func TestRequestBodyLimitFallback(t *testing.T) {
-	requestTestLimits(t, 0, 0, 0)
+	testWithLimits(t, 0, 0, 0)
 	payload := strings.Repeat("x", defaultMaxBodySize+1)
 	r := httptest.NewRequest(http.MethodPost, "/limit", strings.NewReader(payload))
 	r.Header.Set(contentType, xWwwFormUrlencoded)

@@ -5,13 +5,12 @@
 package gbl
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -44,7 +43,7 @@ func (b *requestStreamingChunkBody) Close() error {
 }
 
 func TestPrepareRequestBodyAcceptsOnlyCanonicalBodyMethods(t *testing.T) {
-	requestTestLimits(t, 4, 8, 128)
+	testWithLimits(t, 4, 8, 128)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
 		t.Run(method, func(t *testing.T) {
 			body := &requestStreamingChunkBody{chunks: []string{"data"}}
@@ -75,7 +74,7 @@ func TestPrepareRequestBodyAcceptsOnlyCanonicalBodyMethods(t *testing.T) {
 }
 
 func TestRawUnknownBodyStreamsFirstChunkAndBoundsReads(t *testing.T) {
-	requestTestLimits(t, 8, 8, 128)
+	testWithLimits(t, 8, 8, 128)
 	body := &requestStreamingChunkBody{chunks: []string{"first", "second"}}
 	var (
 		called      bool
@@ -86,15 +85,15 @@ func TestRawUnknownBodyStreamsFirstChunkAndBoundsReads(t *testing.T) {
 		total       int
 		readErr     error
 	)
-	e := requestTestEngine(t, http.MethodPost, "/raw", func(r *http.Request) string {
+	e := requestTestEngine(t, http.MethodPost, "/raw", func(c *Context) string {
 		called = true
 		readsBefore = body.reads
 		buf := make([]byte, len("first"))
-		firstN, firstErr = r.Body.Read(buf)
+		firstN, firstErr = c.Body().Read(buf)
 		firstData = string(buf[:firstN])
 		total = firstN
 		for {
-			n, err := r.Body.Read(make([]byte, 1))
+			n, err := c.Body().Read(make([]byte, 1))
 			total += n
 			if err != nil {
 				readErr = err
@@ -102,7 +101,7 @@ func TestRawUnknownBodyStreamsFirstChunkAndBoundsReads(t *testing.T) {
 			}
 		}
 		return "streamed"
-	}, []string{"r"})
+	}, nil)
 	r := httptest.NewRequest(http.MethodPost, "/raw", body)
 	r.Header.Set(contentType, "text/plain")
 	r.ContentLength = -1
@@ -129,11 +128,11 @@ func TestRawUnknownBodyStreamsFirstChunkAndBoundsReads(t *testing.T) {
 }
 
 func TestRawKnownOversizeBodyIsRejectedBeforeHandler(t *testing.T) {
-	requestTestLimits(t, 8, 8, 128)
+	testWithLimits(t, 8, 8, 128)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
 		t.Run(method, func(t *testing.T) {
 			called := false
-			e := requestTestEngine(t, method, "/raw", func(*http.Request) string {
+			e := requestTestEngine(t, method, "/raw", func(*Context) string {
 				called = true
 				return "unexpected"
 			}, nil)
@@ -151,7 +150,7 @@ func TestRawKnownOversizeBodyIsRejectedBeforeHandler(t *testing.T) {
 }
 
 func TestRawChunkedBodyIsNotPreRead(t *testing.T) {
-	requestTestLimits(t, 8, 8, 128)
+	testWithLimits(t, 8, 8, 128)
 	type firstReadResult struct {
 		n    int
 		err  error
@@ -168,13 +167,13 @@ func TestRawChunkedBodyIsNotPreRead(t *testing.T) {
 	}
 	firstRead := make(chan firstReadResult, 1)
 	finalRead := make(chan finalReadResult, 1)
-	e := requestTestEngine(t, http.MethodPost, "/raw", func(r *http.Request) string {
+	e := requestTestEngine(t, http.MethodPost, "/raw", func(c *Context) string {
 		buf := make([]byte, len("first"))
-		n, err := r.Body.Read(buf)
+		n, err := c.Body().Read(buf)
 		firstRead <- firstReadResult{n: n, err: err, data: string(buf[:n])}
 		total := n
 		for {
-			n, err = r.Body.Read(make([]byte, 1))
+			n, err = c.Body().Read(make([]byte, 1))
 			total += n
 			if err != nil {
 				finalRead <- finalReadResult{total: total, err: err}
@@ -182,12 +181,18 @@ func TestRawChunkedBodyIsNotPreRead(t *testing.T) {
 			}
 		}
 		return "streamed"
-	}, []string{"r"})
+	}, nil)
 	server := httptest.NewServer(e)
 	defer server.Close()
 
 	reader, writer := io.Pipe()
-	request, err := http.NewRequest(http.MethodPost, server.URL+"/raw", reader)
+	t.Cleanup(func() {
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	t.Cleanup(cancelRequest)
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, server.URL+"/raw", reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +273,7 @@ func TestRawChunkedBodyIsNotPreRead(t *testing.T) {
 }
 
 func TestUnsupportedMediaLimitAndReplay(t *testing.T) {
-	requestTestLimits(t, 4, 8, 128)
+	testWithLimits(t, 4, 8, 128)
 	t.Run("oversize is rejected before handler", func(t *testing.T) {
 		called := false
 		e := requestTestEngine(t, http.MethodPost, "/query", func(name string) string {
@@ -333,40 +338,25 @@ func TestUnsupportedMediaLimitAndReplay(t *testing.T) {
 	})
 }
 
-func TestURLEncodedBodyGrowsPooledBuffer(t *testing.T) {
-	const initialCapacity = 64
-	var pooled *bytes.Buffer
-	originalNew := bodyBufferPool.New
-	bodyBufferPool = sync.Pool{New: func() any {
-		pooled = bytes.NewBuffer(make([]byte, 0, initialCapacity))
-		return pooled
-	}}
-	t.Cleanup(func() { bodyBufferPool = sync.Pool{New: originalNew} })
-
-	requestTestLimits(t, 4096, 8, 128)
+func TestURLEncodedBodyUsesOwnedBufferWithoutCopy(t *testing.T) {
+	testWithLimits(t, 4096, 8, 128)
 	value := strings.Repeat("x", 512)
 	payload := "name=" + value
 	r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader(payload))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
-	if r.ContentLength != int64(len(payload)) || len(payload) <= initialCapacity {
-		t.Fatalf("fixture length/capacity = %d/%d, want a known length greater than %d",
-			r.ContentLength, initialCapacity, initialCapacity)
-	}
-	form, _, _, _, err := requestTestParse(t, r, []string{"name"})
+	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"name"})
 	if err != nil {
 		t.Fatalf("parse urlencoded body: %v", err)
 	}
-	if got := form.Get("name"); got != value {
+	t.Cleanup(func() { releasePooledForm(form) })
+	if got := form.values.Get("name"); got != value {
 		t.Fatalf("form name = %q, want the %d-byte payload value", got, len(value))
 	}
-	if pooled == nil {
-		t.Fatal("urlencoded parsing did not acquire the fixture buffer")
+	if form.bodyBuffer.Cap() < len(payload) {
+		t.Fatalf("owned buffer capacity = %d, want at least %d", form.bodyBuffer.Cap(), len(payload))
 	}
-	if pooled.Cap() < len(payload) {
-		t.Fatalf("grown buffer capacity = %d, want at least %d", pooled.Cap(), len(payload))
-	}
-	if pooled.Len() != 0 {
-		t.Fatalf("released buffer length = %d, want 0", pooled.Len())
+	if len(form.body) == 0 || &form.body[0] != &form.bodyBuffer.Bytes()[0] {
+		t.Fatal("urlencoded binding body does not alias the form-owned buffer")
 	}
 }
 
@@ -379,13 +369,13 @@ func TestReplayUnsupportedRequestBodyNil(t *testing.T) {
 }
 
 func TestParsedMediaUnknownBodyLimitReturns413(t *testing.T) {
-	requestTestLimits(t, 32, 8, 128)
+	testWithLimits(t, 32, 8, 128)
 	for _, mediaType := range []string{applicationJson, xWwwFormUrlencoded, multipartFormData} {
 		t.Run(mediaType, func(t *testing.T) {
 			var r *http.Request
 			if mediaType == multipartFormData {
-				r, _ = requestTestNewMultipart(t, "/body", nil,
-					requestTestUpload{field: "upload", filename: "a.txt", body: []byte(strings.Repeat("x", 33))})
+				r, _ = testNewMultipart(t, "/body", nil,
+					testUpload{field: "upload", filename: "a.txt", body: []byte(strings.Repeat("x", 33))})
 			} else {
 				r = httptest.NewRequest(http.MethodPost, "/body", strings.NewReader(strings.Repeat("x", 33)))
 				r.Header.Set(contentType, mediaType)

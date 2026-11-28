@@ -64,7 +64,7 @@ func ctxTestNewContext(handlers ...HandlerFunc) (*Context, *responseTestWriter) 
 		handlers: handlers,
 		index:    -1,
 		writer:   rw,
-		Request:  httptest.NewRequest(http.MethodGet, "/", nil),
+		request:  httptest.NewRequest(http.MethodGet, "/", nil),
 	}
 	return c, sink
 }
@@ -177,6 +177,67 @@ func TestContextSetGetAndValue(t *testing.T) {
 	}
 }
 
+func TestContextKeepsRequestPrivate(t *testing.T) {
+	if _, ok := reflect.TypeOf(Context{}).FieldByName("Request"); ok {
+		t.Fatal("Context still exports the raw Request field")
+	}
+}
+
+func TestContextRequestAccessors(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "http://example.test/users/42?tag=q1&tag=q2", strings.NewReader("body"))
+	request.RequestURI = "/users/42?tag=q1&tag=q2"
+	request.RemoteAddr = "192.0.2.1:1234"
+	request.Header.Set("X-Trace", "first")
+	request.Header.Add("X-Trace", "second")
+	request.Header.Set(contentType, applicationJson)
+	request.AddCookie(&http.Cookie{Name: "session", Value: "abc"})
+	request.Form = map[string][]string{"name": {"body"}, "tag": {"q1", "form"}}
+	request.PostForm = map[string][]string{"name": {"body"}}
+	c := &Context{request: request, method: methodPost}
+
+	if c.Method() != http.MethodPost || c.Path() != "/users/42" || c.RequestURI() != "/users/42?tag=q1&tag=q2" {
+		t.Fatalf("request identity = (%q, %q, %q)", c.Method(), c.Path(), c.RequestURI())
+	}
+	if c.Host() != "example.test" || c.RemoteAddr() != "192.0.2.1:1234" {
+		t.Fatalf("request addresses = (%q, %q)", c.Host(), c.RemoteAddr())
+	}
+	if c.Header("X-Trace") != "first" || c.ContentType() != applicationJson || c.ContentLength() != 4 {
+		t.Fatalf("request headers = (%q, %q, %d)", c.Header("X-Trace"), c.ContentType(), c.ContentLength())
+	}
+	values := c.HeaderValues("X-Trace")
+	if len(values) != 2 || values[0] != "first" || values[1] != "second" {
+		t.Fatalf("HeaderValues = %v", values)
+	}
+	values[0] = "mutated"
+	if request.Header.Get("X-Trace") != "first" {
+		t.Fatal("HeaderValues exposed the request header slice")
+	}
+	if value, ok := c.Cookie("session"); !ok || value != "abc" {
+		t.Fatalf("Cookie = (%q, %t)", value, ok)
+	}
+	if _, ok := c.Cookie("missing"); ok {
+		t.Fatal("missing Cookie reported present")
+	}
+	if c.Query("tag") != "q1" || len(c.QueryValues("tag")) != 2 {
+		t.Fatalf("Query values = %q %v", c.Query("tag"), c.QueryValues("tag"))
+	}
+	queryValues := c.QueryValues("tag")
+	queryValues[0] = "mutated"
+	if c.Query("tag") != "q1" {
+		t.Fatal("QueryValues exposed the cached query slice")
+	}
+	if c.FormValue("name") != "body" || c.PostFormValue("name") != "body" {
+		t.Fatalf("form accessors = (%q, %q)", c.FormValue("name"), c.PostFormValue("name"))
+	}
+	request.Form = nil
+	if c.FormValue("tag") != "q1" {
+		t.Fatalf("FormValue query fallback = %q, want q1", c.FormValue("tag"))
+	}
+	if c.Body() != request.Body || c.Context() != request.Context() {
+		t.Fatal("Body or Context accessor returned a different collaborator")
+	}
+}
+
 func TestContextGetNilValues(t *testing.T) {
 	c, _ := ctxTestNewContext()
 	c.Set("nil", nil)
@@ -222,7 +283,7 @@ func TestContextRecycleClearsRequestReferences(t *testing.T) {
 
 	c.recycle()
 
-	if c.writer != nil || c.Request != nil || c.handlers != nil || c.params != nil || c.rh != nil {
+	if c.writer != nil || c.request != nil || c.handlers != nil || c.params != nil || c.rh != nil {
 		t.Fatalf("recycle retained request state: %+v", c)
 	}
 	if c.keys != nil || len(keys) != 0 {
@@ -452,7 +513,7 @@ func TestContextAbortWithStatusJSON(t *testing.T) {
 }
 
 func TestContextAbortWithStatusJSONSerializationFailure(t *testing.T) {
-	e := responseTestNewEngine(t)
+	e := testNewEngine(t)
 	aborted := false
 	handlerCalled := false
 	e.use(func(c *Context) {
@@ -604,7 +665,8 @@ func TestContextValidateBusinessOrderAndNilSkip(t *testing.T) {
 	last := &ctxTestValidationProbe{Name: "last", Calls: &calls}
 	values := []reflect.Value{reflect.ValueOf(first), reflect.ValueOf(nilProbe), reflect.ValueOf(last)}
 
-	err := validateBusiness(values, []int{0, 1, 2}, []bool{false, false, false})
+	targets := []validatableTarget{{index: 0}, {index: 1}, {index: 2}}
+	err := validateBusiness(values, targets)
 	if !errors.Is(err, firstErr) {
 		t.Fatalf("validateBusiness error = %v, want %v", err, firstErr)
 	}
@@ -614,7 +676,7 @@ func TestContextValidateBusinessOrderAndNilSkip(t *testing.T) {
 
 	calls = nil
 	first.Err = nil
-	if err := validateBusiness(values, []int{0, 1, 2}, []bool{false, false, false}); err != nil {
+	if err := validateBusiness(values, targets); err != nil {
 		t.Fatalf("valid validateBusiness returned %v", err)
 	}
 	if !reflect.DeepEqual(calls, []string{"first", "last"}) {
@@ -622,7 +684,7 @@ func TestContextValidateBusinessOrderAndNilSkip(t *testing.T) {
 	}
 
 	invalid := []reflect.Value{reflect.Value{}, reflect.ValueOf(last)}
-	if err := validateBusiness(invalid, []int{0, 1}, []bool{false, false}); err != nil {
+	if err := validateBusiness(invalid, []validatableTarget{{index: 0}, {index: 1}}); err != nil {
 		t.Fatalf("invalid reflected slot returned %v", err)
 	}
 }
@@ -640,7 +702,7 @@ func TestContextValidatablePipeline(t *testing.T) {
 			{name: "invalid", body: `{"name":"invalid"}`, wantStatus: http.StatusBadRequest, wantBody: "ctxTest invalid name"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				e := responseTestNewEngine(t)
+				e := testNewEngine(t)
 				called := false
 				e.register(methodPost, "/ctxTest", func(v ctxTestValidatable) string {
 					called = true
@@ -660,7 +722,7 @@ func TestContextValidatablePipeline(t *testing.T) {
 	})
 
 	t.Run("nil pointer is passed without validation", func(t *testing.T) {
-		e := responseTestNewEngine(t)
+		e := testNewEngine(t)
 		e.register(methodPost, "/ctxTest", func(v *ctxTestValidatable) string {
 			if v == nil {
 				return "nil"
@@ -676,7 +738,7 @@ func TestContextValidatablePipeline(t *testing.T) {
 	})
 
 	t.Run("validation panic is contained and logged", func(t *testing.T) {
-		e := responseTestNewEngine(t)
+		e := testNewEngine(t)
 		logger := &responseTestLogger{}
 		e.setLogger(logger)
 		called := false

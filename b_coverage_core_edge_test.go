@@ -7,7 +7,6 @@ package gbl
 import (
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -222,26 +221,27 @@ func TestCoreEdgeLowerFirstBoundaries(t *testing.T) {
 	}
 }
 
-func TestCoreEdgeInjectedParametersSpecialAndDefensiveBranches(t *testing.T) {
-	t.Run("request", func(t *testing.T) {
-		request := httptest.NewRequest(http.MethodGet, "/", nil)
-		plan := bindPlan{
-			types:   []reflect.Type{requestType},
-			classes: []paramClass{classRequest},
-		}
-		c := &Context{
-			Request: request,
-			rh:      &routeHandler{plan: plan, paramNames: []string{"request"}},
-		}
-		params := make([]reflect.Value, 1)
-		if err := injectedParameters(c, nil, nil, nil, false, params); err != nil {
-			t.Fatalf("injectedParameters() error = %v", err)
-		}
-		if got := params[0].Interface(); got != request {
-			t.Fatalf("injected request = %p, want %p", got, request)
-		}
-	})
+func TestBuildBindPlanRejectsRawRequest(t *testing.T) {
+	_, err := buildBindPlan(reflect.FuncOf([]reflect.Type{requestType}, nil, false))
+	if err == nil || !strings.Contains(err.Error(), "use *gbl.Context accessors") {
+		t.Fatalf("raw Request binding error = %v, want Context accessor guidance", err)
+	}
+}
 
+func TestBindPlanMissingFileName(t *testing.T) {
+	plan := bindPlan{
+		types:   []reflect.Type{fileHeaderPtr},
+		classes: []paramClass{classFiles},
+	}
+	if index, missing := plan.missingParamName([]string{""}); !missing || index != 0 {
+		t.Fatalf("missing file parameter name = (%d, %t), want (0, true)", index, missing)
+	}
+	if _, missing := plan.missingParamName([]string{"upload"}); missing {
+		t.Fatal("named file parameter reported missing")
+	}
+}
+
+func TestCoreEdgeInjectedParametersSpecialAndDefensiveBranches(t *testing.T) {
 	t.Run("writer mismatch", func(t *testing.T) {
 		plan := bindPlan{
 			types:    []reflect.Type{writerType},

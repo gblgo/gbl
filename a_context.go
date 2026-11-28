@@ -9,9 +9,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"reflect"
+	"slices"
 	"sync"
 )
 
@@ -63,11 +66,12 @@ type Context struct {
 	// engine log sink, so middleware logging honors SetLogger
 	logger Logger
 
-	// Request is the active request visible to middleware and handlers.
-	Request *http.Request
-	// originalRequest retains the request whose body the framework parsed, even
-	// when middleware replaces the public Request pointer.
-	originalRequest *http.Request
+	// request is the framework-owned inbound request. It is never exposed as a
+	// mutable *http.Request; handlers use the focused accessors below.
+	request *http.Request
+	// query caches the complete URL query for repeated Query/QueryValues calls.
+	query       url.Values
+	queryLoaded bool
 	// cursor into handlers; abortIndex means "stopped"
 	index int
 	// params holds matched path parameters for this request
@@ -101,6 +105,33 @@ var contextPool = sync.Pool{
 	New: func() any { return &Context{} },
 }
 
+// clearReferences drops every request-owned reference without releasing pooled
+// resources. recycle performs resource cleanup first, then calls this method.
+func (c *Context) clearReferences() {
+	c.handlers = nil
+	c.bytes = nil
+	c.ret = reflect.Value{}
+	c.src = nameSources{}
+	c.writer = nil
+	c.contentType = empty
+	c.result = nil
+	c.logger = nil
+	c.request = nil
+	c.query = nil
+	c.queryLoaded = false
+	c.index = 0
+	c.params = nil
+	c.rh = nil
+	c.keys = nil
+	c.responseBuf = nil
+	c.form = nil
+	c.sse = nil
+	c.method = 0
+	c.handled = false
+	c.skipWriteback = false
+	c.compressTried = false
+}
+
 // newContext fetches a Context primed for one request. handlers already holds
 // the merged chain with the endpoint appended, so the caller only runs Next.
 func newContext(w *pooledResponseWriter,
@@ -111,27 +142,16 @@ func newContext(w *pooledResponseWriter,
 	logger Logger,
 ) *Context {
 	c := contextPool.Get().(*Context)
+	c.clearReferences()
 	c.writer = w
-	c.sse = nil
-	c.Request = r
-	c.originalRequest = r
+	c.request = r
 	c.handlers = rh.handlers
 	c.index = -1
 	c.params = params
 	c.rh = rh
 	c.method = method
-	c.keys = nil
-	c.bytes = nil
 	c.contentType = rh.contentType
-	c.result = nil
-	c.ret = reflect.Value{}
-	c.handled = false
-	c.skipWriteback = false
-	c.compressTried = false
 	c.logger = logger
-	c.src = nameSources{}
-	c.responseBuf = nil
-	c.form = nil
 	return c
 }
 
@@ -139,14 +159,7 @@ func newContext(w *pooledResponseWriter,
 // pool, so a pooled Context never pins a finished request writer, body or
 // middleware-set values.
 func (c *Context) recycle() {
-	cleanupMultipart(c.originalRequest)
-	c.writer = nil
-	c.sse = nil
-	c.Request = nil
-	c.originalRequest = nil
-	c.handlers = nil
-	c.params = nil
-	c.rh = nil
+	cleanupMultipart(c.request)
 	// Return ordinary keys maps to the pool; drop unusually large buckets.
 	if c.keys != nil {
 		keyCount := len(c.keys)
@@ -154,26 +167,16 @@ func (c *Context) recycle() {
 		if keyCount <= maxPooledContextKeys {
 			keysPool.Put(c.keys)
 		}
-		c.keys = nil
 	}
-	c.bytes = nil
-	c.result = nil
-	c.ret = reflect.Value{}
-	c.handled = false
-	c.skipWriteback = false
-	c.compressTried = false
-	c.logger = nil
-	c.src = nameSources{}
 	// A panic between staging the result and the pipeline write would
 	// otherwise drop the pooled buffer instead of recycling it.
 	if c.responseBuf != nil {
 		releaseResponseBuffer(c.responseBuf)
-		c.responseBuf = nil
 	}
 	if c.form != nil {
 		releasePooledForm(c.form)
-		c.form = nil
 	}
+	c.clearReferences()
 	contextPool.Put(c)
 }
 
@@ -231,6 +234,78 @@ func (c *Context) PathParam(name string) string {
 	return value
 }
 
+// Method returns the normalized HTTP method used to match the route.
+func (c *Context) Method() string { return methodNames[c.method] }
+
+// Path returns the normalized request path.
+func (c *Context) Path() string { return c.request.URL.Path }
+
+// RequestURI returns the original request target.
+func (c *Context) RequestURI() string { return c.request.RequestURI }
+
+// Host returns the request Host header value.
+func (c *Context) Host() string { return c.request.Host }
+
+// RemoteAddr returns the client network address.
+func (c *Context) RemoteAddr() string { return c.request.RemoteAddr }
+
+// Header returns the first request header value for name.
+func (c *Context) Header(name string) string { return c.request.Header.Get(name) }
+
+// HeaderValues returns a copy of all request header values for name.
+func (c *Context) HeaderValues(name string) []string {
+	return slices.Clone(c.request.Header.Values(name))
+}
+
+// Cookie returns the named request cookie.
+func (c *Context) Cookie(name string) (string, bool) {
+	cookie, err := c.request.Cookie(name)
+	if err != nil {
+		return empty, false
+	}
+	return cookie.Value, true
+}
+
+// Query returns the first URL query value for name.
+func (c *Context) Query(name string) string { return c.queryValues().Get(name) }
+
+// QueryValues returns a copy of all URL query values for name.
+func (c *Context) QueryValues(name string) []string {
+	return slices.Clone(c.queryValues()[name])
+}
+
+func (c *Context) queryValues() url.Values {
+	if !c.queryLoaded {
+		c.query = c.request.URL.Query()
+		c.queryLoaded = true
+	}
+	return c.query
+}
+
+// FormValue returns the first value from the framework-parsed form view. It
+// falls back to the URL query and never starts a new body parse.
+func (c *Context) FormValue(name string) string {
+	if c.request.Form != nil {
+		return c.request.Form.Get(name)
+	}
+	return c.Query(name)
+}
+
+// PostFormValue returns the first value from the parsed request-body form.
+func (c *Context) PostFormValue(name string) string { return c.request.PostForm.Get(name) }
+
+// ContentType returns the request Content-Type header.
+func (c *Context) ContentType() string { return c.Header(contentType) }
+
+// ContentLength returns the request body size, or -1 when unknown.
+func (c *Context) ContentLength() int64 { return c.request.ContentLength }
+
+// Body returns the bounded request body stream. It must not outlive the request.
+func (c *Context) Body() io.ReadCloser { return c.request.Body }
+
+// Context returns the request cancellation and deadline context.
+func (c *Context) Context() context.Context { return c.request.Context() }
+
 // keysPool recycles map[string]any instances used by Context.Set/Get.
 // Benchmarking shows 34% speed improvement and complete elimination of
 // map allocations (336 B/op → 0 B/op, 2 allocs/op → 0 allocs/op).
@@ -249,7 +324,10 @@ func (c *Context) Set(key string, value any) {
 // Get returns a value set earlier, typed by the caller: the type argument
 // asserts the stored value, and a miss (absent key or different type) yields
 // T zero value and false, so the caller decides how to handle it. Get[any]
-// reads the value without asserting. For the value alone, see Value.
+// reads the value without asserting. For a stored nil, only an empty interface
+// reports its zero value and true; concrete and non-empty interface types miss.
+// Typed-nil values retain their dynamic type and remain retrievable. For the
+// value alone, see Value.
 func (c *Context) Get[T any](key string) (T, bool) {
 	var zero T
 	if c == nil {
@@ -259,7 +337,8 @@ func (c *Context) Get[T any](key string) (T, bool) {
 	if !ok {
 		return zero, false
 	}
-	if stored == nil && reflect.TypeFor[T]().Kind() == reflect.Interface {
+	storedType := reflect.TypeFor[T]()
+	if stored == nil && storedType.Kind() == reflect.Interface && storedType.NumMethod() == 0 {
 		return zero, true
 	}
 	typed, ok := stored.(T)
@@ -358,9 +437,19 @@ func Use(middleware ...HandlerFunc) { defaultEngine.use(middleware...) }
 // combined with each route group middleware at route-generation time, the
 // engine running outermost. Register all middleware before Run; calling Use
 // after Run is claimed panics, because route chains are no longer editable.
+// The whole batch is validated before append, so a nil middleware leaves the
+// chain unchanged and aborts startup outside the assembly lock.
 func (e *engine) use(middleware ...HandlerFunc) {
-	defer e.assertAssembling("Use")()
+	unlock := e.assertAssembling("Use")
+	for _, mw := range middleware {
+		if mw == nil {
+			unlock()
+			e.failStartup("gbl: Use middleware must not be nil")
+			return
+		}
+	}
 	e.middlewares = append(e.middlewares, middleware...)
+	unlock()
 }
 
 // invokeHandler is the terminal chain link: it parses the request (when the
@@ -372,17 +461,11 @@ func (c *Context) invokeHandler() {
 
 	if rh.plan.hasSSE {
 		c.skipWriteback = true
-		sw := newSSEWriter(c.writer, c.Request, rh.writeTimeout, c.logger, rh.streamCtx)
+		sw := newSSEWriter(c.writer, c.request, rh.writeTimeout, c.logger, rh.streamCtx)
 		c.sse = sw
 		defer sw.complete()
 	}
 
-	if !rh.plan.needsParse && c.method.isBodyMethod() {
-		if err := prepareRequestBody(c.writer, c.Request); err != nil {
-			writeRequestError(err, c.logger)
-			return
-		}
-	}
 	var (
 		form    *pooledForm
 		files   filesMap
@@ -391,11 +474,8 @@ func (c *Context) invokeHandler() {
 		err     error
 	)
 	if rh.plan.needsParse {
-		// Anchor cleanup to the request actually being parsed, not a pointer that
-		// post-handler middleware may later replace.
-		c.originalRequest = c.Request
 		form, files, bodyBuf, isJSON, err = parseRequestParameters(
-			c.writer, c.Request, c.method, rh.plan.queryKeys,
+			c.writer, c.request, c.method, rh.plan.queryKeys,
 		)
 		c.form = form
 		if err != nil {
@@ -427,16 +507,15 @@ func (c *Context) invokeHandler() {
 			// Binding errors are assembled from reflection internals (parameter
 			// names, Go type strings, numeric parsing detail), so only a generic 400 is
 			// returned and the detail stays in the server log.
-			safeLog(func() { c.logger.Error("request binding failed", "error", err) })
+			c.logger.Error("request binding failed", "error", err)
 			abort(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
 			return
 		}
 		// Business values that opt into Validatable are checked before the
 		// handler runs. The message is authored by the application developer, so
 		// it is echoed as the 400 body: whoever wrote it owns what it discloses.
-		if vErr := validateBusiness(in, rh.plan.validatableIndexes,
-			rh.plan.validatablePointers); vErr != nil {
-			safeLog(func() { c.logger.Error("request validation failed", "error", vErr) })
+		if vErr := validateBusiness(in, rh.plan.validatableTargets); vErr != nil {
+			c.logger.Error("request validation failed", "error", vErr)
 			abort(http.StatusBadRequest, vErr.Error())
 			return
 		}
@@ -458,7 +537,7 @@ func (c *Context) invokeHandler() {
 		}
 		stopHeartbeat, err := c.startSSE()
 		if err != nil {
-			safeLog(func() { c.logger.Error("SSE startup failed", "error", err) })
+			c.logger.Error("SSE startup failed", "error", err)
 			if c.writer.flushed() {
 				return
 			}

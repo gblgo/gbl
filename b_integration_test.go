@@ -20,6 +20,11 @@ type integrationTestUser struct {
 	Name string `json:"name"`
 }
 
+type integrationTestPathUser struct {
+	Id   int    `json:"id"`
+	Name string `json:"name"`
+}
+
 func (u *integrationTestUser) Validate() error {
 	if u.Name == "" {
 		return errors.New("name required")
@@ -72,6 +77,10 @@ func (l *integrationTestLogger) Warn(msg string, kv ...any) {
 
 func (l *integrationTestLogger) Error(msg string, kv ...any) {
 	l.append("ERROR", msg, kv)
+}
+
+func (l *integrationTestLogger) Print(msg string, kv ...any) {
+	l.append("PRINT", msg, kv)
 }
 
 func (l *integrationTestLogger) append(level, msg string, kv []any) {
@@ -162,6 +171,7 @@ func TestIntegrationFullMiddlewareBindingResponseFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST integrated route: %v", err)
 	}
+	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, body = %q", response.StatusCode,
 			integrationTestReadBody(t, response))
@@ -399,12 +409,39 @@ func TestIntegrationMultipartUploadFlow(t *testing.T) {
 	}
 }
 
+func TestIntegrationJSONPathPrecedence(t *testing.T) {
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	e.register(methodPost, "/users/:id", func(user integrationTestPathUser) string {
+		return fmt.Sprintf("%d:%s", user.Id, user.Name)
+	})
+	e.generateRoute()
+	server := integrationTestServer(t, e)
+	client := integrationTestClient(t, server)
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/users/42",
+		strings.NewReader(`{"id":999,"name":"body"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set(contentType, applicationJson)
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("POST JSON path route: %v", err)
+	}
+	body := integrationTestReadBody(t, response)
+	if response.StatusCode != http.StatusOK || string(body) != "42:body" {
+		t.Fatalf("JSON path response = %d %q, want 200 42:body", response.StatusCode, body)
+	}
+}
+
 func TestIntegrationSSEFlow(t *testing.T) {
 	e := newEngine()
 	t.Cleanup(e.cancelStreams)
 	completed := make(chan struct{}, 1)
 	failed := make(chan error, 1)
+	writerResult := make(chan *sseWriter, 1)
 	e.register(methodGet, "/events", func(stream SSEWriter) {
+		writerResult <- stream.(*sseWriter)
 		stream.OnComplete(func() { completed <- struct{}{} })
 		stream.OnError(func(err error) { failed <- err })
 		if err := stream.Send("one"); err != nil {
@@ -435,6 +472,11 @@ func TestIntegrationSSEFlow(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("SSE OnComplete callback did not run")
 	}
+	writer := testWait(t, writerResult, "SSE writer from integration handler")
+	terminalErr, errorNotified, _, _ := sseTestCallbackState(writer)
+	if terminalErr != nil || errorNotified {
+		t.Fatalf("SSE flow invoked OnError: err=%v notified=%t", terminalErr, errorNotified)
+	}
 	select {
 	case err := <-failed:
 		t.Fatalf("SSE OnError callback ran: %v", err)
@@ -449,8 +491,8 @@ func TestIntegrationRawRequestBodyLimitFlow(t *testing.T) {
 
 	e := newEngine()
 	t.Cleanup(e.cancelStreams)
-	e.register(methodPost, "/raw", func(request *http.Request) string {
-		body, _ := io.ReadAll(request.Body)
+	e.register(methodPost, "/raw", func(c *Context) string {
+		body, _ := io.ReadAll(c.Body())
 		return fmt.Sprintf("read=%d", len(body))
 	})
 	e.generateRoute()
