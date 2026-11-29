@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"strings"
@@ -261,15 +262,46 @@ func TestLifecycleAssemblingUsesExclusiveLock(t *testing.T) {
 	}
 }
 
+func lifecycleTestActiveServer(t *testing.T) (*http.Server, func()) {
+	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	requestDone := make(chan struct{})
+	go func() {
+		response, _ := server.Client().Get(server.URL)
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		close(requestDone)
+	}()
+	testWait(t, started, "active lifecycle request")
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+		testWait(t, requestDone, "active lifecycle request completion")
+	}
+	t.Cleanup(unblock)
+	return server.Config, unblock
+}
+
 func TestLifecycleShutdownObservesCompletionWhileWaiting(t *testing.T) {
 	e := routeTestNewEngine(t)
 	e.runState.Store(runStateRunning)
-	e.server = &http.Server{}
+	server, _ := lifecycleTestActiveServer(t)
+	e.server = server
 	previous := shutdownStart
 	shutdownStart = func() { e.shutdownDone.Store(true) }
 	t.Cleanup(func() { shutdownStart = previous })
 
-	if err := e.shutdown(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown after concurrent completion = %v", err)
 	}
 }
@@ -730,7 +762,8 @@ func TestLifecycleShutdownDoneLatchesDuringCall(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			e.runState.Store(runStateRunning)
-			e.server = &http.Server{}
+			server, _ := lifecycleTestActiveServer(t)
+			e.server = server
 			e.shutdownMu <- struct{}{}
 			lockHeld := true
 			t.Cleanup(func() {
