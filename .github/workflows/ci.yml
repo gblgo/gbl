@@ -86,12 +86,8 @@ jobs:
           awk '
             /^mode:/ { next }
             {
-              location = $1
-              sub(/^.*:/, "", location)
-              split(location, span, ",")
-              split(span[2], statements, ".")
-              total += statements[1]
-              if ($3 > 0) covered += statements[1]
+              total += $2
+              if ($3 > 0) covered += $2
               found = 1
             }
             END { if (!found || covered != total) exit 1 }
