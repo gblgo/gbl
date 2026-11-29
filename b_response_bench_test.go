@@ -31,6 +31,7 @@ var (
 	responseTestBenchErr       error
 	responseTestBenchN         int
 	responseTestBenchStatus    int
+	responseTestBenchView      http.ResponseWriter
 )
 
 func BenchmarkResponseScalarSerialization(b *testing.B) {
@@ -86,6 +87,17 @@ func BenchmarkResponseWriterFlush(b *testing.B) {
 	for range b.N {
 		*rw = pooledResponseWriter{w: sink, headedStatus: true, statusCode: http.StatusCreated}
 		rw.Flush()
+	}
+}
+
+func BenchmarkResponseWriterPublicView(b *testing.B) {
+	sink := responseTestNewBenchWriter()
+	writer := &pooledResponseWriter{w: sink}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		responseTestBenchView = writer.acquirePublicResponseWriter()
+		releasePublicResponseWriter(responseTestBenchView)
 	}
 }
 
