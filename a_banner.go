@@ -22,10 +22,10 @@ const (
   ┃╺┓  ┣┻┓  ┃
   ┗━┛  ┗━┛  ┗━╸`
 
-	// startupSuccessMessage is the one-line confirmation emitted right after
-	// the banner block. Unlike the art it is an ordinary Info record, so it
-	// carries the Logger timestamp and level (and console tint) as an
-	// explicit "we are live" event.
+	// startupSuccessMessage is the one-line confirmation emitted after the
+	// banner block and logger probes. Unlike the art it is an ordinary Info
+	// record, so it carries the Logger timestamp and level (and console tint) as
+	// an explicit "we are live" event.
 	startupSuccessMessage = "started successfully, ready to accept requests"
 
 	// module path of the framework itself, matching go.mod: the key for
@@ -36,28 +36,20 @@ const (
 	versionDevel = "(devel)"
 )
 
-// printBanner emits the startup banner through the engine Logger so a
-// redirected or structured sink captures startup like any other event. The whole
-// block (logo plus status table) goes out verbatim: through BannerLogger when
-// present, otherwise as a single Info record. The fallback preserves the block,
-// but the Logger may add its normal level label, timestamp or structured fields.
-// A one-line startupSuccessMessage Info record follows the block and carries the
-// Logger metadata like any other event.
+// printBanner emits the framework-owned startup banner through Logger.Print,
+// which preserves the preformatted block without adding a timestamp or level.
 func (e *engine) printBanner(cfg *Config, addr net.Addr) {
-	block := e.renderBanner(cfg, addr)
-	logger := e.currentLogger()
-	if bl, ok := logger.(BannerLogger); ok {
-		safeLog(func() { bl.Banner(block) })
-	} else {
-		safeLog(func() { logger.Info(block) })
-	}
-	safeLog(func() { logger.Info(startupSuccessMessage) })
+	e.logger.Print(e.renderBanner(cfg, addr))
+}
+
+func (e *engine) logStartupSuccess() {
+	e.logger.Info(startupSuccessMessage)
 }
 
 // renderBanner assembles the display block: the logo, then an aligned status
 // table. It is layout only; the actual sink is chosen by printBanner. The
-// trailing blank line separates the status table from whatever log line follows
-// (the startup success record) so the block does not crowd it.
+// trailing blank line separates the status table from later startup logs so the
+// block does not crowd them.
 func (e *engine) renderBanner(cfg *Config, addr net.Addr) string {
 	scheme := "http"
 	if cfg.useTLS {

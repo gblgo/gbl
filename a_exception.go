@@ -6,7 +6,6 @@ package gbl
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"reflect"
 	"runtime/debug"
@@ -244,17 +243,13 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 	writeGeneric500(rw)
 }
 
-// catchRuntimePanic turns a recovered panic into the response. It implements
-// the strict leak-prevention policy: only framework-generated aborts and values
-// handed to a registered PanicProcessor reach the client verbatim; anything
-// else is an unexpected crash, logged server-side and answered with a generic
-// 500 so internal details never leak.
-func (e *engine) catchRuntimePanic(rw responseWriter) {
-	err := recover()
-	if err == nil {
-		return
-	}
-
+// catchRuntimePanic renders a panic value recovered by the outer request
+// boundary. A nil value is still a panic when GODEBUG=panicnil=1 is enabled.
+// It implements the strict leak-prevention policy: only framework-generated
+// aborts and values handed to a registered PanicProcessor reach the client
+// verbatim; anything else is an unexpected crash, logged server-side and
+// answered with a generic 500 so internal details never leak.
+func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 	if rw.hijacked() || (rw.flushed() && !rw.written()) {
 		if _, ok := err.(responseAbort); !ok {
 			e.logRecoveredPanic(err)
@@ -274,7 +269,8 @@ func (e *engine) catchRuntimePanic(rw responseWriter) {
 
 	defer func() {
 		if renderPanic := recover(); renderPanic != nil {
-			e.logRecoveredPanic(fmt.Errorf("panic rendering panicked: %v", renderPanic))
+			e.logger.Error("panic rendering panicked", "original", err,
+				"render_error", renderPanic, "stack", string(debug.Stack()))
 			writeGeneric500(rw)
 		}
 	}()
@@ -287,5 +283,5 @@ func (e *engine) catchRuntimePanic(rw responseWriter) {
 // recovered value and the goroutine stack are recorded as structured fields so a
 // leak-free 500 stays debuggable in any backend.
 func (e *engine) logRecoveredPanic(err any) {
-	safeLog(func() { e.currentLogger().Error("recovered panic", "error", err, "stack", string(debug.Stack())) })
+	e.logger.Error("recovered panic", "error", err, "stack", string(debug.Stack()))
 }

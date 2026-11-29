@@ -38,17 +38,23 @@ type engine struct {
 
 	// user hook that renders panic values
 	panicProcessor PanicProcessor
-	// sink for internal logs; published atomically and never nil in production
-	logger atomic.Pointer[loggerHolder]
+	// sink for internal logs; installed once during serial initialization
+	logger Logger
+	// true once SetLogger has claimed the single custom Logger slot
+	loggerCustom atomic.Bool
+	// single-install guards for exported Set* APIs
+	configSet            atomic.Bool
+	corsSet              atomic.Bool
+	maxBodySizeSet       atomic.Bool
+	maxFileSizeSet       atomic.Bool
+	maxUploadFileSizeSet atomic.Bool
 	// lifetime shared by every SSE stream and canceled when shutdown starts
 	streamCtx context.Context
 
 	// O(1) lookup for static routes (no path params)
 	staticRoutes [methodCount]map[string]*routeHandler
-	// runtime configuration; defaults overlaid by Configure
+	// runtime configuration; defaults until SetConfig installs a full replacement
 	cfg *Config
-	// configVersion is guarded by assemblyMu and detects overlapping Configure calls.
-	configVersion uint64
 	// nil disables the CORS layer
 	cors *CorsConfig
 	// lazily built "<file>:<line>"->param names from the binary DWARF.
@@ -76,6 +82,8 @@ type engine struct {
 	runState atomic.Uint32
 	// assemblyFailure prevents recursive logging when a Logger rejects assembly again.
 	assemblyFailure atomic.Bool
+	// startupFailure prevents recursive failStartup logging from a custom Logger.
+	startupFailure atomic.Bool
 	// closed when Run publishes its server or aborts startup, unblocking an early Shutdown
 	startDone chan struct{}
 	// the server has been drained successfully; later Shutdown calls are no-ops
@@ -106,6 +114,7 @@ func newEngine() *engine {
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	e := &engine{
 		roots:         make([]*routeNode, methodCount),
+		logger:        newStdLogger(),
 		cfg:           defaultConfig(),
 		hijacks:       newHijackRegistry(),
 		streamCtx:     streamCtx,
@@ -113,7 +122,6 @@ func newEngine() *engine {
 		startDone:     make(chan struct{}),
 		shutdownMu:    make(chan struct{}, 1),
 	}
-	e.logger.Store(newLoggerHolder(newStdLogger()))
 	return e
 }
 
@@ -180,9 +188,9 @@ func (e *engine) run() {
 		}
 	}()
 
-	// The configuration is whatever Configure left on the engine, defaults
+	// The configuration is whatever SetConfig left on the engine, defaults
 	// included. The kernel reads no file; an integration layer resolves its
-	// own sources and calls Configure before Run. Load TLS material once and let
+	// own sources and calls SetConfig before Run. Load TLS material once and let
 	// ServeTLS reuse it rather than reading the same files a second time.
 	cfg := e.cfg
 	var certificate tls.Certificate
@@ -234,9 +242,7 @@ func (e *engine) run() {
 			ctx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
 			defer cancel()
 			if err := e.shutdown(ctx); err != nil {
-				safeLog(func() {
-					e.currentLogger().Warn("graceful shutdown failed; forcing connections closed", "error", err)
-				})
+				e.logger.Warn("graceful shutdown failed; forcing connections closed", "error", err)
 				_ = server.Close()
 				e.hijacks.closeAll()
 			}
@@ -245,6 +251,8 @@ func (e *engine) run() {
 	}()
 
 	e.printBanner(cfg, ln.Addr())
+	e.probeLogger()
+	e.logStartupSuccess()
 
 	// Publish before serving. A Shutdown that arrived during startup is waiting
 	// on startDone; closing it here makes that server visible even if Shutdown
@@ -368,14 +376,14 @@ func (e *engine) assertAssembling(op string) func() {
 	return e.assemblyMu.Unlock
 }
 
-// failAssembling records an API-order violation without letting a failing logger
-// replace the panic that callers use to detect the mistake.
+// failAssembling records an API-order violation and then panics with the reason.
+// A custom Logger failure terminates the process through its fatal path instead.
 func (e *engine) failAssembling(op string) {
 	reason := "gbl." + op + " must be called before Run; the engine is read-only while serving"
 	if !e.assemblyFailure.CompareAndSwap(false, true) {
 		panic(reason)
 	}
 	defer e.assemblyFailure.Store(false)
-	safeLog(func() { e.currentLogger().Error("assembly rejected", "reason", reason) })
+	e.logger.Error("assembly rejected", "reason", reason)
 	panic(reason)
 }

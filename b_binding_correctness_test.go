@@ -262,6 +262,21 @@ type CorrectnessJSONCustom struct {
 	Seen map[string]json.RawMessage
 }
 
+// correctnessJSONPathCustomAndValue combines a custom-decoder leaf with a
+// ordinary text leaf for path-override branch coverage.
+type correctnessJSONPathCustomAndValue struct {
+	Custom CorrectnessJSONCustom `json:"custom"`
+	Value  int                   `json:"value"`
+}
+
+type correctnessJSONPathDeepHolder struct {
+	Nested *CorrectnessJSONItem `json:"nested"`
+}
+
+type correctnessJSONPathEndlessHolder struct {
+	Endless correctnessEndlessJSONPointer `json:"endless"`
+}
+
 // UnmarshalJSON records the original member names for the custom-decoder check.
 func (v *CorrectnessJSONCustom) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, &v.Seen)
@@ -515,6 +530,175 @@ func TestJSONTypeNeedsExactFilterBoundaries(t *testing.T) {
 	if got := jsonKeyIndexString([]string{"name"}, "missing"); got != -1 {
 		t.Fatalf("jsonKeyIndexString miss = %d, want -1", got)
 	}
+}
+
+func TestJSONKeyTableRawLookupAllocations(t *testing.T) {
+	keys := []string{"id", "name", "enabled", "city", "country", "email", "phone", "status", "role"}
+	table := buildJSONKeyTable(keys)
+	raw := []byte("role")
+	var index int
+	allocations := testing.AllocsPerRun(100, func() {
+		index = jsonKeyIndexTable(table, raw)
+	})
+	if index != len(keys)-1 {
+		t.Fatalf("raw JSON key lookup = %d, want %d", index, len(keys)-1)
+	}
+	if allocations != 0 {
+		t.Fatalf("string(rawKey) map lookup allocations = %.0f, want 0", allocations)
+	}
+}
+
+func TestJSONPathOverrideHelperBranches(t *testing.T) {
+	intType := reflect.TypeFor[int]()
+	itemType := reflect.TypeFor[CorrectnessJSONItem]()
+	dummyFields := []structField{{index: []int{0}, name: "value", typ: intType}}
+	path := nameSources{path: map[string]string{"value": "8"}}
+
+	if err := applyJSONPathOverrides(itemType, reflect.New(itemType).Elem(), nil, &path); err != nil {
+		t.Fatalf("empty field list: %v", err)
+	}
+	if err := applyJSONPathOverrides(itemType, reflect.New(itemType).Elem(), dummyFields, &nameSources{}); err != nil {
+		t.Fatalf("empty path: %v", err)
+	}
+	if err := applyJSONPathOverrides(intType, reflect.New(intType).Elem(), dummyFields, &path); err != nil {
+		t.Fatalf("non-struct target: %v", err)
+	}
+	endlessType := reflect.TypeFor[correctnessEndlessJSONPointer]()
+	if err := applyJSONPathOverrides(endlessType, reflect.New(endlessType).Elem(), dummyFields, &path); err != nil {
+		t.Fatalf("endless pointer target: %v", err)
+	}
+	customType := reflect.TypeFor[CorrectnessJSONCustom]()
+	if err := applyJSONPathOverrides(customType, reflect.New(customType).Elem(),
+		structFieldsOf(customType), &nameSources{path: map[string]string{"seen": "x"}}); err != nil {
+		t.Fatalf("custom-decoder target: %v", err)
+	}
+	if _, err := jsonPathStructValue(reflect.ValueOf(1)); err == nil {
+		t.Fatal("non-struct path value succeeded")
+	}
+	if _, err := jsonPathStructValue(reflect.New(endlessType).Elem()); err == nil {
+		t.Fatal("endless pointer path value succeeded")
+	}
+	if err := applyJSONPathOverrides(itemType, reflect.ValueOf(1), structFieldsOf(itemType), &path); err == nil {
+		t.Fatal("mismatched root path value succeeded")
+	}
+	if err := applyJSONPathOverrides(itemType, reflect.New(itemType).Elem(), structFieldsOf(itemType),
+		&nameSources{path: map[string]string{"missing": "x"}}); err != nil {
+		t.Fatalf("unmatched root path: %v", err)
+	}
+	deepType := itemType
+	for range maxTypePointerDepth {
+		deepType = reflect.StructOf([]reflect.StructField{{Name: "Nested", Type: deepType}})
+	}
+	if err := applyJSONPathOverrides(deepType, reflect.New(deepType).Elem(), structFieldsOf(deepType), &path); err == nil {
+		t.Fatal("root target depth overflow succeeded")
+	}
+
+	t.Run("target recursion and bounds", func(t *testing.T) {
+		recursiveType := reflect.TypeFor[CorrectnessRecursiveNode]()
+		state := &formBindState{}
+		matched, err := jsonPathTargetsStruct(recursiveType, structFieldsOf(recursiveType),
+			&nameSources{path: map[string]string{"missing": "x"}}, state)
+		if err != nil || matched {
+			t.Fatalf("recursive target probe = (%t, %v), want (false, nil)", matched, err)
+		}
+
+		full := &formBindState{size: maxTypePointerDepth}
+		for i := range full.active {
+			full.active[i] = intType
+		}
+		if _, err := jsonPathTargetsStruct(itemType, structFieldsOf(itemType), &path, full); err == nil {
+			t.Fatal("target depth overflow succeeded")
+		}
+
+		deepType := reflect.TypeFor[correctnessJSONPathDeepHolder]()
+		deepState := &formBindState{size: maxTypePointerDepth - 1}
+		for i := range deepState.active[:deepState.size] {
+			deepState.active[i] = intType
+		}
+		if _, err := jsonPathTargetsStruct(deepType, structFieldsOf(deepType), &path, deepState); err == nil {
+			t.Fatal("nested target depth overflow succeeded")
+		}
+	})
+
+	t.Run("target skips custom and endless fields", func(t *testing.T) {
+		customHolderType := reflect.TypeFor[correctnessJSONPathCustomAndValue]()
+		matched, err := jsonPathTargetsStruct(customHolderType, structFieldsOf(customHolderType),
+			&nameSources{path: map[string]string{"seen": "x"}}, &formBindState{})
+		if err != nil || matched {
+			t.Fatalf("custom target probe = (%t, %v), want (false, nil)", matched, err)
+		}
+		endlessHolderType := reflect.TypeFor[correctnessJSONPathEndlessHolder]()
+		matched, err = jsonPathTargetsStruct(endlessHolderType, structFieldsOf(endlessHolderType),
+			&nameSources{path: map[string]string{"endless": "x"}}, &formBindState{})
+		if err != nil || matched {
+			t.Fatalf("endless-field target probe = (%t, %v), want (false, nil)", matched, err)
+		}
+	})
+
+	t.Run("apply skips custom and endless fields", func(t *testing.T) {
+		customHolderType := reflect.TypeFor[correctnessJSONPathCustomAndValue]()
+		value := reflect.New(customHolderType).Elem()
+		if err := applyJSONPathFields(value, structFieldsOf(customHolderType), &path, &formBindState{}); err != nil {
+			t.Fatalf("apply custom-holder path: %v", err)
+		}
+		if value.FieldByName("Value").Int() != 8 {
+			t.Fatalf("custom-holder value = %d, want 8", value.FieldByName("Value").Int())
+		}
+		endlessHolderType := reflect.TypeFor[correctnessJSONPathEndlessHolder]()
+		if err := applyJSONPathFields(reflect.New(endlessHolderType).Elem(),
+			structFieldsOf(endlessHolderType), &nameSources{path: map[string]string{"endless": "x"}}, &formBindState{}); err != nil {
+			t.Fatalf("apply endless-field path: %v", err)
+		}
+	})
+
+	t.Run("apply state bounds", func(t *testing.T) {
+		value := reflect.New(itemType).Elem()
+		fields := structFieldsOf(itemType)
+		active := &formBindState{}
+		if err := active.push(itemType); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyJSONPathFields(value, fields, &path, active); err != nil {
+			t.Fatalf("active recursive apply: %v", err)
+		}
+		active.pop()
+
+		full := &formBindState{size: maxTypePointerDepth}
+		for i := range full.active {
+			full.active[i] = intType
+		}
+		if err := applyJSONPathFields(value, fields, &path, full); err == nil {
+			t.Fatal("apply depth overflow succeeded")
+		}
+		if err := applyJSONPathFields(value, fields, &path, &formBindState{allocations: maxFormPointerExpansion}); err == nil {
+			t.Fatal("apply allocation overflow succeeded")
+		}
+
+		deepType := reflect.TypeFor[correctnessJSONPathDeepHolder]()
+		deepState := &formBindState{size: maxTypePointerDepth - 1}
+		for i := range deepState.active[:deepState.size] {
+			deepState.active[i] = intType
+		}
+		if err := applyJSONPathFields(reflect.New(deepType).Elem(), structFieldsOf(deepType), &path, deepState); err == nil {
+			t.Fatal("nested apply target overflow succeeded")
+		}
+	})
+
+	t.Run("mismatched nested metadata", func(t *testing.T) {
+		rootType := reflect.StructOf([]reflect.StructField{{Name: "Nested", Type: intType}})
+		fields := []structField{{index: []int{0}, name: "nested", typ: itemType}}
+		if err := applyJSONPathFields(reflect.New(rootType).Elem(), fields, &path, &formBindState{}); err == nil {
+			t.Fatal("mismatched nested path value succeeded")
+		}
+
+		deepType := reflect.TypeFor[correctnessJSONPathDeepHolder]()
+		deepValue := reflect.New(deepType).Elem()
+		deepValue.Field(0).Set(reflect.New(itemType))
+		badLeaf := &nameSources{path: map[string]string{"value": "bad"}}
+		if err := applyJSONPathFields(deepValue, structFieldsOf(deepType), badLeaf, &formBindState{}); err == nil {
+			t.Fatal("nested path conversion error was not propagated")
+		}
+	})
 }
 
 func TestJSONExactParserContainerBoundaries(t *testing.T) {

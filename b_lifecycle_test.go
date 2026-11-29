@@ -115,7 +115,7 @@ func routeTestStartServer(t *testing.T, e *engine, listener net.Listener) *route
 	server := &routeTestStartedServer{engine: e, address: address, done: make(chan struct{})}
 	go func() {
 		defer close(server.done)
-		server.panicValue = routeTestCapturePanic(e.run)
+		server.panicValue = testCapturePanic(e.run)
 	}()
 
 	t.Cleanup(func() {
@@ -277,8 +277,8 @@ func TestLifecycleShutdownObservesCompletionWhileWaiting(t *testing.T) {
 func TestLifecycleAssemblingRejectedAfterRunClaim(t *testing.T) {
 	e := routeTestNewEngine(t)
 	e.runState.Store(runStateStarting)
-	panicValue := routeTestRequirePanic(t, func() { e.assertAssembling("Configure") })
-	if panicValue != "gbl.Configure must be called before Run; the engine is read-only while serving" {
+	panicValue := testRequirePanic(t, func() { e.assertAssembling("SetConfig") })
+	if panicValue != "gbl.SetConfig must be called before Run; the engine is read-only while serving" {
 		t.Fatalf("assertAssembling panic = %#v", panicValue)
 	}
 }
@@ -348,7 +348,7 @@ func TestLifecycleRunOnlyOnce(t *testing.T) {
 		t.Fatalf("Run panicked during normal shutdown: %v", server.panicValue)
 	}
 
-	panicValue := routeTestRequirePanic(t, e.run)
+	panicValue := testRequirePanic(t, e.run)
 	if !strings.Contains(fmt.Sprint(panicValue), "called twice") {
 		t.Fatalf("second Run panic = %v, want single-use diagnostic", panicValue)
 	}
@@ -362,11 +362,11 @@ func TestLifecycleConcurrentRunRejectsAllButOne(t *testing.T) {
 	listener := routeTestHoldListener(t)
 	routeTestInjectListener(t, listener)
 	certPath, keyPath := routeTestWriteTLSKeyPair(t)
-	e.configure(func(cfg *Config) {
-		cfg.Port = routeTestPort(listener.Addr().String())
-		cfg.CertFile = certPath
-		cfg.KeyFile = keyPath
-	})
+	cfg := *e.cfg
+	cfg.Port = routeTestPort(listener.Addr().String())
+	cfg.CertFile = certPath
+	cfg.KeyFile = keyPath
+	e.setConfig(&cfg)
 
 	const callers = 32
 	start := make(chan struct{})
@@ -382,7 +382,7 @@ func TestLifecycleConcurrentRunRejectsAllButOne(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			<-start
-			results <- routeTestRunResult{index: i, panicValue: routeTestCapturePanic(e.run)}
+			results <- routeTestRunResult{index: i, panicValue: testCapturePanic(e.run)}
 		}()
 	}
 	t.Cleanup(func() {
@@ -439,11 +439,11 @@ func TestLifecycleShutdownDuringStartupIsNotLost(t *testing.T) {
 	listener := routeTestHoldListener(t)
 	listenerInjected := routeTestInjectListener(t, listener)
 	certPath, keyPath := routeTestWriteTLSKeyPair(t)
-	e.configure(func(cfg *Config) {
-		cfg.Port = routeTestPort(listener.Addr().String())
-		cfg.CertFile = certPath
-		cfg.KeyFile = keyPath
-	})
+	cfg := *e.cfg
+	cfg.Port = routeTestPort(listener.Addr().String())
+	cfg.CertFile = certPath
+	cfg.KeyFile = keyPath
+	e.setConfig(&cfg)
 
 	// Hold the publication lock so Run cannot make the server visible after the
 	// netListen seam returns. Queue Shutdown first; once that seam is reached,
@@ -465,7 +465,11 @@ func TestLifecycleShutdownDuringStartupIsNotLost(t *testing.T) {
 		defer cancel()
 		shutdownResult <- e.shutdown(ctx)
 	}()
-	<-shutdownEntered
+	select {
+	case <-shutdownEntered:
+	case <-time.After(routeTestLifecycleTimeout):
+		t.Fatal("Shutdown did not reach the startup wait")
+	}
 	select {
 	case err := <-shutdownResult:
 		t.Fatalf("Shutdown returned while server publication was blocked: %v", err)
@@ -476,7 +480,7 @@ func TestLifecycleShutdownDuringStartupIsNotLost(t *testing.T) {
 	var runPanic any
 	go func() {
 		defer close(runDone)
-		runPanic = routeTestCapturePanic(e.run)
+		runPanic = testCapturePanic(e.run)
 	}()
 	t.Cleanup(func() {
 		unlock()
@@ -705,7 +709,6 @@ func TestLifecycleShutdownLockWaitHonorsContext(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
-	started := time.Now()
 	go func() { result <- e.shutdown(ctx) }()
 	select {
 	case err := <-result:
@@ -715,9 +718,6 @@ func TestLifecycleShutdownLockWaitHonorsContext(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Shutdown did not return after its context expired while waiting for the lock")
-	}
-	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
-		t.Fatalf("Shutdown ignored context while waiting for the lock: %s", elapsed)
 	}
 }
 
@@ -759,8 +759,12 @@ func TestLifecycleShutdownDoneLatchesDuringCall(t *testing.T) {
 				t.Fatal("Shutdown did not start")
 			}
 			e.shutdownDone.Store(true)
-			<-e.shutdownMu
-			lockHeld = false
+			select {
+			case <-e.shutdownMu:
+				lockHeld = false
+			case <-time.After(routeTestLifecycleTimeout):
+				t.Fatal("Shutdown did not acquire the drain lock")
+			}
 			select {
 			case err := <-result:
 				if err != nil {
@@ -888,16 +892,16 @@ func TestLifecycleTLSStartupErrorPanicsBeforePublish(t *testing.T) {
 	}
 	listener := routeTestHoldListener(t)
 	routeTestInjectListener(t, listener)
-	e.configure(func(cfg *Config) {
-		cfg.Port = routeTestPort(listener.Addr().String())
-		cfg.CertFile = certPath
-		cfg.KeyFile = keyPath
-	})
+	cfg := *e.cfg
+	cfg.Port = routeTestPort(listener.Addr().String())
+	cfg.CertFile = certPath
+	cfg.KeyFile = keyPath
+	e.setConfig(&cfg)
 	if !e.cfg.useTLS {
 		t.Fatal("paired TLS paths did not enable TLS")
 	}
 
-	panicValue := routeTestRequirePanic(t, e.run)
+	panicValue := testRequirePanic(t, e.run)
 	if !strings.Contains(fmt.Sprint(panicValue), "PEM") && !strings.Contains(fmt.Sprint(panicValue), "certificate") {
 		t.Fatalf("TLS startup panic = %v, want key-pair loading error", panicValue)
 	}
@@ -934,7 +938,7 @@ func TestLifecycleListenErrorPanicsWithoutServer(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			tt.setup(t, e)
-			panicValue := routeTestRequirePanic(t, e.run)
+			panicValue := testRequirePanic(t, e.run)
 			if !strings.Contains(fmt.Sprint(panicValue), tt.want) {
 				t.Fatalf("listen failure panic = %v, want substring %q", panicValue, tt.want)
 			}

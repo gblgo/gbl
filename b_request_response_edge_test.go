@@ -224,8 +224,9 @@ type rrEdgeLogger struct {
 	entries []rrEdgeLogEntry
 }
 
-func (*rrEdgeLogger) Info(string, ...any) {}
-func (*rrEdgeLogger) Warn(string, ...any) {}
+func (*rrEdgeLogger) Info(string, ...any)  {}
+func (*rrEdgeLogger) Warn(string, ...any)  {}
+func (*rrEdgeLogger) Print(string, ...any) {}
 func (l *rrEdgeLogger) Error(message string, kv ...any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -240,59 +241,29 @@ func (l *rrEdgeLogger) snapshot() []rrEdgeLogEntry {
 	return entries
 }
 
-func rrEdgeLimits(t *testing.T, body, memory, upload int64) {
+func rrEdgeParse(t *testing.T, r *http.Request, keys any) (url.Values, filesMap, *bytes.Buffer, bool, error) {
 	t.Helper()
-	oldBody, oldMemory, oldUpload := maxBodySize.Load(), maxFileMemory.Load(), maxUploadFileSize.Load()
-	maxBodySize.Store(body)
-	maxFileMemory.Store(memory)
-	maxUploadFileSize.Store(upload)
-	t.Cleanup(func() {
-		maxBodySize.Store(oldBody)
-		maxFileMemory.Store(oldMemory)
-		maxUploadFileSize.Store(oldUpload)
-	})
-}
-
-func rrEdgeParse(r *http.Request, keys any) (url.Values, filesMap, *bytes.Buffer, bool, error) {
 	form, files, body, jsonMedia, err := parseRequestParameters(rrEdgeNewWriter(), r, methodPost, keys)
-	if body != nil {
-		releaseBodyBuffer(body)
-	}
-	cleanupParsedMultipart(r)
+	parsedMultipart := r.MultipartForm
+	t.Cleanup(func() {
+		if form != nil {
+			releasePooledForm(form)
+		}
+		if body != nil {
+			releaseBodyBuffer(body)
+		}
+		if parsedMultipart != nil {
+			_ = parsedMultipart.RemoveAll()
+		}
+	})
 	return form.urlValues(), files, body, jsonMedia, err
-}
-
-func rrEdgeMultipart(t *testing.T, fields url.Values, upload []byte) ([]byte, string) {
-	t.Helper()
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	for key, values := range fields {
-		for _, value := range values {
-			if err := writer.WriteField(key, value); err != nil {
-				t.Fatalf("WriteField: %v", err)
-			}
-		}
-	}
-	if upload != nil {
-		part, err := writer.CreateFormFile("upload", "edge.txt")
-		if err != nil {
-			t.Fatalf("CreateFormFile: %v", err)
-		}
-		if _, err := part.Write(upload); err != nil {
-			t.Fatalf("write upload: %v", err)
-		}
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close multipart writer: %v", err)
-	}
-	return body.Bytes(), writer.FormDataContentType()
 }
 
 func rrEdgeAbort(t *testing.T, fn func()) responseAbort {
 	t.Helper()
 	var halt responseAbort
 	rrEdgeRun(t, func(ctx context.Context) error {
-		recovered := rrEdgeRecover(fn)
+		recovered := testCapturePanic(fn)
 		if recovered == nil {
 			return errors.New("writeRequestError returned without aborting")
 		}
@@ -304,12 +275,6 @@ func rrEdgeAbort(t *testing.T, fn func()) responseAbort {
 		return nil
 	})
 	return halt
-}
-
-func rrEdgeRecover(fn func()) (recovered any) {
-	defer func() { recovered = recover() }()
-	fn()
-	return nil
 }
 
 func TestRequestResponseEdgeErrorsAndReplayBody(t *testing.T) {
@@ -361,7 +326,7 @@ func TestRequestResponseEdgeErrorsAndReplayBody(t *testing.T) {
 }
 
 func TestRequestResponseEdgePrepareRequestBody(t *testing.T) {
-	rrEdgeLimits(t, 4, 8, 128)
+	testWithLimits(t, 4, 8, 128)
 	for _, tc := range []struct {
 		name          string
 		method        string
@@ -490,21 +455,21 @@ func TestRequestResponseEdgeQueryAndKeySources(t *testing.T) {
 
 	r = httptest.NewRequest(http.MethodPost, "/?name=query&other=ignored", nil)
 	r.Header.Set(contentType, "text/plain")
-	values, _, _, _, err := rrEdgeParse(r, keys)
+	values, _, _, _, err := rrEdgeParse(t, r, keys)
 	if err != nil || !reflect.DeepEqual(values, url.Values{"name": {"query"}}) {
 		t.Fatalf("unsupported-media query parse = (%#v, %v)", values, err)
 	}
 
 	r = httptest.NewRequest(http.MethodPost, "/?name=query", nil)
 	r.Header.Set(contentType, "text/plain")
-	values, _, _, _, err = rrEdgeParse(r, keys)
+	values, _, _, _, err = rrEdgeParse(t, r, keys)
 	if err != nil || !reflect.DeepEqual(values, url.Values{"name": {"query"}}) {
 		t.Fatalf("unsupported-media single query parse = (%#v, %v)", values, err)
 	}
 }
 
 func TestRequestResponseEdgeParseInputErrors(t *testing.T) {
-	rrEdgeLimits(t, 128, 8, 128)
+	testWithLimits(t, 128, 8, 128)
 	readFailure := errors.New("parser read failed")
 	maxBytes := &http.MaxBytesError{Limit: 128}
 	for _, mediaType := range []string{applicationJson, xWwwFormUrlencoded} {
@@ -632,6 +597,16 @@ func TestRequestResponseEdgeSelectedFormParserBranches(t *testing.T) {
 }
 
 func TestPooledQuerySelectionBranches(t *testing.T) {
+	emptyNative := make(url.Values)
+	appendQueryValues(emptyNative, empty)
+	if len(emptyNative) != 0 {
+		t.Fatalf("empty native query = %#v, want empty", emptyNative)
+	}
+	nativeQuery := make(url.Values)
+	appendQueryValues(nativeQuery, "name=alice&name=bob&bad;key=x&%zz=x&other=y")
+	if want := (url.Values{"name": {"alice", "bob"}, "other": {"y"}}); !reflect.DeepEqual(nativeQuery, want) {
+		t.Fatalf("native query = %#v, want %#v", nativeQuery, want)
+	}
 	keys := requestKeySet{"name": {}}
 	r := &http.Request{URL: &url.URL{RawQuery: "&&name=alice&bad;key=x&%zz=x&name=%zz&other=x"}}
 	form := acquirePooledForm(len(keys))
@@ -655,21 +630,30 @@ func TestPooledQuerySelectionBranches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse precedence body: %v", err)
 	}
-	query := "&&name=query&queryOnly=yes&bad;key=x&%zz=x&queryOnly=%zz&other=x"
-	body.mergeQuery(&http.Request{URL: &url.URL{RawQuery: query}},
-		requestKeySet{"name": {}, "queryOnly": {}})
+	queryRequest := &http.Request{URL: &url.URL{RawQuery: "name=query&queryOnly=yes&other=x"}}
+	native := make(url.Values)
+	mergeQueryViews(queryRequest, native, body, requestKeySet{"name": {}, "queryOnly": {}})
 	want := url.Values{"name": {"body"}, "queryOnly": {"yes"}}
 	if !reflect.DeepEqual(body.values, want) {
 		releasePooledForm(body)
 		t.Fatalf("merged query = %#v, want %#v", body.values, want)
 	}
+	if native.Get("name") != "query" || native.Get("other") != "x" {
+		releasePooledForm(body)
+		t.Fatalf("native query = %#v, want every decoded query key", native)
+	}
 	releasePooledForm(body)
 
 	form = acquirePooledForm(len(keys))
-	form.mergeQuery(&http.Request{URL: &url.URL{RawQuery: "name=%zz"}}, keys)
+	native = make(url.Values)
+	mergeQueryViews(&http.Request{URL: &url.URL{RawQuery: "other=x"}}, native, form, keys)
 	if len(form.values) != 0 {
 		releasePooledForm(form)
 		t.Fatalf("invalid query value was retained: %#v", form.values)
+	}
+	if native.Get("other") != "x" {
+		releasePooledForm(form)
+		t.Fatalf("unselected native query = %#v, want unrelated key", native)
 	}
 	releasePooledForm(form)
 }
@@ -693,15 +677,17 @@ func rrEdgeRunParse(t *testing.T, r *http.Request) (url.Values, filesMap, *bytes
 	var err error
 	rrEdgeRun(t, func(ctx context.Context) error {
 		*r = *r.WithContext(ctx)
-		form, files, body, jsonMedia, err = rrEdgeParse(r, nil)
+		form, files, body, jsonMedia, err = rrEdgeParse(t, r, nil)
 		return ctx.Err()
 	})
 	return form, files, body, jsonMedia, err
 }
 
 func TestRequestResponseEdgeMultipartBranches(t *testing.T) {
-	rrEdgeLimits(t, 4096, 8, 128)
-	payload, mediaType := rrEdgeMultipart(t, url.Values{"name": {"value"}}, []byte("upload"))
+	testWithLimits(t, 4096, 8, 128)
+	payload := testMultipartBody(t, url.Values{"name": {"value"}},
+		testUpload{field: "upload", filename: "edge.txt", body: []byte("upload")})
+	mediaType := multipartFormData + "; boundary=" + testMultipartBoundary
 	readFailure := errors.New("multipart read failed")
 	maxBytes := &http.MaxBytesError{Limit: 4096}
 	for _, tc := range []struct {
@@ -774,14 +760,19 @@ func TestRequestResponseEdgeMultipartBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("preparsed multipart initializes nil PostForm", func(t *testing.T) {
+	t.Run("preparsed multipart is rejected", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/", nil)
 		r.Header.Set(contentType, mediaType)
 		r.Form = make(url.Values)
+		r.PostForm = make(url.Values)
 		r.MultipartForm = &multipart.Form{Value: make(url.Values)}
 		form, _, _, _, err := rrEdgeRunParse(t, r)
-		if err != nil || r.PostForm == nil || form == nil {
-			t.Fatalf("preparsed multipart = (%#v, %#v, %v)", form, r.PostForm, err)
+		var clientErr *requestClientError
+		if !errors.As(err, &clientErr) || !strings.Contains(err.Error(), "pre-populated Request.MultipartForm") || form != nil {
+			t.Fatalf("preparsed multipart = (%#v, %T %v), want explicit rejection", form, err, err)
+		}
+		if r.MultipartForm != nil {
+			t.Fatal("rejected MultipartForm was not cleared")
 		}
 	})
 }
@@ -811,9 +802,12 @@ func TestRequestResponseEdgeJSONKeyTable(t *testing.T) {
 	for i := range 32 {
 		keys = append(keys, fmt.Sprintf("key-%d", i))
 	}
+	if table := buildJSONKeyTable(keys[:jsonKeyLinearScanLimit]); table != nil {
+		t.Fatalf("small JSON key table = %#v, want linear scan", table)
+	}
 	table := buildJSONKeyTable(keys)
-	if len(table) < len(keys)*2 {
-		t.Fatalf("JSON key table size = %d, want at least %d", len(table), len(keys)*2)
+	if len(table) != len(keys) {
+		t.Fatalf("JSON key table size = %d, want %d", len(table), len(keys))
 	}
 	for i, key := range keys {
 		if got := jsonKeyIndexTable(table, []byte(key)); got != i {
@@ -835,23 +829,13 @@ func TestRequestResponseEdgeJSONKeyTable(t *testing.T) {
 		t.Fatal("nil JSON key table reported a match")
 	}
 
-	key := strings.Clone("name")
-	differentLength := append([]byte(nil), "long"...)
-	differentBytes := append([]byte(nil), "Name"...)
-	if equalJSONKeyBytes(key, differentLength) || equalJSONKeyBytes(key, differentBytes) {
-		t.Fatal("equalJSONKeyBytes accepted a different key")
-	}
-	if !equalJSONKeyBytes(key, append([]byte(nil), "name"...)) {
-		t.Fatal("equalJSONKeyBytes rejected an identical key")
-	}
-
-	body := []byte(`{"name":"first","\u006eame":"last","Name":9,"unknown":true}`)
+	body := []byte(`{"name":"first","\u006eame":"last","Name":9,"\u004eame":10,"unknown":true}`)
 	fields := make(map[string]json.RawMessage)
 	if err := decodeJSONFieldsInto(body, keys, table, fields); err != nil {
 		t.Fatalf("decode JSON fields through table: %v", err)
 	}
-	if string(fields["name"]) != `"last"` || string(fields["Name"]) != "9" || len(fields) != 2 {
-		t.Fatalf("table-selected fields = %#v, want last name and case-sensitive Name", fields)
+	if string(fields["name"]) != `"last"` || string(fields["Name"]) != "10" || len(fields) != 2 {
+		t.Fatalf("table-selected fields = %#v, want last escaped name and case-sensitive Name", fields)
 	}
 }
 
@@ -1003,6 +987,108 @@ func TestRequestResponseEdgeFilterExactJSONValue(t *testing.T) {
 		if got := jsonNeedsExactFilter([]byte(tc.input), tc.typ); got != tc.want {
 			t.Fatalf("jsonNeedsExactFilter(%s, %s) = %v, want %v", tc.input, tc.typ, got, tc.want)
 		}
+	}
+}
+
+func TestJSONExactValidationMatchesStandardLibrary(t *testing.T) {
+	itemType := reflect.TypeFor[rrEdgeJSONItem]()
+	deepArray := strings.Repeat("[", maxJSONNestingDepth+1) + "0" + strings.Repeat("]", maxJSONNestingDepth+1)
+	deepObject := strings.Repeat(`{"a":`, maxJSONNestingDepth+1) + "0" + strings.Repeat("}", maxJSONNestingDepth+1)
+	for _, tc := range []struct {
+		name      string
+		input     string
+		typ       reflect.Type
+		wantValid bool
+		wantNeeds bool
+	}{
+		{name: "empty", input: ``},
+		{name: "whitespace", input: " \n\t"},
+		{name: "exact object", input: `{"value":1}`, typ: itemType, wantValid: true},
+		{name: "wrong case stops early", input: `{"Value":1}`, typ: itemType, wantNeeds: true},
+		{name: "escaped exact key", input: `{"\u0076alue":1}`, typ: itemType, wantValid: true},
+		{name: "escaped wrong case", input: `{"\u0056alue":1}`, typ: itemType, wantNeeds: true},
+		{name: "struct shape mismatch", input: `[]`, typ: itemType, wantValid: true},
+		{name: "map shape mismatch", input: `[]`, typ: reflect.TypeFor[map[string]rrEdgeJSONItem](), wantValid: true},
+		{name: "slice shape mismatch", input: `{}`, typ: reflect.TypeFor[[]rrEdgeJSONItem](), wantValid: true},
+		{name: "byte slice", input: `"YQ=="`, typ: reflect.TypeFor[[]byte](), wantValid: true},
+		{name: "custom decoder", input: `{"Value":1}`, typ: reflect.TypeFor[rrEdgeJSONCustom](), wantValid: true},
+		{name: "pointer depth fallback", input: `{"value":1}`, typ: reflect.TypeFor[rrEdgeEndlessPointer](), wantValid: true},
+		{name: "typed map exact", input: `{"a":{"value":1}}`, typ: reflect.TypeFor[map[string]rrEdgeJSONItem](), wantValid: true},
+		{name: "typed map nested change", input: `{"a":{"Value":1}}`, typ: reflect.TypeFor[map[string]rrEdgeJSONItem](), wantNeeds: true},
+		{name: "typed slice exact", input: `[{"value":1}]`, typ: reflect.TypeFor[[]rrEdgeJSONItem](), wantValid: true},
+		{name: "typed slice nested change", input: `[{"Value":1}]`, typ: reflect.TypeFor[[]rrEdgeJSONItem](), wantNeeds: true},
+		{name: "raw object", input: `{"a":[true,false,null,-1.2e+3,"x"]}`, wantValid: true},
+		{name: "raw empty array", input: `[]`, wantValid: true},
+		{name: "raw string escapes", input: `"\"\\\/\b\f\n\r\t\u0041"`, wantValid: true},
+		{name: "raw true", input: `true`, wantValid: true},
+		{name: "raw false", input: `false`, wantValid: true},
+		{name: "raw null", input: `null`, wantValid: true},
+		{name: "raw zero", input: `0`, wantValid: true},
+		{name: "raw negative", input: `-0`, wantValid: true},
+		{name: "raw integer", input: `123`, wantValid: true},
+		{name: "raw fraction", input: `-12.5`, wantValid: true},
+		{name: "raw exponent", input: `1e2`, wantValid: true},
+		{name: "raw signed exponent", input: `1E-2`, wantValid: true},
+		{name: "raw positive exponent", input: `1.2e+3`, wantValid: true},
+		{name: "open object", input: `{`},
+		{name: "unquoted key", input: `{value:1}`, typ: itemType},
+		{name: "missing colon", input: `{"value" 1}`, typ: itemType},
+		{name: "missing value", input: `{"value":}`, typ: itemType},
+		{name: "trailing object comma", input: `{"value":1,}`, typ: itemType},
+		{name: "missing object comma", input: `{"value":1 "other":2}`, typ: itemType},
+		{name: "unterminated object", input: `{"value":1`, typ: itemType},
+		{name: "trailing data", input: `{}x`},
+		{name: "unknown malformed value", input: `{"other":}`, typ: itemType, wantNeeds: true},
+		{name: "open array", input: `[`},
+		{name: "missing array value", input: `[,1]`},
+		{name: "trailing array comma", input: `[1,]`},
+		{name: "missing array comma", input: `[1 2]`},
+		{name: "unterminated array", input: `[1`},
+		{name: "mismatched array close", input: `[1}`},
+		{name: "unterminated string", input: `"abc`},
+		{name: "dangling escape", input: `"abc\`},
+		{name: "invalid escape", input: `"\x"`},
+		{name: "short unicode escape", input: `"\u12"`},
+		{name: "invalid unicode escape", input: `"\u12xz"`},
+		{name: "control character", input: "\"a\nb\""},
+		{name: "short literal", input: `tru`},
+		{name: "wrong literal", input: `trux`},
+		{name: "negative only", input: `-`},
+		{name: "leading zero", input: `01`},
+		{name: "missing fraction digits", input: `1.`},
+		{name: "missing exponent", input: `1e`},
+		{name: "missing exponent digits", input: `1e+`},
+		{name: "positive sign", input: `+1`},
+		{name: "leading decimal point", input: `.1`},
+		{name: "array nesting limit", input: deepArray},
+		{name: "object nesting limit", input: deepObject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.input)
+			valid, needsFilter := jsonValidAndNeedsExactFilter(data, tc.typ)
+			if valid != tc.wantValid || needsFilter != tc.wantNeeds {
+				t.Fatalf("scan = (%v, %v), want (%v, %v)", valid, needsFilter, tc.wantValid, tc.wantNeeds)
+			}
+			standardValid := json.Valid(data)
+			if valid && !standardValid {
+				t.Fatalf("scanner accepted invalid JSON: %q", data)
+			}
+			if standardValid {
+				standardNeeds := jsonNeedsExactFilter(data, tc.typ)
+				if needsFilter != standardNeeds {
+					t.Fatalf("needs filter = %v, standard detector = %v", needsFilter, standardNeeds)
+				}
+				if !needsFilter && !valid {
+					t.Fatalf("scanner rejected valid JSON: %q", data)
+				}
+			}
+		})
+	}
+
+	_, err := decodeJSONExactStruct(itemType, []byte(`{"other":}`))
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Fatalf("malformed filtered JSON error = %v, want *json.SyntaxError", err)
 	}
 }
 
@@ -1231,11 +1317,11 @@ func TestRequestResponseEdgeParamNamesAndSourcePresence(t *testing.T) {
 	if got := paramNameAt([]string{"first"}, 0); got != "first" {
 		t.Fatalf("paramNameAt present = %q", got)
 	}
-	if got := paramNameAt([]string{"first"}, 1); got != "arg1" {
-		t.Fatalf("paramNameAt fallback = %q, want arg1", got)
+	if got := paramNameAt([]string{"first"}, 1); got != empty {
+		t.Fatalf("paramNameAt missing = %q, want empty", got)
 	}
-	if got := paramNameAt(nil, 3); got != "arg3" {
-		t.Fatalf("paramNameAt nil fallback = %q, want arg3", got)
+	if got := paramNameAt(nil, 3); got != empty {
+		t.Fatalf("paramNameAt nil fallback = %q, want empty", got)
 	}
 	for _, tc := range []struct {
 		name string
@@ -1311,8 +1397,12 @@ func TestRequestResponseEdgeContextPendingAndSSE(t *testing.T) {
 }
 
 func TestRequestResponseEdgeWriteRequestError(t *testing.T) {
-	oldLogger := defaultEngine.logger.Load()
-	defer func() { defaultEngine.logger.Store(oldLogger) }()
+	oldLogger := defaultEngine.logger
+	oldCustom := defaultEngine.loggerCustom.Load()
+	defer func() {
+		defaultEngine.logger = oldLogger
+		defaultEngine.loggerCustom.Store(oldCustom)
+	}()
 	fallback := &rrEdgeLogger{}
 	logTestStoreLogger(defaultEngine, fallback)
 	client := &requestClientError{err: errors.New("bad input")}
@@ -1361,6 +1451,21 @@ func TestRequestResponseEdgeWriteRequestError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequestResponseEdgeWriteRequestErrorLoggerFatal(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	fatalCalls := logTestCaptureFatal(t)
+	var recovered any
+	logTestCaptureStderr(t, func() {
+		recovered = logTestPanicValue(func() {
+			writeRequestError(&requestInternalError{err: errors.New("private I/O detail")}, decorateLogger(&logTestPanicLogger{}))
+		})
+	})
+	if recovered == nil {
+		t.Fatal("request error did not abort after the Logger fatal hook returned")
+	}
+	logTestRequireFatal(t, fatalCalls)
 }
 
 func TestRequestResponseEdgeResponseWriterCapabilities(t *testing.T) {

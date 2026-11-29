@@ -19,8 +19,7 @@ import (
 
 func mwTestNewEngine(t *testing.T, handler any, middleware ...HandlerFunc) *engine {
 	t.Helper()
-	e := newEngine()
-	t.Cleanup(e.cancelStreams)
+	e := testNewEngine(t)
 	e.use(middleware...)
 	e.register(methodGet, "/test", handler)
 	e.generateRoute()
@@ -97,7 +96,7 @@ func mwTestCompressResponse(level int, stagedType, wireType string, body []byte,
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/test", nil)
 	req.Header.Set(acceptEncoding, encoding)
 	c := &Context{
-		Request:     req,
+		request:     req,
 		writer:      rw,
 		bytes:       body,
 		contentType: stagedType,
@@ -234,6 +233,50 @@ func TestCompressWeakensStrongETag(t *testing.T) {
 	mwTestRequireGzipBody(t, rec, body)
 	if got := rec.Header().Get("Etag"); got != `W/"strong"` {
 		t.Fatalf("ETag = %q, want weak gzip variant", got)
+	}
+}
+
+func TestCompressClearsPlaintextRepresentationHeaders(t *testing.T) {
+	body := []byte(strings.Repeat("representation payload\n", 80))
+	headers := []string{
+		"Content-Length",
+		"Content-MD5",
+		"Digest",
+		"Content-Digest",
+		"Repr-Digest",
+		"Content-Range",
+	}
+	e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
+		for _, name := range headers {
+			w.Header().Set(name, "plaintext-bound-value")
+		}
+		return string(body)
+	}, Compress(DefaultCompression))
+	rec := mwTestGzipResponse(e, "gzip")
+	mwTestRequireGzipBody(t, rec, body)
+	for _, name := range headers {
+		if values := rec.Header().Values(name); len(values) != 0 {
+			t.Errorf("%s = %q, want removed after compression", name, values)
+		}
+	}
+}
+
+func TestCompressSkipsPartialContent(t *testing.T) {
+	body := strings.Repeat("partial content payload\n", 80)
+	e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
+		w.Header().Set("Content-Range", "bytes 0-1023/2048")
+		w.WriteHeader(http.StatusPartialContent)
+		return body
+	}, Compress(DefaultCompression))
+	rec := mwTestGzipResponse(e, "gzip")
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != body {
+		t.Fatalf("partial content response = (%d, %d bytes), want uncompressed 206 body", rec.Code, rec.Body.Len())
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 0-1023/2048" {
+		t.Fatalf("Content-Range = %q, want preserved range", got)
+	}
+	if got := rec.Header().Get(contentEncoding); got != empty {
+		t.Fatalf("Content-Encoding = %q, want no compression for 206", got)
 	}
 }
 
@@ -644,6 +687,127 @@ func TestCORSResponseWriterUnwrap(t *testing.T) {
 	if writer.Unwrap() != sink {
 		t.Fatal("corsResponseWriter.Unwrap did not return the underlying writer")
 	}
+}
+
+func TestCORSResponseWriterReset(t *testing.T) {
+	writer := &corsResponseWriter{
+		ResponseWriter:   httptest.NewRecorder(),
+		varyFields:       []string{headerOrigin, accessControlRequestMethod},
+		allowOrigin:      "https://app.example.test",
+		allowCredentials: true,
+		exposeHeaders:    "X-Response-Id, X-Rate-Limit",
+		policySet:        true,
+		ensured:          true,
+	}
+	writer.reset()
+	if writer.ResponseWriter != nil {
+		t.Error("reset retained the response writer")
+	}
+	if writer.varyFields != nil {
+		t.Errorf("reset retained Vary fields: %q", writer.varyFields)
+	}
+	if writer.allowOrigin != empty {
+		t.Errorf("reset retained allow origin %q", writer.allowOrigin)
+	}
+	if writer.allowCredentials {
+		t.Error("reset retained allowCredentials")
+	}
+	if writer.exposeHeaders != empty {
+		t.Errorf("reset retained exposed headers %q", writer.exposeHeaders)
+	}
+	if writer.policySet {
+		t.Error("reset retained policySet")
+	}
+	if writer.ensured {
+		t.Error("reset retained ensured")
+	}
+}
+
+func TestCORSResponseWriterReuseIsolation(t *testing.T) {
+	explicit := mwTestCORSHandler(t, mwTestCORSConfig())
+	allowed := mwTestCORSRequest(explicit, http.MethodGet, "https://app.example.test", nil)
+	if got := allowed.Header().Get(accessControlAllowOrigin); got != "https://app.example.test" {
+		t.Fatalf("initial Allow-Origin = %q, want configured origin", got)
+	}
+	if allowed.Header().Get(accessControlAllowCredentials) != headerTrue ||
+		allowed.Header().Get(accessControlExposeHeaders) == empty {
+		t.Fatalf("initial response did not populate pooled policy state: %v", allowed.Header())
+	}
+
+	wildcardConfig := mwTestCORSConfig()
+	wildcardConfig.AllowedOrigins = []string{asterisk}
+	wildcardConfig.AllowCredentials = false
+	wildcardConfig.ExposedHeaders = nil
+	wildcard := mwTestCORSHandler(t, wildcardConfig)
+	rec := mwTestCORSRequest(wildcard, http.MethodGet, "https://any.example", nil)
+	if got := rec.Header().Get(accessControlAllowOrigin); got != asterisk {
+		t.Errorf("wildcard Allow-Origin = %q, want *", got)
+	}
+	if rec.Header().Get(accessControlAllowCredentials) != empty ||
+		rec.Header().Get(accessControlExposeHeaders) != empty {
+		t.Errorf("wildcard response inherited prior policy headers: %v", rec.Header())
+	}
+	if mwTestHeaderHasToken(rec.Header(), vary, headerOrigin) {
+		t.Errorf("wildcard response inherited prior Vary fields: %q", rec.Header().Values(vary))
+	}
+
+	rec = mwTestCORSRequest(explicit, http.MethodGet, empty, nil)
+	if rec.Header().Get(accessControlAllowOrigin) != empty ||
+		rec.Header().Get(accessControlAllowCredentials) != empty ||
+		rec.Header().Get(accessControlExposeHeaders) != empty {
+		t.Errorf("same-origin response inherited prior policy headers: %v", rec.Header())
+	}
+
+	rec = mwTestCORSRequest(explicit, http.MethodOptions, "https://other.example", map[string]string{
+		accessControlRequestMethod: http.MethodPost,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("rejected preflight status = %d, want 403", rec.Code)
+	}
+	if rec.Header().Get(accessControlAllowOrigin) != empty ||
+		rec.Header().Get(accessControlAllowCredentials) != empty ||
+		rec.Header().Get(accessControlExposeHeaders) != empty {
+		t.Errorf("rejected preflight inherited prior policy headers: %v", rec.Header())
+	}
+	mwTestRequireVary(t, rec.Header(), headerOrigin, accessControlRequestMethod, accessControlRequestHeaders)
+}
+
+// BenchmarkCORSResponseWriterReuse measures pooled acquisition, policy commit,
+// and complete release without request or recorder setup in the timed loops.
+func BenchmarkCORSResponseWriterReuse(b *testing.B) {
+	varyFields := []string{headerOrigin}
+	seed := func(writer *corsResponseWriter) {
+		writer.varyFields = varyFields
+		writer.policySet = true
+		writer.allowOrigin = "https://app.example.test"
+		writer.allowCredentials = true
+		writer.exposeHeaders = "X-Response-Id"
+	}
+	b.Run("pool", func(b *testing.B) {
+		sink := httptest.NewRecorder()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			writer := acquireCorsResponseWriter(sink)
+			seed(writer)
+			releaseCorsResponseWriter(writer)
+		}
+	})
+	b.Run("policy", func(b *testing.B) {
+		sink := httptest.NewRecorder()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			writer := acquireCorsResponseWriter(sink)
+			seed(writer)
+			writer.ensurePolicy()
+			releaseCorsResponseWriter(writer)
+		}
+		b.StopTimer()
+		if sink.Header().Get(accessControlAllowOrigin) != "https://app.example.test" {
+			b.Fatalf("unexpected benchmark policy headers: %v", sink.Header())
+		}
+	})
 }
 
 func TestCORSVarySurvivesHandlerOverride(t *testing.T) {

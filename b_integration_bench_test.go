@@ -9,8 +9,7 @@ import (
 
 func integrationBenchEngine(b *testing.B) *engine {
 	b.Helper()
-	e := newEngine()
-	b.Cleanup(e.cancelStreams)
+	e := testNewEngine(b)
 	e.use(func(c *Context) {
 		c.Set("request-id", "benchmark")
 		c.Next()

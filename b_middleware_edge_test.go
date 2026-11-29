@@ -16,6 +16,89 @@ import (
 	"time"
 )
 
+type middlewareEdgeLockCheckingLogger struct {
+	*logTestCaptureLogger
+	t *testing.T
+	e *engine
+}
+
+func (l *middlewareEdgeLockCheckingLogger) Error(msg string, kv ...any) {
+	if !l.e.assemblyMu.TryLock() {
+		l.t.Error("middleware failure ran while assemblyMu was held")
+	} else {
+		l.e.assemblyMu.Unlock()
+	}
+	l.logTestCaptureLogger.Error(msg, kv...)
+}
+
+func TestMiddlewareEdgeNilMiddlewareRejectedAtomically(t *testing.T) {
+	tests := []struct {
+		name    string
+		reason  string
+		prepare func(*engine) (func(...HandlerFunc), func() []HandlerFunc)
+	}{
+		{
+			name:   "Use",
+			reason: "gbl: Use middleware must not be nil",
+			prepare: func(e *engine) (func(...HandlerFunc), func() []HandlerFunc) {
+				return e.use, func() []HandlerFunc { return e.middlewares }
+			},
+		},
+		{
+			name:   "GroupUse",
+			reason: "gbl: GroupUse middleware must not be nil",
+			prepare: func(e *engine) (func(...HandlerFunc), func() []HandlerFunc) {
+				group := e.group("/group")
+				return func(middleware ...HandlerFunc) { group.GroupUse(middleware...) },
+					func() []HandlerFunc { return group.(*routeGroup).middlewares }
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEngine()
+			t.Cleanup(e.cancelStreams)
+			capture := &logTestCaptureLogger{}
+			logTestStoreLogger(e, &middlewareEdgeLockCheckingLogger{logTestCaptureLogger: capture, t: t, e: e})
+			add, chain := tt.prepare(e)
+			valid := func(*Context) {}
+			add(valid)
+			before := len(chain())
+
+			recovered := logTestPanicValue(func() { add(valid, nil, valid) })
+			if recovered != tt.reason {
+				t.Fatalf("nil middleware panic = %#v, want %q", recovered, tt.reason)
+			}
+			if got := len(chain()); got != before {
+				t.Fatalf("rejected batch changed middleware count from %d to %d", before, got)
+			}
+			if len(capture.records) != 1 {
+				t.Fatalf("nil middleware logged %d records, want 1", len(capture.records))
+			}
+			record := capture.records[0]
+			if record.level != "ERROR" || record.msg != "startup aborted" || len(record.kv) != 2 || record.kv[0] != "reason" || record.kv[1] != tt.reason {
+				t.Fatalf("nil middleware log record = %#v", record)
+			}
+
+			add(valid)
+			if got := len(chain()); got != before+1 {
+				t.Fatalf("valid middleware after rejected batch count = %d, want %d", got, before+1)
+			}
+			before = len(chain())
+			e.runState.Store(runStateStarting)
+			recovered = logTestPanicValue(func() { add(nil) })
+			frozen := "gbl." + tt.name + " must be called before Run; the engine is read-only while serving"
+			if recovered != frozen {
+				t.Fatalf("frozen nil middleware panic = %#v, want %q", recovered, frozen)
+			}
+			if got := len(chain()); got != before {
+				t.Fatalf("frozen middleware call changed count from %d to %d", before, got)
+			}
+		})
+	}
+}
+
 func TestMiddlewareEdgeCompressSkipsAbortedResult(t *testing.T) {
 	calls := 0
 	old := gzipWriteAndClose
@@ -189,6 +272,15 @@ func TestMiddlewareEdgeCORSCredentialsWildcardRejected(t *testing.T) {
 	if len(capture.records) != 1 || capture.records[0].msg != "startup aborted" {
 		t.Fatalf("startup records = %#v, want one startup abort", capture.records)
 	}
+	recovered = logTestPanicValue(func() {
+		e.useCors(&CorsConfig{AllowedOrigins: []string{"https://valid.example"}})
+	})
+	if recovered != "gbl.SetCorsConfig may only be called once" {
+		t.Fatalf("valid config after invalid config panic = %#v", recovered)
+	}
+	if e.cors != nil {
+		t.Fatal("rejected second CORS configuration was installed")
+	}
 
 	// Bypass validation only to exercise matchOrigin's defensive credentials
 	// guard. Public configuration cannot construct this unsafe combination.
@@ -198,6 +290,23 @@ func TestMiddlewareEdgeCORSCredentialsWildcardRejected(t *testing.T) {
 	})
 	if origin, allowed := handler.matchOrigin("https://any.example"); allowed || origin != empty {
 		t.Fatalf("defensive wildcard match = (%q, %t), want rejected", origin, allowed)
+	}
+}
+
+func TestMiddlewareEdgeCORSConfigOnlyOnce(t *testing.T) {
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	capture := &logTestCaptureLogger{}
+	logTestStoreLogger(e, capture)
+	e.useCors(&CorsConfig{AllowedOrigins: []string{"https://first.example"}})
+	recovered := logTestPanicValue(func() {
+		e.useCors(&CorsConfig{AllowedOrigins: []string{"https://second.example"}})
+	})
+	if recovered != "gbl.SetCorsConfig may only be called once" {
+		t.Fatalf("second SetCorsConfig panic = %#v", recovered)
+	}
+	if e.cors == nil || len(e.cors.AllowedOrigins) != 1 || e.cors.AllowedOrigins[0] != "https://first.example" {
+		t.Fatalf("rejected SetCorsConfig changed policy: %#v", e.cors)
 	}
 }
 
@@ -259,6 +368,11 @@ func TestMiddlewareEdgeCORSNilConfigAndBlankOrigin(t *testing.T) {
 		SetCorsConfig(nil)
 		if e.cors != nil {
 			t.Fatal("SetCorsConfig(nil) installed a CORS policy")
+		}
+		if recovered := logTestPanicValue(func() {
+			SetCorsConfig(&CorsConfig{AllowedOrigins: []string{"https://example.com"}})
+		}); recovered != "gbl.SetCorsConfig may only be called once" {
+			t.Fatalf("second SetCorsConfig panic = %#v", recovered)
 		}
 	})
 

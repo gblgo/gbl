@@ -30,6 +30,10 @@ func (l *publicTestLogger) Error(msg string, kv ...any) {
 	l.append("ERROR", msg, kv)
 }
 
+func (l *publicTestLogger) Print(msg string, kv ...any) {
+	l.append("PRINT", msg, kv)
+}
+
 func (l *publicTestLogger) append(level, msg string, kv []any) {
 	l.mu.Lock()
 	l.lines = append(l.lines, logLine(level, msg, kv))
@@ -48,6 +52,36 @@ func publicTestUseDefaultEngine(t *testing.T) *engine {
 	return e
 }
 
+func TestPublicSizeSettersOnlyOnce(t *testing.T) {
+	publicTestUseDefaultEngine(t)
+	oldBodyLimit := maxBodySize.Load()
+	oldFileLimit := maxFileMemory.Load()
+	oldUploadLimit := maxUploadFileSize.Load()
+	t.Cleanup(func() {
+		maxBodySize.Store(oldBodyLimit)
+		maxFileMemory.Store(oldFileLimit)
+		maxUploadFileSize.Store(oldUploadLimit)
+	})
+
+	tests := []struct {
+		name string
+		set  func(ByteSize)
+	}{
+		{name: "SetMaxBodySize", set: SetMaxBodySize},
+		{name: "SetMaxFileSize", set: SetMaxFileSize},
+		{name: "SetMaxUploadFileSize", set: SetMaxUploadFileSize},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.set(1)
+			recovered := testRequirePanic(t, func() { tt.set(2) })
+			if recovered != "gbl."+tt.name+" may only be called once" {
+				t.Fatalf("second %s panic = %#v", tt.name, recovered)
+			}
+		})
+	}
+}
+
 func TestPublicRegistrationConfigurationAndMiddleware(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
 	logger := &publicTestLogger{}
@@ -61,9 +95,9 @@ func TestPublicRegistrationConfigurationAndMiddleware(t *testing.T) {
 	})
 
 	SetLogger(logger)
-	Configure(func(config *Config) {
-		config.Port = "8080"
-		config.ReadTimeout = 2 * time.Second
+	SetConfig(&Config{
+		Port:        "8080",
+		ReadTimeout: 2 * time.Second,
 	})
 	SetCorsConfig(&CorsConfig{
 		AllowedOrigins: []string{"https://example.com"},
@@ -85,7 +119,7 @@ func TestPublicRegistrationConfigurationAndMiddleware(t *testing.T) {
 	e.generateRoute()
 
 	if e.cfg.Port != "8080" || e.cfg.ReadTimeout != 2*time.Second {
-		t.Fatalf("public Configure did not update engine: %#v", e.cfg)
+		t.Fatalf("public SetConfig did not update engine: %#v", e.cfg)
 	}
 	if maxBodySize.Load() != 1024 || maxFileMemory.Load() != 512 || maxUploadFileSize.Load() != 256 {
 		t.Fatalf("public size setters did not update limits: %d %d %d",
@@ -126,7 +160,13 @@ func TestPublicRunAndShutdown(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
 	listener := routeTestHoldListener(t)
 	routeTestInjectListener(t, listener)
-	Configure(func(config *Config) { config.Port = routeTestPort(listener.Addr().String()) })
+	SetConfig(&Config{
+		Port:              routeTestPort(listener.Addr().String()),
+		ReadTimeout:       2 * time.Second,
+		ReadHeaderTimeout: time.Second,
+		WriteTimeout:      3 * time.Second,
+		IdleTimeout:       4 * time.Second,
+	})
 	Get("/public-run", func() string { return "public-run" })
 
 	type runResult struct {
@@ -159,20 +199,28 @@ func TestPublicRunAndShutdown(t *testing.T) {
 	})
 
 	client := routeTestHTTPClient(t)
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		response, err := client.Get("http://" + listener.Addr().String() + "/public-run")
-		if err == nil {
-			body := integrationTestReadBody(t, response)
-			if response.StatusCode != http.StatusOK || string(body) != "public-run" {
-				t.Fatalf("public Run response = %d %q", response.StatusCode, body)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("public Run did not start: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-e.startDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not publish the configured server")
+	}
+	response, err := client.Get("http://" + listener.Addr().String() + "/public-run")
+	if err != nil {
+		t.Fatalf("public Run request: %v", err)
+	}
+	body := integrationTestReadBody(t, response)
+	if response.StatusCode != http.StatusOK || string(body) != "public-run" {
+		t.Fatalf("public Run response = %d %q", response.StatusCode, body)
+	}
+	e.startMu.Lock()
+	server := e.server
+	e.startMu.Unlock()
+	if server == nil {
+		t.Fatal("Run did not publish the configured server")
+	}
+	if server.ReadTimeout != 2*time.Second || server.ReadHeaderTimeout != time.Second ||
+		server.WriteTimeout != 3*time.Second || server.IdleTimeout != 4*time.Second {
+		t.Fatalf("SetConfig did not reach http.Server: %#v", server)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -207,7 +255,7 @@ func TestPublicShutdownBeforeRun(t *testing.T) {
 
 func TestPublicHTTPVerbRegistrations(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
-	logTestStoreLogger(e, routeTestDiscardLogger{})
+	logTestStoreLogger(e, testDiscardLogger{})
 	tests := []struct {
 		name     string
 		method   httpMethod
@@ -245,57 +293,44 @@ func TestPublicHTTPVerbRegistrations(t *testing.T) {
 }
 
 func TestPublicSizeSettersRejectNonPositiveValues(t *testing.T) {
-	e := publicTestUseDefaultEngine(t)
-	logTestStoreLogger(e, routeTestDiscardLogger{})
-	oldBodyLimit := maxBodySize.Load()
-	oldFileLimit := maxFileMemory.Load()
-	oldUploadLimit := maxUploadFileSize.Load()
-	t.Cleanup(func() {
-		maxBodySize.Store(oldBodyLimit)
-		maxFileMemory.Store(oldFileLimit)
-		maxUploadFileSize.Store(oldUploadLimit)
-	})
-
 	tests := []struct {
 		name    string
+		api     string
 		set     func(ByteSize)
 		current func() int64
 		message string
 	}{
-		{"body", SetMaxBodySize, func() int64 { return maxBodySize.Load() }, "max body size must be greater than zero"},
-		{"file", SetMaxFileSize, func() int64 { return maxFileMemory.Load() }, "multipart memory threshold must be greater than zero"},
-		{"upload", SetMaxUploadFileSize, func() int64 { return maxUploadFileSize.Load() }, "max upload file size must be greater than zero"},
+		{"body", "SetMaxBodySize", SetMaxBodySize, func() int64 { return maxBodySize.Load() }, "max body size must be greater than zero"},
+		{"file", "SetMaxFileSize", SetMaxFileSize, func() int64 { return maxFileMemory.Load() }, "multipart memory threshold must be greater than zero"},
+		{"upload", "SetMaxUploadFileSize", SetMaxUploadFileSize, func() int64 { return maxUploadFileSize.Load() }, "max upload file size must be greater than zero"},
 	}
 	for _, tt := range tests {
 		for _, size := range []ByteSize{0, -1} {
 			t.Run(tt.name+"/"+strconv.Itoa(int(size)), func(t *testing.T) {
+				e := publicTestUseDefaultEngine(t)
+				logTestStoreLogger(e, testDiscardLogger{})
 				before := tt.current()
-				panicValue := routeTestRequirePanic(t, func() { tt.set(size) })
+				panicValue := testRequirePanic(t, func() { tt.set(size) })
 				if !strings.Contains(fmt.Sprint(panicValue), tt.message) {
 					t.Fatalf("setter panic = %v, want %q", panicValue, tt.message)
 				}
 				if after := tt.current(); after != before {
 					t.Fatalf("rejected size %d changed limit from %d to %d", size, before, after)
 				}
+				panicValue = testRequirePanic(t, func() { tt.set(1) })
+				if panicValue != "gbl."+tt.api+" may only be called once" {
+					t.Fatalf("valid setter after invalid call panic = %#v", panicValue)
+				}
+				if after := tt.current(); after != before {
+					t.Fatalf("rejected second setter changed limit from %d to %d", before, after)
+				}
 			})
 		}
 	}
 }
 
-func TestPublicNilConfigurationAndPanicProcessor(t *testing.T) {
+func TestPublicPanicProcessorAllowsNil(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
-	Configure(func(config *Config) {
-		config.Port = "8123"
-		config.ReadTimeout = 17 * time.Second
-		config.CertFile = "cert.pem"
-		config.KeyFile = "key.pem"
-	})
-	before := *e.cfg
-	Configure(nil)
-	if *e.cfg != before {
-		t.Fatalf("Configure(nil) changed config from %#v to %#v", before, *e.cfg)
-	}
-
 	RegisterPanicProcessor(func(any) (any, HttpStatus) {
 		return "temporary", HttpStatus(http.StatusTeapot)
 	})
@@ -307,7 +342,7 @@ func TestPublicNilConfigurationAndPanicProcessor(t *testing.T) {
 
 func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
-	logTestStoreLogger(e, routeTestDiscardLogger{})
+	logTestStoreLogger(e, testDiscardLogger{})
 	oldBodyLimit := maxBodySize.Load()
 	oldFileLimit := maxFileMemory.Load()
 	oldUploadLimit := maxUploadFileSize.Load()
@@ -324,9 +359,12 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 		return "original", HttpStatus(http.StatusTeapot)
 	})
 	Get("/frozen", func() string { return "ok" })
+	SetCorsConfig(&CorsConfig{AllowedOrigins: []string{"https://example.com"}})
 	e.generateRoute()
 	e.runState.Store(runStateRunning)
 	beforeConfig := e.cfg
+	beforeCors := e.cors
+	beforeCorsSet := e.corsSet.Load()
 	beforeMiddleware := len(e.middlewares)
 	beforeGroupMiddleware := len(group.(*routeGroup).middlewares)
 
@@ -337,7 +375,8 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 	}{
 		{"Use", func() { Use(func(*Context) {}) }, "gbl.Use"},
 		{"GroupUse", func() { group.GroupUse(func(*Context) {}) }, "gbl.GroupUse"},
-		{"Configure nil", func() { Configure(nil) }, "gbl.Configure"},
+		{"SetConfig nil", func() { SetConfig(nil) }, "gbl.SetConfig"},
+		{"CORS config", func() { SetCorsConfig(nil) }, "gbl.SetCorsConfig"},
 		{"panic processor", func() {
 			RegisterPanicProcessor(func(any) (any, HttpStatus) { return "replacement", HttpStatus(http.StatusOK) })
 		}, "gbl.RegisterPanicProcessor"},
@@ -348,7 +387,7 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			panicValue := routeTestRequirePanic(t, tt.call)
+			panicValue := testRequirePanic(t, tt.call)
 			want := tt.want + " must be called before Run; the engine is read-only while serving"
 			if panicValue != want {
 				t.Fatalf("freeze panic = %#v, want %q", panicValue, want)
@@ -356,7 +395,13 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 		})
 	}
 	if e.cfg != beforeConfig {
-		t.Fatal("rejected Configure replaced the frozen configuration")
+		t.Fatal("rejected SetConfig replaced the frozen configuration")
+	}
+	if e.configSet.Load() {
+		t.Fatal("rejected SetConfig claimed the frozen configuration slot")
+	}
+	if e.cors != beforeCors || e.corsSet.Load() != beforeCorsSet {
+		t.Fatal("rejected SetCorsConfig changed the frozen CORS policy")
 	}
 	if len(e.middlewares) != beforeMiddleware || len(group.(*routeGroup).middlewares) != beforeGroupMiddleware {
 		t.Fatal("rejected middleware registration changed a frozen chain")
@@ -367,6 +412,34 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 	body, status := e.panicProcessor("panic")
 	if body != "original" || status != HttpStatus(http.StatusTeapot) {
 		t.Fatalf("frozen panic processor = (%v, %d), want (original, 418)", body, status)
+	}
+}
+
+func TestContextGetStoredNilInterfaces(t *testing.T) {
+	type emptyInterface interface{}
+	c := &Context{}
+	c.Set("nil", nil)
+	var pointer *strings.Builder
+	c.Set("pointer", pointer)
+
+	if got, ok := c.Get[emptyInterface]("nil"); !ok || got != nil {
+		t.Fatalf("Get[emptyInterface] for stored nil = (%v, %v), want (nil, true)", got, ok)
+	}
+	if got, ok := c.Get[fmt.Stringer]("nil"); ok || got != nil {
+		t.Fatalf("Get[fmt.Stringer] for stored nil = (%v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := c.Get[string]("nil"); ok || got != "" {
+		t.Fatalf("Get[string] for stored nil = (%q, %v), want (empty, false)", got, ok)
+	}
+	if got, ok := c.Get[*strings.Builder]("pointer"); !ok || got != nil {
+		t.Fatalf("Get[*strings.Builder] for typed nil = (%v, %v), want (nil, true)", got, ok)
+	}
+	var want fmt.Stringer = pointer
+	if got, ok := c.Get[fmt.Stringer]("pointer"); !ok || got != want {
+		t.Fatalf("Get[fmt.Stringer] for typed nil lost the pointer: ok=%v", ok)
+	}
+	if got, ok := c.Get[any]("pointer"); !ok || got == nil {
+		t.Fatalf("Get[any] for typed nil lost the dynamic type: ok=%v", ok)
 	}
 }
 

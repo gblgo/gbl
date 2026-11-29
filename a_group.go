@@ -53,10 +53,20 @@ func (e *engine) group(group string) RouteGroup {
 
 // GroupUse appends middleware scoped to this group. It runs after engine global
 // middleware and only for routes registered through this group. Like every
-// assembling API, it panics once Run is claimed.
+// assembling API, it panics once Run is claimed. The whole batch is validated
+// before append, so a nil middleware leaves the group chain unchanged and aborts
+// startup outside the assembly lock.
 func (rg *routeGroup) GroupUse(middleware ...HandlerFunc) RouteGroup {
-	defer rg.engine.assertAssembling("GroupUse")()
+	unlock := rg.engine.assertAssembling("GroupUse")
+	for _, mw := range middleware {
+		if mw == nil {
+			unlock()
+			rg.engine.failStartup("gbl: GroupUse middleware must not be nil")
+			return rg
+		}
+	}
 	rg.middlewares = append(rg.middlewares, middleware...)
+	unlock()
 	return rg
 }
 

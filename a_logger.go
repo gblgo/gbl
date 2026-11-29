@@ -6,11 +6,13 @@ package gbl
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,37 +29,75 @@ import (
 // Implement the interface and install it with SetLogger; a one-line adapter is
 // enough. File logging is one such integration: the framework itself only
 // prints to the console, and an application that wants files installs a Logger
-// that writes there. Logger methods must not call back into gbl.Info, gbl.Warn
-// or gbl.Error.
+// that writes there. Logger methods must not call back into gbl.Info, gbl.Warn,
+// gbl.Error or gbl.Print. Print writes preformatted text without a timestamp or
+// level. Run probes a custom Logger's Warn and Error methods after the banner and
+// before startup Info logging. A panic from a custom Logger is recorded in an
+// independent diagnostic file and then terminates the process with exit status 1.
 type Logger interface {
 	Info(msg string, keysAndValues ...any)
 	Warn(msg string, keysAndValues ...any)
 	Error(msg string, keysAndValues ...any)
+	Print(msg string, keysAndValues ...any)
 }
 
-// BannerLogger is an optional companion of Logger. A Logger that implements it
-// is handed the startup banner as a pre-rendered, multi-line block and is free
-// to emit it verbatim — without a level label or timestamp crowding the ASCII
-// art. printBanner prefers Banner when present and otherwise falls back to
-// Info, so a plain Logger implementation still receives the banner, just as an
-// ordinary record.
-type BannerLogger interface {
-	Banner(block string)
-}
-
-type loggerHolder struct {
+type loggerDecorator struct {
 	logger Logger
 }
 
-func newLoggerHolder(logger Logger) *loggerHolder {
-	return &loggerHolder{logger: logger}
+func decorateLogger(logger Logger) Logger {
+	return &loggerDecorator{logger: logger}
 }
 
-func (e *engine) currentLogger() Logger {
-	if holder := e.logger.Load(); holder != nil {
-		return holder.logger
+// recoverPanic uses the completion marker to distinguish panic(nil) under
+// GODEBUG=panicnil=1; recover must stay directly inside this deferred method.
+func (l *loggerDecorator) recoverPanic(stage, msg string, kv []any, panicked *bool) {
+	if !*panicked {
+		return
 	}
-	return nil
+	recovered := recover()
+	reportLoggerFailure(newLoggerFailure(stage, msg, kv, recovered))
+	loggerFatal(1)
+}
+
+func (l *loggerDecorator) Info(msg string, keysAndValues ...any) {
+	panicked := true
+	defer l.recoverPanic("info", msg, keysAndValues, &panicked)
+	l.logger.Info(msg, keysAndValues...)
+	panicked = false
+}
+
+func (l *loggerDecorator) Warn(msg string, keysAndValues ...any) {
+	panicked := true
+	defer l.recoverPanic("warn", msg, keysAndValues, &panicked)
+	l.logger.Warn(msg, keysAndValues...)
+	panicked = false
+}
+
+func (l *loggerDecorator) Error(msg string, keysAndValues ...any) {
+	panicked := true
+	defer l.recoverPanic("error", msg, keysAndValues, &panicked)
+	l.logger.Error(msg, keysAndValues...)
+	panicked = false
+}
+
+func (l *loggerDecorator) Print(msg string, keysAndValues ...any) {
+	panicked := true
+	defer l.recoverPanic("print", msg, keysAndValues, &panicked)
+	l.logger.Print(msg, keysAndValues...)
+	panicked = false
+}
+
+func (e *engine) probeLogger() {
+	if !e.loggerCustom.Load() {
+		return
+	}
+	if _, custom := e.logger.(*loggerDecorator); !custom {
+		return
+	}
+	logger := e.logger
+	logger.Warn("gbl logger startup probe: warn")
+	logger.Error("gbl logger startup probe: error")
 }
 
 // stdLogger is the default Logger and a deliberate development aid: it prints
@@ -76,41 +116,52 @@ func (e *engine) currentLogger() Logger {
 type stdLogger struct {
 	// l is the private standard-library logger
 	l *log.Logger
+	// raw is the unfiltered console sink used by Print.
+	raw io.Writer
+	// mu serializes level records and preformatted Print frames at the sink.
+	mu sync.Mutex
 }
 
 // newStdLogger builds the default logger. The tinting decision is made once,
 // here: consoleWriter hands back the bare os.Stderr when the destination is
 // not a color-capable terminal (or NO_COLOR is set), so pipes, redirects and
 // CI carry no wrapper layer and no escape codes at all.
-func newStdLogger() stdLogger {
-	return stdLogger{l: log.New(consoleWriter(os.Stderr), "", log.LstdFlags)}
+func newStdLogger() *stdLogger {
+	raw := os.Stderr
+	return &stdLogger{l: log.New(consoleWriter(raw), "", log.LstdFlags), raw: raw}
 }
 
 // Info logs a routine event at INFO level with optional key-value pairs.
-func (s stdLogger) Info(msg string, kv ...any) { s.emit("INFO", msg, kv) }
+func (s *stdLogger) Info(msg string, kv ...any) { s.emit("INFO", msg, kv) }
 
 // Warn logs a noteworthy but recoverable event at WARN level.
-func (s stdLogger) Warn(msg string, kv ...any) { s.emit("WARN", msg, kv) }
+func (s *stdLogger) Warn(msg string, kv ...any) { s.emit("WARN", msg, kv) }
 
 // Error logs a failure at ERROR level.
-func (s stdLogger) Error(msg string, kv ...any) { s.emit("ERROR", msg, kv) }
+func (s *stdLogger) Error(msg string, kv ...any) { s.emit("ERROR", msg, kv) }
 
-// Banner writes the startup block straight to the sink underlying writer,
-// bypassing the private logger so the art keeps its alignment and no
-// date/level label is glued to its first line. The tinting writer is still
-// underneath and passes the block through untouched: it carries no level
-// word for the scanner to find.
-func (s stdLogger) Banner(block string) {
-	_, _ = fmt.Fprint(s.l.Writer(), "\n"+block+"\n")
+// Print writes preformatted text without adding a timestamp or level. It uses
+// the raw sink so user text that resembles a level label is never tinted.
+func (s *stdLogger) Print(msg string, kv ...any) {
+	line := logPlainLine(msg, kv)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.HasSuffix(line, "\n") {
+		_, _ = fmt.Fprint(s.raw, line)
+	} else {
+		_, _ = fmt.Fprintln(s.raw, line)
+	}
 }
 
 // emit renders "LEVEL msg key=value ..." and writes it through the private
-// logger. The fixed call depth names the package-level Info/Warn/Error wrapper;
-// the logger flags are pinned to date/time, so no file/line is ever printed.
+// logger. The logger flags are pinned to date/time, so no file/line is printed.
 // All levels share the one logger because log itself is level-free; the label
 // preserves the distinction for readers.
-func (s stdLogger) emit(level, msg string, kv []any) {
-	_ = s.l.Output(3, logLine(level, msg, kv))
+func (s *stdLogger) emit(level, msg string, kv []any) {
+	line := logLine(level, msg, kv)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.l.Output(3, line)
 }
 
 // logLine assembles the plain-text form. Pairs print as key=value; a dangling
@@ -121,17 +172,29 @@ func logLine(level, msg string, kv []any) string {
 	appendLogString(&b, level)
 	b.WriteByte(' ')
 	appendLogString(&b, msg)
+	appendLogPairs(&b, kv)
+	return b.String()
+}
+
+func logPlainLine(msg string, kv []any) string {
+	var b strings.Builder
+	b.Grow(len(msg) + len(kv)*8)
+	b.WriteString(msg)
+	appendLogPairs(&b, kv)
+	return b.String()
+}
+
+func appendLogPairs(b *strings.Builder, kv []any) {
 	for i := 0; i+1 < len(kv); i += 2 {
 		b.WriteByte(' ')
-		appendLogValue(&b, kv[i])
+		appendLogValue(b, kv[i])
 		b.WriteByte('=')
-		appendLogValue(&b, kv[i+1])
+		appendLogValue(b, kv[i+1])
 	}
 	if len(kv)%2 == 1 {
 		b.WriteByte(' ')
-		appendLogValue(&b, kv[len(kv)-1])
+		appendLogValue(b, kv[len(kv)-1])
 	}
-	return b.String()
 }
 
 // appendLogValue avoids interface formatting allocations for common scalar
@@ -231,40 +294,52 @@ func appendLogFieldString(b *strings.Builder, value string) {
 	b.WriteByte('"')
 }
 
-// SetLogger installs a Logger on the default engine. Passing nil or a typed-nil
-// pointer panics instead of silently keeping a different logger. Until it is
-// called the default engine logs through the console helper described above:
-// that console logger
-// is a development aid, and integrating a real logging component simply means
-// plugging its adapter in here.
+// SetLogger installs a Logger on the default engine. It may be called only once;
+// a second call panics. Passing nil or a typed-nil pointer also panics. Until it
+// is called the default engine logs through the console helper described above:
+// that console logger is a development aid, and integrating a real logging
+// component simply means plugging its adapter in here. SetLogger must complete
+// during serial initialization before concurrent logging starts.
 func SetLogger(l Logger) { defaultEngine.setLogger(l) }
 
 // Info logs at info level through the Logger installed on the default engine.
-// The three package-level log functions are the ergonomic entry for business
+// The package-level log functions are the ergonomic entry for business
 // code: once a logger is injected with SetLogger it is the framework sink,
 // and calling it through the framework API is the intended use — no need
 // to keep or fetch a reference. msg describes the event, followed by
 // alternating key/value pairs (see Logger).
 func Info(msg string, keysAndValues ...any) {
-	safeLog(func() { defaultEngine.currentLogger().Info(msg, keysAndValues...) })
+	defaultEngine.logger.Info(msg, keysAndValues...)
 }
 
 // Warn logs at warn level through the Logger installed on the default engine.
 func Warn(msg string, keysAndValues ...any) {
-	safeLog(func() { defaultEngine.currentLogger().Warn(msg, keysAndValues...) })
+	defaultEngine.logger.Warn(msg, keysAndValues...)
 }
 
 // Error logs at error level through the Logger installed on the default engine.
 func Error(msg string, keysAndValues ...any) {
-	safeLog(func() { defaultEngine.currentLogger().Error(msg, keysAndValues...) })
+	defaultEngine.logger.Error(msg, keysAndValues...)
+}
+
+// Print writes preformatted text through the Logger installed on the default
+// engine without adding a timestamp or level.
+func Print(msg string, keysAndValues ...any) {
+	defaultEngine.logger.Print(msg, keysAndValues...)
 }
 
 // setLogger installs a Logger on this engine. It is safe to call at any point
-// during assembling, before or after routes and middleware are registered; nil
-// and typed-nil pointers are rejected. Once Run is claimed the logger is frozen
-// like every other assembling input, and calling this again panics.
+// during assembling, before or after routes and middleware are registered, but
+// it may be called only once. Nil and typed-nil pointers are rejected. Once Run
+// is claimed the logger is frozen like every other assembling input, and calling
+// this again panics.
 func (e *engine) setLogger(l Logger) {
 	unlock := e.assertAssembling("SetLogger")
+	if !e.loggerCustom.CompareAndSwap(false, true) {
+		unlock()
+		e.failStartup("gbl.SetLogger may only be called once")
+		return
+	}
 	if l == nil {
 		unlock()
 		e.failStartup("gbl: SetLogger requires a non-nil Logger")
@@ -276,25 +351,21 @@ func (e *engine) setLogger(l Logger) {
 		e.failStartup(fmt.Errorf("gbl: SetLogger received a typed-nil %T", l))
 		return
 	}
-	e.logger.Store(newLoggerHolder(l))
+	e.logger = decorateLogger(l)
 	unlock()
 }
 
-// safeLog keeps a failing logging sink from replacing the framework error or
-// response that was being handled when the sink was called.
-func safeLog(fn func()) {
-	defer func() { _ = recover() }()
-	fn()
-}
-
 // failStartup records a startup, configuration or registration failure through
-// the engine Logger and then panics with the very same value. Logging before the
-// process dies means a deployment that never reaches serving still leaves a
-// durable, sink-routed reason instead of only a bare stderr trace; the panic
-// value is unchanged, so any recover-based caller observes exactly what it would
-// have without the logging. It is deliberately not used for the request-time
+// the engine Logger and then panics with the same value. A custom Logger panic is
+// reported independently and terminates the process instead of returning to the
+// startup path. Reentrant failure logging panics with the current reason instead
+// of recursing. This helper is deliberately not used for the request-time
 // responseAbort control flow, which is a normal answer rather than a failure.
 func (e *engine) failStartup(reason any) {
-	safeLog(func() { e.currentLogger().Error("startup aborted", "reason", reason) })
+	if !e.startupFailure.CompareAndSwap(false, true) {
+		panic(reason)
+	}
+	defer e.startupFailure.Store(false)
+	e.logger.Error("startup aborted", "reason", reason)
 	panic(reason)
 }

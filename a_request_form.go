@@ -5,6 +5,7 @@
 package gbl
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"net/url"
@@ -16,8 +17,9 @@ import (
 
 // This file holds pooled query/form parsing and exact key selection.
 
-// mergeSelectedFormInPlace adds query-only fields to the selected body map.
-// Request.Form and Request.PostForm intentionally share this request-local view.
+// mergeSelectedFormInPlace adds query-only fields to a selected body map.
+// Request.Form and Request.PostForm are separate full views owned by net/http
+// conventions; this helper only serves the binding selection.
 func mergeSelectedFormInPlace(query, body url.Values) url.Values {
 	for key, values := range query {
 		if _, exists := body[key]; !exists {
@@ -27,28 +29,57 @@ func mergeSelectedFormInPlace(query, body url.Values) url.Values {
 	return body
 }
 
-// mergeFormBodyWins merges multipart query and body values without mutating the
-// standard library's PostForm map. The returned map and slices are independent.
-func mergeFormBodyWins(query, body url.Values) url.Values {
-	merged := make(url.Values, len(query)+len(body))
-	for key, values := range query {
-		merged[key] = slices.Clone(values)
+// cloneFormValues copies a native form map and every value slice.
+func cloneFormValues(values url.Values) url.Values {
+	cloned := make(url.Values, len(values))
+	for key, entries := range values {
+		cloned[key] = slices.Clone(entries)
 	}
-	for key, values := range body {
-		merged[key] = slices.Clone(values)
-	}
-	return merged
+	return cloned
 }
 
-// queryValues returns the parsed URL query, or nil when the request carries no
-// query string. Returning nil avoids the empty map that URL query parsing allocates
-// an empty RawQuery; form lookups and mergeFormBodyWins already treat nil as "no
-// query values".
-func queryValues(r *http.Request) url.Values {
-	if r.URL.RawQuery == empty {
-		return nil
+func queryMapCapacity(raw string, base int) int {
+	if raw == empty {
+		return base
 	}
-	return r.URL.Query()
+	return base + strings.Count(raw, "&") + 1
+}
+
+func appendQueryValues(dst url.Values, raw string) {
+	iterator := queryIterator{raw: raw}
+	for {
+		key, value, ok := iterator.nextDecoded()
+		if !ok {
+			return
+		}
+		dst[key] = append(dst[key], value)
+	}
+}
+
+func appendFormValues(dst, src url.Values) {
+	for key, values := range src {
+		dst[key] = append(dst[key], values...)
+	}
+}
+
+// mergeQueryViews appends the complete query to the native Form view and only
+// query-only planned keys to the independent binding selection.
+func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, keys requestKeySet) {
+	iterator := queryIterator{raw: r.URL.RawQuery}
+	for {
+		key, value, ok := iterator.nextDecoded()
+		if !ok {
+			return
+		}
+		native[key] = append(native[key], value)
+		if _, wanted := keys[key]; !wanted {
+			continue
+		}
+		if _, exists := selected.objects[key]; exists {
+			continue
+		}
+		selected.appendValue(key, value)
+	}
 }
 
 // queryValuesFor parses only the exact keys a handler can bind. It preserves
@@ -58,15 +89,34 @@ func queryValuesFor(r *http.Request, keys []string) url.Values {
 	return queryValuesForSet(r, newRequestKeySet(keys))
 }
 
-// queryValuesForSet is the request-path variant. Route handlers pass the lookup
-// built by bindPlan.prepareKeys, avoiding both a key slice and a linear scan of
-// that slice for every query pair.
-func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
-	if len(keys) == 0 || r.URL.RawQuery == empty {
-		return nil
+// queryIterator shares ampersand splitting and selected-pair decoding between
+// direct query selection, pooled query parsing and query merging.
+type queryIterator struct {
+	raw    string
+	offset int
+}
+
+func (it *queryIterator) next() (string, bool) {
+	if it.offset >= len(it.raw) {
+		return empty, false
 	}
-	var values url.Values
-	for part := range strings.SplitSeq(r.URL.RawQuery, "&") {
+	start := it.offset
+	if relative := strings.IndexByte(it.raw[start:], '&'); relative >= 0 {
+		it.offset = start + relative + 1
+		return it.raw[start : start+relative], true
+	}
+	it.offset = len(it.raw)
+	return it.raw[start:], true
+}
+
+// nextDecoded skips empty, malformed and semicolon-containing pairs, matching
+// the tolerant behavior of net/http URL query parsing.
+func (it *queryIterator) nextDecoded() (string, string, bool) {
+	for {
+		part, ok := it.next()
+		if !ok {
+			return empty, empty, false
+		}
 		if part == empty {
 			continue
 		}
@@ -78,12 +128,40 @@ func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
 		if err != nil {
 			continue
 		}
-		if _, ok := keys[key]; !ok {
-			continue
-		}
 		value, err := url.QueryUnescape(rawValue)
 		if err != nil {
 			continue
+		}
+		return key, value, true
+	}
+}
+
+// nextSelected returns only decoded pairs present in keys.
+func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool) {
+	for {
+		key, value, ok := it.nextDecoded()
+		if !ok {
+			return empty, empty, false
+		}
+		if _, ok := keys[key]; ok {
+			return key, value, true
+		}
+	}
+}
+
+// queryValuesForSet is the request-path variant. Route handlers pass the lookup
+// built by bindPlan.prepareKeys, avoiding both a key slice and a linear scan of
+// that slice for every query pair.
+func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
+	if len(keys) == 0 || r.URL.RawQuery == empty {
+		return nil
+	}
+	var values url.Values
+	iterator := queryIterator{raw: r.URL.RawQuery}
+	for {
+		key, value, ok := iterator.nextSelected(keys)
+		if !ok {
+			break
 		}
 		if values == nil {
 			values = make(url.Values)
@@ -112,15 +190,18 @@ var formValueSlicePool = sync.Pool{
 	New: func() any { return &pooledFormValues{} },
 }
 
-// pooledForm owns request-scoped Form/PostForm maps and pooled field slices.
-// It remains valid until Context.recycle releases it after middleware and handlers return.
+// pooledForm owns the independent request-scoped binding selection and its body
+// storage. It remains valid until Context.recycle releases it after middleware and
+// handlers return. Request.Form/PostForm never alias this pooled map.
 type pooledForm struct {
-	values       url.Values
-	objects      map[string]*pooledFormValues
-	sets         []*pooledFormValues
-	body         []byte
-	bodyRetained bool // selected strings alias body, so release drops instead of clearing it.
-	large        bool
+	values         url.Values
+	objects        map[string]*pooledFormValues
+	sets           []*pooledFormValues
+	body           []byte
+	bodyBuffer     bytes.Buffer
+	bodyRetained   bool // selected or native strings alias body, so release drops instead of clearing it.
+	valuesExternal bool // direct-call full views belong to Request, not the form pool.
+	large          bool
 }
 
 // formPool reuses ordinary form maps and field-slice bookkeeping.
@@ -140,8 +221,10 @@ func acquirePooledForm(keyCount int) *pooledForm {
 	clear(form.objects)
 	clear(form.sets)
 	form.sets = form.sets[:0]
+	form.bodyBuffer.Reset()
 	form.body = form.body[:0]
 	form.bodyRetained = false
+	form.valuesExternal = false
 	form.large = keyCount > maxPooledFormKeys
 	return form
 }
@@ -172,55 +255,11 @@ func (form *pooledForm) parseQuery(r *http.Request, keys requestKeySet) {
 	if len(keys) == 0 || r.URL.RawQuery == empty {
 		return
 	}
-	for part := range strings.SplitSeq(r.URL.RawQuery, "&") {
-		if part == empty {
-			continue
-		}
-		rawKey, rawValue, _ := strings.Cut(part, "=")
-		if strings.Contains(part, ";") {
-			continue
-		}
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil {
-			continue
-		}
-		if _, ok := keys[key]; !ok {
-			continue
-		}
-		value, err := url.QueryUnescape(rawValue)
-		if err != nil {
-			continue
-		}
-		form.appendValue(key, value)
-	}
-}
-
-// mergeQuery adds query-only fields while preserving body precedence.
-func (form *pooledForm) mergeQuery(r *http.Request, keys requestKeySet) {
-	if len(keys) == 0 || r.URL.RawQuery == empty {
-		return
-	}
-	for part := range strings.SplitSeq(r.URL.RawQuery, "&") {
-		if part == empty {
-			continue
-		}
-		rawKey, rawValue, _ := strings.Cut(part, "=")
-		if strings.Contains(part, ";") {
-			continue
-		}
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil {
-			continue
-		}
-		if _, ok := keys[key]; !ok {
-			continue
-		}
-		if _, exists := form.objects[key]; exists {
-			continue
-		}
-		value, err := url.QueryUnescape(rawValue)
-		if err != nil {
-			continue
+	iterator := queryIterator{raw: r.URL.RawQuery}
+	for {
+		key, value, ok := iterator.nextSelected(keys)
+		if !ok {
+			return
 		}
 		form.appendValue(key, value)
 	}
@@ -238,16 +277,23 @@ func releasePooledForm(form *pooledForm) {
 			formValueSlicePool.Put(set)
 		}
 	}
-	clear(form.values)
+	if form.valuesExternal {
+		form.values = nil
+	} else {
+		clear(form.values)
+	}
 	clear(form.objects)
 	clear(form.sets)
 	if form.bodyRetained {
 		form.body = nil
+		form.bodyBuffer = bytes.Buffer{}
 		form.bodyRetained = false
 	} else {
 		clear(form.body)
+		form.bodyBuffer.Reset()
+		form.body = form.body[:0]
 	}
-	if form.large || cap(form.sets) > maxPooledFormKeys || cap(form.body) > maxPooledFormBytes {
+	if form.valuesExternal || form.large || cap(form.sets) > maxPooledFormKeys || form.bodyBuffer.Cap() > maxPooledFormBytes {
 		return
 	}
 	form.sets = form.sets[:0]
@@ -255,7 +301,37 @@ func releasePooledForm(form *pooledForm) {
 	formPool.Put(form)
 }
 
-// parse decodes selected urlencoded fields in one pass using pooled maps and field slices.
+// readURLEncodedBody reads directly into storage owned by the pooled form. The
+// buffer is never copied into a second body slice: selected strings may alias it,
+// and release either clears or drops that same backing array. ContentLength only
+// reserves space for small known bodies; larger or unknown bodies grow as bytes
+// arrive.
+func (form *pooledForm) readURLEncodedBody(r *http.Request) error {
+	if r.Body == nil {
+		return nil
+	}
+	if r.ContentLength > 0 && r.ContentLength <= maxPooledFormBytes {
+		form.bodyBuffer.Grow(int(r.ContentLength))
+	}
+	if _, err := form.bodyBuffer.ReadFrom(r.Body); err != nil {
+		return err
+	}
+	form.body = form.bodyBuffer.Bytes()
+	return nil
+}
+
+// appendSelectedValues copies only planned key references from a complete native
+// form map. MultipartForm.Value and Request.PostForm remain untouched.
+func (form *pooledForm) appendSelectedValues(values url.Values, keys requestKeySet) {
+	for key := range keys {
+		for _, value := range values[key] {
+			form.appendValue(key, value)
+		}
+	}
+}
+
+// parse decodes selected urlencoded fields from caller-owned data. It copies the
+// body once because the caller may reuse data after this function returns.
 func (form *pooledForm) parse(data []byte, keys requestKeySet) error {
 	if len(keys) == 0 || len(data) == 0 {
 		return nil
@@ -263,12 +339,19 @@ func (form *pooledForm) parse(data []byte, keys requestKeySet) error {
 	if len(data) > maxPooledFormBytes {
 		form.large = true
 	}
-	if cap(form.body) < len(data) {
-		form.body = make([]byte, len(data))
-	} else {
-		form.body = form.body[:len(data)]
+	form.bodyBuffer.Reset()
+	form.bodyBuffer.Grow(len(data))
+	_, _ = form.bodyBuffer.Write(data)
+	form.body = form.bodyBuffer.Bytes()
+	return form.parseOwned(keys)
+}
+
+// parseOwned decodes selected fields from the form's own body buffer. Plain keys
+// and values alias that buffer, so bodyRetained records the ownership handoff.
+func (form *pooledForm) parseOwned(keys requestKeySet) error {
+	if len(form.body) > maxPooledFormBytes {
+		form.large = true
 	}
-	copy(form.body, data)
 	text := unsafe.String(unsafe.SliceData(form.body), len(form.body))
 	for part := range strings.SplitSeq(text, "&") {
 		if part == empty {
@@ -298,6 +381,42 @@ func (form *pooledForm) parse(data []byte, keys requestKeySet) error {
 		form.appendValue(key, value)
 	}
 	return nil
+}
+
+// parseNativeAndSelected decodes the complete urlencoded body once for the
+// native Request.PostForm view and, when requested, the independent binding
+// selection. Strings may alias the form-owned buffer, so release drops it.
+func (form *pooledForm) parseNativeAndSelected(keys requestKeySet, selective bool) (url.Values, error) {
+	form.bodyRetained = true
+	values := make(url.Values)
+	iterator := queryIterator{raw: unsafe.String(unsafe.SliceData(form.body), len(form.body))}
+	for {
+		part, ok := iterator.next()
+		if !ok {
+			return values, nil
+		}
+		if part == empty {
+			continue
+		}
+		rawKey, rawValue, _ := strings.Cut(part, "=")
+		if strings.Contains(part, ";") {
+			return nil, errors.New("invalid semicolon separator in query")
+		}
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			return nil, err
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			return nil, err
+		}
+		values[key] = append(values[key], value)
+		if selective {
+			if _, ok := keys[key]; ok {
+				form.appendValue(key, value)
+			}
+		}
+	}
 }
 
 // formValuesForSet is the direct-call variant; callers must release the returned form.

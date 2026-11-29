@@ -25,12 +25,6 @@ import (
 	"time"
 )
 
-type bindTestLogger struct{}
-
-func (bindTestLogger) Info(string, ...any)  {}
-func (bindTestLogger) Warn(string, ...any)  {}
-func (bindTestLogger) Error(string, ...any) {}
-
 type bindTestNamedInt int
 
 type bindTestOctet byte
@@ -68,6 +62,20 @@ type bindTestJSONStruct struct {
 	Nested   bindTestJSONNested `json:"nested"`
 	Tags     []string           `json:"tags"`
 	Optional *bool              `json:"optional"`
+}
+
+// BindTestJSONPromoted is exported so its anonymous pointer field is settable.
+type BindTestJSONPromoted struct {
+	Promoted int `json:"promoted"`
+}
+
+type bindTestJSONPathStruct struct {
+	*BindTestJSONPromoted
+	Name     string              `json:"name"`
+	Count    int                 `json:"count"`
+	Nested   *bindTestJSONNested `json:"nested"`
+	Tags     []string            `json:"tags"`
+	Optional *bool               `json:"optional"`
 }
 
 type bindTestJSONNoTagNested struct {
@@ -119,9 +127,8 @@ func (v *bindTestScalar) Validate() error {
 // registration while still exercising matching, dispatch, recovery and cleanup.
 func bindTestEngine(t *testing.T, method, path string, fn any, names []string) *engine {
 	t.Helper()
-	e := newEngine()
-	logTestStoreLogger(e, bindTestLogger{})
-	t.Cleanup(e.cancelStreams)
+	e := testNewEngine(t)
+	logTestStoreLogger(e, testDiscardLogger{})
 
 	m, ok := methodOf(method)
 	if !ok {
@@ -285,7 +292,7 @@ func TestBindTextPointers(t *testing.T) {
 		t.Fatalf("missing validatable pointer = (%v, %v), want valid nil", missingValidatable, err)
 	}
 	for _, pointerMode := range []bool{false, true} {
-		if err := validateBusiness([]reflect.Value{missingValidatable}, []int{0}, []bool{pointerMode}); err != nil {
+		if err := validateBusiness([]reflect.Value{missingValidatable}, []validatableTarget{{index: 0, pointer: pointerMode}}); err != nil {
 			t.Fatalf("Validate missing pointer (pointerMode=%t): %v", pointerMode, err)
 		}
 	}
@@ -303,7 +310,7 @@ func TestBindMissingScalarRemainsAddressableForValidation(t *testing.T) {
 	if !value.CanAddr() {
 		t.Fatal("missing scalar is not addressable for pointer-receiver validation")
 	}
-	if err := validateBusiness([]reflect.Value{value}, []int{0}, []bool{true}); !errors.Is(err, bindTestValidationError) {
+	if err := validateBusiness([]reflect.Value{value}, []validatableTarget{{index: 0, pointer: true}}); !errors.Is(err, bindTestValidationError) {
 		t.Fatalf("Validate missing scalar = %v, want %v", err, bindTestValidationError)
 	}
 	if calls := bindTestValidationCalls.Load(); calls != 1 {
@@ -544,6 +551,18 @@ func TestBindPathPrecedence(t *testing.T) {
 		t.Fatalf("path struct field = %q, want path-name", got)
 	}
 
+	values, err = bindTestInject(t, func(payload *bindTestJSONStruct) {}, []string{"payload"}, nameSources{
+		path: map[string]string{"name": "pointer-path"},
+		form: url.Values{"count": {"9"}},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("inject path struct pointer field: %v", err)
+	}
+	pointerValue := bindTestInterface(t, values[0]).(*bindTestJSONStruct)
+	if pointerValue == nil || pointerValue.Name != "pointer-path" || pointerValue.Count != 9 {
+		t.Fatalf("path struct pointer = %#v, want path name and form count", pointerValue)
+	}
+
 	values, err = bindTestInject(t, func(payload bindTestJSONStruct) {}, []string{"payload"}, nameSources{
 		path: map[string]string{"payload": "path-value"},
 		form: url.Values{"name": {"form-name"}},
@@ -561,6 +580,82 @@ func TestBindPathPrecedence(t *testing.T) {
 	}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), `path parameter "id"`) {
 		t.Fatalf("malformed path value must fail instead of falling back to form: %v", err)
+	}
+}
+
+func TestBindJSONPathOverridesStructLeaves(t *testing.T) {
+	body := []byte(`{"name":"json","count":2,"nested":{"value":3}}`)
+	src := nameSources{
+		path: map[string]string{
+			"payload":  "outer-is-ignored",
+			"promoted": "10",
+			"name":     "path-name",
+			"count":    "20",
+			"value":    "30",
+			"optional": "true",
+		},
+		form: url.Values{"name": {"form-name"}, "count": {"99"}},
+	}
+	values, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"}, src, body, true)
+	if err != nil {
+		t.Fatalf("inject JSON struct with path overrides: %v", err)
+	}
+	want := bindTestJSONPathStruct{
+		BindTestJSONPromoted: &BindTestJSONPromoted{Promoted: 10},
+		Name:                 "path-name",
+		Count:                20,
+		Nested:               &bindTestJSONNested{Value: 30},
+		Optional:             bindTestPointer(true),
+	}
+	if got := bindTestInterface(t, values[0]); !reflect.DeepEqual(got, want) {
+		t.Fatalf("JSON struct with path overrides = %#v, want %#v", got, want)
+	}
+
+	values, err = bindTestInject(t, func(payload *bindTestJSONPathStruct, id int) {},
+		[]string{"payload", "id"}, nameSources{path: map[string]string{
+			"payload": "ignored", "name": "pointer-path", "id": "7",
+		}}, []byte(`{"payload":null,"id":1}`), true)
+	if err != nil {
+		t.Fatalf("inject nil JSON struct pointer with path override: %v", err)
+	}
+	got := bindTestInterface(t, values[0]).(*bindTestJSONPathStruct)
+	if got == nil || got.Name != "pointer-path" || got.BindTestJSONPromoted != nil {
+		t.Fatalf("nil JSON pointer path override = %#v, want named leaf only", got)
+	}
+	if got := bindTestInterface(t, values[1]); got != 7 {
+		t.Fatalf("path scalar alongside JSON struct = %#v, want 7", got)
+	}
+}
+
+func TestBindJSONPathOverrideErrorsAndUnrelatedPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path map[string]string
+		want string
+	}{
+		{name: "invalid scalar", path: map[string]string{"count": "bad"}, want: `path field "count"`},
+		{name: "invalid promoted scalar", path: map[string]string{"promoted": "bad"}, want: `path field "promoted"`},
+		{name: "invalid scalar pointer", path: map[string]string{"optional": "bad"}, want: `path field "optional"`},
+		{name: "container is not a text leaf", path: map[string]string{"tags": "bad"}, want: `path field "tags"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"},
+				nameSources{path: tc.path}, []byte(`{"count":2,"tags":["ok"]}`), true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("JSON path override error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	values, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"},
+		nameSources{path: map[string]string{"payload": "ignored", "nested": "ignored", "name": "path-name"}},
+		[]byte(`{"name":"json"}`), true)
+	if err != nil {
+		t.Fatalf("inject JSON struct with unrelated paths: %v", err)
+	}
+	got := bindTestInterface(t, values[0]).(bindTestJSONPathStruct)
+	if got.Name != "path-name" || got.Nested != nil || got.BindTestJSONPromoted != nil {
+		t.Fatalf("unrelated paths changed JSON struct: %#v", got)
 	}
 }
 
@@ -856,6 +951,40 @@ func TestBindValidationFailureIsLogged(t *testing.T) {
 	if len(capture.records) != 1 || capture.records[0].msg != "request validation failed" {
 		t.Fatalf("validation logs = %#v, want one request validation failed record", capture.records)
 	}
+}
+
+func TestBindValidationLoggerPanicInvokesFatal(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	fatalCalls := logTestCaptureFatal(t)
+	e := bindTestEngine(t, http.MethodPost, "/validate", func(value bindTestValidated) string {
+		return value.Name
+	}, nil)
+	logTestStoreLogger(e, &logTestPanicLogger{})
+	r := httptest.NewRequest(http.MethodPost, "/validate", strings.NewReader("name="))
+	r.Header.Set(contentType, xWwwFormUrlencoded)
+	recorder := httptest.NewRecorder()
+	var recovered any
+	logTestCaptureStderr(t, func() { recovered = logTestPanicValue(func() { e.ServeHTTP(recorder, r) }) })
+	if recovered != nil {
+		t.Fatalf("validation logger panic = %T %v, want fatal hook without panic", recovered, recovered)
+	}
+	logTestRequireFatal(t, fatalCalls)
+}
+
+func TestBindBindingLoggerPanicInvokesFatal(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	fatalCalls := logTestCaptureFatal(t)
+	e := bindTestEngine(t, http.MethodPost, "/bind", func(id int) string { return "" }, []string{"id"})
+	logTestStoreLogger(e, &logTestPanicLogger{})
+	r := httptest.NewRequest(http.MethodPost, "/bind", strings.NewReader("id=not-an-int"))
+	r.Header.Set(contentType, xWwwFormUrlencoded)
+	recorder := httptest.NewRecorder()
+	var recovered any
+	logTestCaptureStderr(t, func() { recovered = logTestPanicValue(func() { e.ServeHTTP(recorder, r) }) })
+	if recovered != nil {
+		t.Fatalf("binding logger panic = %T %v, want fatal hook without panic", recovered, recovered)
+	}
+	logTestRequireFatal(t, fatalCalls)
 }
 
 func TestBindFileHeaderShapes(t *testing.T) {

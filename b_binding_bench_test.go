@@ -13,7 +13,7 @@ import (
 
 // These fixtures are shared with request_bench_test.go. Each binding benchmark
 // times only injection/binding: parsed values or the JSON/multipart payload are
-// constructed once before the timer, and every variant reuses the same bytes.
+// constructed once before the timer, outside measured allocations.
 const (
 	bindTestBenchFormPayload = "id=42&name=alice&active=true&tags=go&tags=http&pair=1&pair=2&raw=hello"
 	bindTestBenchJSONPayload = `{"id":42,"name":"alice","active":true,"tags":["go","http"],"pair":[1,2],"raw":"aGVsbG8="}`
@@ -80,31 +80,75 @@ func BenchmarkBindStruct(b *testing.B) {
 	}
 }
 
-// BenchmarkFrameworkJSONFieldExtraction measures pooled multi-parameter member selection.
+// BenchmarkFrameworkJSONFieldExtraction measures pooled multi-parameter member
+// selection through both the small linear list and the large map table.
 func BenchmarkFrameworkJSONFieldExtraction(b *testing.B) {
-	body := []byte(`{"id":42,"name":"alice","enabled":true,"noise":"ignored"}`)
-	keys := []string{"id", "name", "enabled"}
-	b.ReportAllocs()
-	b.SetBytes(int64(len(body)))
-	b.ResetTimer()
-	for range b.N {
-		fields := acquireJSONFields(len(keys))
-		if err := decodeJSONFieldsListInto(body, keys, fields.values); err != nil {
-			releaseJSONFields(fields)
-			b.Fatalf("select JSON fields: %v", err)
-		}
-		if len(fields.values) != len(keys) {
-			releaseJSONFields(fields)
-			b.Fatalf("selected JSON fields = %#v", fields.values)
-		}
-		releaseJSONFields(fields)
+	for _, tc := range []struct {
+		name string
+		body string
+		keys []string
+	}{
+		{
+			name: "small-linear",
+			body: `{"id":42,"name":"alice","enabled":true,"noise":"ignored"}`,
+			keys: []string{"id", "name", "enabled"},
+		},
+		{
+			name: "large-map",
+			body: `{"id":42,"name":"alice","enabled":true,"city":"GZ","country":"CN","email":"a@example.com","phone":"1","status":"ok","role":"user","noise":"ignored"}`,
+			keys: []string{"id", "name", "enabled", "city", "country", "email", "phone", "status", "role"},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			table := buildJSONKeyTable(tc.keys)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			b.ResetTimer()
+			for range b.N {
+				fields := acquireJSONFields(len(tc.keys))
+				if err := decodeJSONFieldsInto(body, tc.keys, table, fields.values); err != nil {
+					releaseJSONFields(fields)
+					b.Fatalf("select JSON fields: %v", err)
+				}
+				if len(fields.values) != len(tc.keys) {
+					releaseJSONFields(fields)
+					b.Fatalf("selected JSON fields = %#v", fields.values)
+				}
+				releaseJSONFields(fields)
+			}
+		})
+	}
+}
+
+func BenchmarkBindJSONExactStruct(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "exact", body: bindTestBenchJSONPayload},
+		{name: "wrong-case", body: `{"ID":99,` + bindTestBenchJSONPayload[1:]},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			typ := reflect.TypeFor[bindTestBenchStruct]()
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			b.ResetTimer()
+			for range b.N {
+				value, err := decodeJSONExactStruct(typ, body)
+				if err != nil || value.Interface().(bindTestBenchStruct).ID != 42 {
+					b.Fatalf("decode exact JSON struct: (%v, %v)", value, err)
+				}
+			}
+		})
 	}
 }
 
 func BenchmarkBindMultipart(b *testing.B) {
 	b.StopTimer()
-	r, _ := requestTestNewMultipart(b, "/bench", url.Values{"name": {"alice"}},
-		requestTestUpload{field: "upload", filename: "bench.txt", body: []byte("hello")})
+	r, _ := testNewMultipart(b, "/bench", url.Values{"name": {"alice"}},
+		testUpload{field: "upload", filename: "bench.txt", body: []byte("hello")})
 	form, files, body, jsonMedia, err := parseRequestParameters(nil, r, methodPost, []string{"name", "upload"})
 	if err != nil {
 		b.Fatalf("prepare multipart benchmark: %v", err)

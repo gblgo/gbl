@@ -19,16 +19,23 @@ type Validatable interface {
 	Validate() error
 }
 
-// validateBusiness runs Validate over the precomputed validatable indexes,
-// returning the first failure. Pointer mode uses the addressable bound value so
-// struct copies are not boxed into an interface on every request.
-func validateBusiness(values []reflect.Value, indexes []int, pointers []bool) error {
-	for position, i := range indexes {
-		target, ok := asValidatableMode(values[i], pointers[position])
+// validatableTarget pairs a bound parameter index with its startup-time
+// pointer mode so request validation cannot drift across parallel slices.
+type validatableTarget struct {
+	index   int
+	pointer bool
+}
+
+// validateBusiness runs Validate over the precomputed targets, returning the
+// first failure. Pointer mode uses the addressable bound value so struct copies
+// are not boxed into an interface on every request.
+func validateBusiness(values []reflect.Value, targets []validatableTarget) error {
+	for _, target := range targets {
+		value, ok := asValidatableMode(values[target.index], target.pointer)
 		if !ok {
 			continue
 		}
-		if err := target.Validate(); err != nil {
+		if err := value.Validate(); err != nil {
 			return err
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -90,11 +91,12 @@ func (cc *CorsConfig) validate() error {
 
 // SetCorsConfig installs the CORS configuration on the default engine; Run
 // then wraps the handler chain with it. A nil configuration disables CORS.
-// The engine keeps a private deep copy, so later edits to the caller struct
-// can neither race the serving goroutines nor switch policy mid-flight.
-// A configuration rejected by this security policy (see validate) aborts
-// startup here, before Run. Like every assembling API it panics once Run is
-// claimed: the handler chain is no longer editable.
+// It may be called only once; a second call panics. The engine keeps a private
+// deep copy, so later edits to the caller struct can neither race the serving
+// goroutines nor switch policy mid-flight. A configuration rejected by this
+// security policy (see validate) aborts startup here, before Run. Like every
+// assembling API it panics once Run is claimed: the handler chain is no longer
+// editable.
 func SetCorsConfig(cc *CorsConfig) {
 	defaultEngine.useCors(cc)
 }
@@ -102,6 +104,11 @@ func SetCorsConfig(cc *CorsConfig) {
 // useCors installs the CORS configuration on this engine.
 func (e *engine) useCors(cc *CorsConfig) {
 	unlock := e.assertAssembling("SetCorsConfig")
+	if !e.corsSet.CompareAndSwap(false, true) {
+		unlock()
+		e.failStartup("gbl.SetCorsConfig may only be called once")
+		return
+	}
 	if cc != nil {
 		if err := cc.validate(); err != nil {
 			unlock()
@@ -159,7 +166,9 @@ type corsHandler struct {
 }
 
 // corsResponseWriter restores policy-owned headers at the commit boundary,
-// after application middleware had a chance to replace the header map.
+// after application middleware had a chance to replace the header map. Each
+// request borrows one from corsResponseWriterPool and returns it after every
+// serving path; release clears all request-owned references and policy state.
 type corsResponseWriter struct {
 	http.ResponseWriter
 	varyFields       []string
@@ -168,6 +177,25 @@ type corsResponseWriter struct {
 	exposeHeaders    string
 	policySet        bool
 	ensured          bool
+}
+
+var corsResponseWriterPool = sync.Pool{
+	New: func() any { return new(corsResponseWriter) },
+}
+
+func acquireCorsResponseWriter(w http.ResponseWriter) *corsResponseWriter {
+	writer := corsResponseWriterPool.Get().(*corsResponseWriter)
+	writer.ResponseWriter = w
+	return writer
+}
+
+func (w *corsResponseWriter) reset() {
+	*w = corsResponseWriter{}
+}
+
+func releaseCorsResponseWriter(w *corsResponseWriter) {
+	w.reset()
+	corsResponseWriterPool.Put(w)
 }
 
 func (w *corsResponseWriter) ensurePolicy() {
@@ -416,7 +444,9 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, field := range varyFields {
 			ensureVaryHeader(header, field)
 		}
-		corsWriter = &corsResponseWriter{ResponseWriter: w, varyFields: varyFields}
+		corsWriter = acquireCorsResponseWriter(w)
+		corsWriter.varyFields = varyFields
+		defer releaseCorsResponseWriter(corsWriter)
 		w = corsWriter
 	}
 
@@ -457,7 +487,8 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if corsWriter == nil {
-		corsWriter = &corsResponseWriter{ResponseWriter: w}
+		corsWriter = acquireCorsResponseWriter(w)
+		defer releaseCorsResponseWriter(corsWriter)
 		w = corsWriter
 	}
 	corsWriter.policySet = true

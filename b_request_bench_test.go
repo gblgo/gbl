@@ -53,7 +53,8 @@ func BenchmarkFrameworkFormMergeInPlace(b *testing.B) {
 	}
 }
 
-// BenchmarkFrameworkFormSelectiveBody measures framework parsing without HTTP or ParseQuery.
+// BenchmarkFrameworkFormSelectiveBody measures direct selective parsing of
+// caller-owned bytes, including the one copy required for retained plain values.
 func BenchmarkFrameworkFormSelectiveBody(b *testing.B) {
 	payload := []byte(bindTestBenchFormPayload + strings.Repeat("&noise=ignored", 64))
 	keys := newRequestKeySet([]string{"id", "name", "active", "tags", "pair", "raw"})
@@ -82,6 +83,61 @@ func BenchmarkFrameworkQuerySelection(b *testing.B) {
 		if form.values.Get("id") != "42" || len(form.values) != len(keys) {
 			releasePooledForm(form)
 			b.Fatalf("unexpected selected query: %#v", form.values)
+		}
+		releasePooledForm(form)
+	}
+}
+
+// BenchmarkFrameworkURLEncodedRequest measures complete native form views plus
+// the independent pooled binding selection, with body-buffer ownership unchanged.
+func BenchmarkFrameworkURLEncodedRequest(b *testing.B) {
+	payload := []byte(bindTestBenchFormPayload + "&noise=ignored")
+	keys := []string{"id", "name", "active", "tags", "pair", "raw"}
+	body := &requestTestBenchBody{Reader: bytes.NewReader(payload)}
+	r := httptest.NewRequest(http.MethodPost, "/bench?queryOnly=yes", body)
+	r.Header.Set(contentType, xWwwFormUrlencoded)
+	recorder := httptest.NewRecorder()
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		requestTestBenchResetBody(r, payload, body)
+		form, files, bodyBuf, jsonMedia, err := parseRequestParameters(recorder, r, methodPost, keys)
+		if err != nil {
+			b.Fatalf("parse urlencoded request: %v", err)
+		}
+		if form.urlValues().Get("id") != "42" || len(form.values) != len(keys) ||
+			r.PostForm.Get("noise") != "ignored" || r.Form.Get("queryOnly") != "yes" ||
+			files != nil || bodyBuf != nil || jsonMedia {
+			releasePooledForm(form)
+			b.Fatalf("unexpected urlencoded result: selected=%#v post=%#v form=%#v", form.values, r.PostForm, r.Form)
+		}
+		releasePooledForm(form)
+	}
+}
+
+// BenchmarkFrameworkURLEncodedLargeQuery measures native Form construction when
+// the URL carries many unrelated fields but the handler binds only a small set.
+func BenchmarkFrameworkURLEncodedLargeQuery(b *testing.B) {
+	payload := []byte(bindTestBenchFormPayload + "&noise=ignored")
+	keys := []string{"id", "name"}
+	body := &requestTestBenchBody{Reader: bytes.NewReader(payload)}
+	r := httptest.NewRequest(http.MethodPost, "/bench?"+requestTestBenchQueryPayload, body)
+	r.Header.Set(contentType, xWwwFormUrlencoded)
+	recorder := httptest.NewRecorder()
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		requestTestBenchResetBody(r, payload, body)
+		form, _, _, _, err := parseRequestParameters(recorder, r, methodPost, keys)
+		if err != nil {
+			b.Fatalf("parse urlencoded request: %v", err)
+		}
+		if form.urlValues().Get("id") != "42" || len(form.values) != len(keys) ||
+			r.PostForm.Get("noise") != "ignored" || r.Form.Get("noise9") != "9" {
+			releasePooledForm(form)
+			b.Fatalf("unexpected large-query result: selected=%#v post=%#v form=%#v", form.values, r.PostForm, r.Form)
 		}
 		releasePooledForm(form)
 	}

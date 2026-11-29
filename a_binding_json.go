@@ -57,110 +57,35 @@ func releaseJSONFields(fields *pooledJSONFields) {
 	}
 }
 
-// jsonKeySlot is one immutable open-addressed JSON key entry. index is -1 for
-// an empty slot so blank parameter names cannot look occupied.
-type jsonKeySlot struct {
-	hash  uint64
-	key   string
-	index int
-}
-
 // Small parameter lists are faster to scan directly; larger lists use the
-// startup-built table to avoid request-time O(parameters × fields) work.
+// startup-built map to avoid request-time O(parameters × fields) work.
 const jsonKeyLinearScanLimit = 8
 
-const (
-	jsonKeyHashOffset uint64 = 14695981039346656037
-	jsonKeyHashPrime  uint64 = 1099511628211
-)
-
-func buildJSONKeyTable(keys []string) []jsonKeySlot {
+func buildJSONKeyTable(keys []string) map[string]int {
 	if len(keys) <= jsonKeyLinearScanLimit {
 		return nil
 	}
-	size := 1
-	for size < len(keys)*2 {
-		size <<= 1
-	}
-	table := make([]jsonKeySlot, size)
-	for i := range table {
-		table[i].index = -1
-	}
+	table := make(map[string]int, len(keys))
 	for i, key := range keys {
-		hash := hashJSONKeyString(key)
-		slot := hash & uint64(size-1)
-		for table[slot].index >= 0 {
-			slot = (slot + 1) & uint64(size-1)
-		}
-		table[slot] = jsonKeySlot{hash: hash, key: key, index: i}
+		table[key] = i
 	}
 	return table
 }
 
-func jsonKeyIndexTable(table []jsonKeySlot, raw []byte) int {
-	if len(table) == 0 {
+func jsonKeyIndexTable(table map[string]int, raw []byte) int {
+	index, ok := table[string(raw)]
+	if !ok {
 		return -1
 	}
-	hash := hashJSONKeyBytes(raw)
-	slot := hash & uint64(len(table)-1)
-	for {
-		entry := &table[slot]
-		if entry.index < 0 {
-			return -1
-		}
-		if entry.hash == hash && equalJSONKeyBytes(entry.key, raw) {
-			return entry.index
-		}
-		slot = (slot + 1) & uint64(len(table)-1)
-	}
+	return index
 }
 
-func jsonKeyIndexTableString(table []jsonKeySlot, name string) int {
-	if len(table) == 0 {
+func jsonKeyIndexTableString(table map[string]int, name string) int {
+	index, ok := table[name]
+	if !ok {
 		return -1
 	}
-	hash := hashJSONKeyString(name)
-	slot := hash & uint64(len(table)-1)
-	for {
-		entry := &table[slot]
-		if entry.index < 0 {
-			return -1
-		}
-		if entry.hash == hash && entry.key == name {
-			return entry.index
-		}
-		slot = (slot + 1) & uint64(len(table)-1)
-	}
-}
-
-func hashJSONKeyBytes(key []byte) uint64 {
-	hash := jsonKeyHashOffset
-	for _, b := range key {
-		hash ^= uint64(b)
-		hash *= jsonKeyHashPrime
-	}
-	return hash
-}
-
-func hashJSONKeyString(key string) uint64 {
-	hash := jsonKeyHashOffset
-	for i := range len(key) {
-		hash ^= uint64(key[i])
-		hash *= jsonKeyHashPrime
-	}
-	return hash
-}
-
-func equalJSONKeyBytes(key string, raw []byte) bool {
-	if len(key) != len(raw) {
-		return false
-	}
-	for i := range len(raw) {
-		if key[i] != raw[i] {
-			return false
-		}
-	}
-	return true
+	return index
 }
 
 // decodeJSONFieldsList is the direct-call variant with a fresh map.
@@ -193,7 +118,7 @@ func decodeJSONFieldsListInto(body []byte, keys []string,
 
 // decodeJSONFieldsInto uses the immutable startup table on the request path and
 // retains the list lookup for direct callers that do not have a bind plan.
-func decodeJSONFieldsInto(body []byte, keys []string, table []jsonKeySlot,
+func decodeJSONFieldsInto(body []byte, keys []string, table map[string]int,
 	fields map[string]json.RawMessage) error {
 	if !json.Valid(body) {
 		return fmt.Errorf("invalid JSON body: %w", json.Unmarshal(body, &json.RawMessage{}))
@@ -359,8 +284,9 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 		return reflect.Value{}, errors.New("nil JSON target type")
 	}
 	terminal, ok := derefType(t)
-	if ok && !hasCustomJSONDecoder(terminal) && json.Valid(data) {
-		if jsonNeedsExactFilter(data, terminal) {
+	if ok && !hasCustomJSONDecoder(terminal) {
+		valid, needsFilter := jsonValidAndNeedsExactFilter(data, terminal)
+		if needsFilter && (valid || json.Valid(data)) {
 			data = filterExactJSONValue(data, terminal)
 		}
 	}
@@ -382,6 +308,282 @@ func hasCustomJSONDecoder(t reflect.Type) bool {
 func jsonNeedsExactFilter(data []byte, t reflect.Type) bool {
 	parser := jsonExactParser{data: data}
 	return parser.parse(t, nil)
+}
+
+// jsonValidAndNeedsExactFilter validates one JSON value while checking whether
+// exact-field filtering would change it. A detected change stops the scan early;
+// callers then use json.Valid before filtering. Invalid input without a detected
+// change is left to json.Unmarshal for the standard syntax error type and position.
+func jsonValidAndNeedsExactFilter(data []byte, t reflect.Type) (bool, bool) {
+	parser := jsonExactParser{data: data}
+	parser.index = skipJSONSpace(data, 0)
+	if !parser.validValue(t) {
+		return false, parser.changed
+	}
+	parser.index = skipJSONSpace(data, parser.index)
+	return parser.index == len(data), parser.changed
+}
+
+const maxJSONNestingDepth = 10000
+
+func (p *jsonExactParser) validValue(t reflect.Type) bool {
+	if p.index == len(p.data) {
+		return false
+	}
+	if t == nil {
+		return p.validRawValue()
+	}
+	t, ok := derefType(t)
+	if !ok || hasCustomJSONDecoder(t) {
+		return p.validRawValue()
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		if p.data[p.index] != '{' {
+			return p.validRawValue()
+		}
+		return p.validObject(t, jsonStructFieldsOf(t), true, true)
+	case reflect.Map:
+		if p.data[p.index] != '{' {
+			return p.validRawValue()
+		}
+		return p.validObject(t, nil, false, true)
+	case reflect.Array, reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 || p.data[p.index] != '[' {
+			return p.validRawValue()
+		}
+		return p.validArray(t.Elem())
+	default:
+		return p.validRawValue()
+	}
+}
+
+func (p *jsonExactParser) validRawValue() bool {
+	switch p.data[p.index] {
+	case '"':
+		valid, _ := p.validString()
+		return valid
+	case '{':
+		return p.validObject(nil, nil, false, false)
+	case '[':
+		return p.validArray(nil)
+	case 't':
+		return p.validLiteral("true")
+	case 'f':
+		return p.validLiteral("false")
+	case 'n':
+		return p.validLiteral("null")
+	default:
+		return p.validNumber()
+	}
+}
+
+func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]reflect.Type,
+	filterMembers, typedValues bool) bool {
+	if !p.enterContainer() {
+		return false
+	}
+	valid := p.scanValidObject(t, fields, filterMembers, typedValues)
+	p.depth--
+	return valid
+}
+
+func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]reflect.Type,
+	filterMembers, typedValues bool) bool {
+	p.index++
+	p.index = skipJSONSpace(p.data, p.index)
+	if p.index < len(p.data) && p.data[p.index] == '}' {
+		p.index++
+		return true
+	}
+	for {
+		keyStart := p.index
+		valid, escaped := p.validString()
+		if !valid {
+			return false
+		}
+		rawKey := p.data[keyStart:p.index]
+		p.index = skipJSONSpace(p.data, p.index)
+		if p.index == len(p.data) || p.data[p.index] != ':' {
+			return false
+		}
+		p.index = skipJSONSpace(p.data, p.index+1)
+
+		var fieldType reflect.Type
+		exists := true
+		if filterMembers {
+			fieldType, exists = jsonFieldTypeByKey(fields, rawKey, escaped)
+		} else if typedValues {
+			fieldType = t.Elem()
+		}
+		if filterMembers && !exists {
+			p.changed = true
+			return false
+		}
+		if !p.validValue(fieldType) {
+			return false
+		}
+
+		p.index = skipJSONSpace(p.data, p.index)
+		if p.index == len(p.data) {
+			return false
+		}
+		switch p.data[p.index] {
+		case '}':
+			p.index++
+			return true
+		case ',':
+			p.index = skipJSONSpace(p.data, p.index+1)
+		default:
+			return false
+		}
+	}
+}
+
+func (p *jsonExactParser) validArray(elem reflect.Type) bool {
+	if !p.enterContainer() {
+		return false
+	}
+	valid := p.scanValidArray(elem)
+	p.depth--
+	return valid
+}
+
+func (p *jsonExactParser) scanValidArray(elem reflect.Type) bool {
+	p.index++
+	p.index = skipJSONSpace(p.data, p.index)
+	if p.index < len(p.data) && p.data[p.index] == ']' {
+		p.index++
+		return true
+	}
+	for {
+		if !p.validValue(elem) {
+			return false
+		}
+		p.index = skipJSONSpace(p.data, p.index)
+		if p.index == len(p.data) {
+			return false
+		}
+		switch p.data[p.index] {
+		case ']':
+			p.index++
+			return true
+		case ',':
+			p.index = skipJSONSpace(p.data, p.index+1)
+		default:
+			return false
+		}
+	}
+}
+
+func (p *jsonExactParser) enterContainer() bool {
+	p.depth++
+	if p.depth > maxJSONNestingDepth {
+		p.depth--
+		return false
+	}
+	return true
+}
+
+func (p *jsonExactParser) validString() (bool, bool) {
+	if p.index == len(p.data) || p.data[p.index] != '"' {
+		return false, false
+	}
+	p.index++
+	escaped := false
+	for p.index < len(p.data) {
+		switch current := p.data[p.index]; current {
+		case '"':
+			p.index++
+			return true, escaped
+		case '\\':
+			escaped = true
+			p.index++
+			if p.index == len(p.data) {
+				return false, escaped
+			}
+			switch p.data[p.index] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				p.index++
+			case 'u':
+				p.index++
+				for range 4 {
+					if p.index == len(p.data) || !isJSONHexDigit(p.data[p.index]) {
+						return false, escaped
+					}
+					p.index++
+				}
+			default:
+				return false, escaped
+			}
+		default:
+			if current < 0x20 {
+				return false, escaped
+			}
+			p.index++
+		}
+	}
+	return false, escaped
+}
+
+func isJSONHexDigit(value byte) bool {
+	return value >= '0' && value <= '9' || value >= 'a' && value <= 'f' || value >= 'A' && value <= 'F'
+}
+
+func (p *jsonExactParser) validLiteral(literal string) bool {
+	if len(p.data)-p.index < len(literal) {
+		return false
+	}
+	for i := range len(literal) {
+		if p.data[p.index+i] != literal[i] {
+			return false
+		}
+	}
+	p.index += len(literal)
+	return true
+}
+
+func (p *jsonExactParser) validNumber() bool {
+	if p.data[p.index] == '-' {
+		p.index++
+		if p.index == len(p.data) {
+			return false
+		}
+	}
+	switch p.data[p.index] {
+	case '0':
+		p.index++
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		for p.index < len(p.data) && p.data[p.index] >= '0' && p.data[p.index] <= '9' {
+			p.index++
+		}
+	default:
+		return false
+	}
+	if p.index < len(p.data) && p.data[p.index] == '.' {
+		p.index++
+		start := p.index
+		for p.index < len(p.data) && p.data[p.index] >= '0' && p.data[p.index] <= '9' {
+			p.index++
+		}
+		if p.index == start {
+			return false
+		}
+	}
+	if p.index < len(p.data) && (p.data[p.index] == 'e' || p.data[p.index] == 'E') {
+		p.index++
+		if p.index < len(p.data) && (p.data[p.index] == '+' || p.data[p.index] == '-') {
+			p.index++
+		}
+		start := p.index
+		for p.index < len(p.data) && p.data[p.index] >= '0' && p.data[p.index] <= '9' {
+			p.index++
+		}
+		if p.index == start {
+			return false
+		}
+	}
+	return true
 }
 
 // filterExactJSONValue rewrites an already validated value in O(N) time. Known
@@ -418,13 +620,17 @@ func filterExactJSONValue(data []byte, t reflect.Type) []byte {
 	return out.Bytes()
 }
 
-// jsonExactParser advances one index through validated JSON. A nil output buffer
-// selects change detection instead of writing a minified exact-field value.
+// jsonExactParser advances one index through JSON. Filtering callers supply
+// validated input; validation mode also tracks syntax depth and exact-field changes.
 type jsonExactParser struct {
-	// data holds the already validated input.
+	// data holds the JSON input.
 	data []byte
 	// index is the next unread input position.
 	index int
+	// changed records exact-field differences during validation.
+	changed bool
+	// depth bounds recursive container validation.
+	depth int
 }
 
 // parse consumes one value and its trailing JSON whitespace.

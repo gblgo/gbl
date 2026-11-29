@@ -70,19 +70,18 @@ type (
 		// parameter type, decided once here so the request path injects without
 		// re-running the reflection package interface-satisfaction probe.
 		writerOK []bool
-		// validatableIndexes identifies business parameters that implement
-		// Validatable. validatablePointers is parallel and records whether the
-		// addressable value must be used to avoid boxing a struct copy per request.
-		validatableIndexes  []int
-		validatablePointers []bool
+		// validatableTargets records business parameters that implement Validatable
+		// and whether the addressable value must be used to avoid boxing.
+		validatableTargets []validatableTarget
 		// queryKeys is the set of exact query names consumed by this handler.
 		queryKeys requestKeySet
 		// jsonKeys lists the top-level members needed by multi-parameter JSON handlers.
 		jsonKeys []string
 		// jsonKeySet tracks accepted member names and their count.
 		jsonKeySet requestKeySet
-		// jsonKeyTable is the immutable open-addressed lookup built from jsonKeys.
-		jsonKeyTable []jsonKeySlot
+		// jsonKeyTable is the immutable map lookup built from jsonKeys for
+		// large parameter lists; small lists retain the linear scan.
+		jsonKeyTable map[string]int
 		// needsParse records whether request data must be parsed
 		needsParse bool
 		// hasSSE is true when any parameter declares gbl.SSEWriter.
@@ -99,8 +98,6 @@ type (
 const (
 	// resolved from path/query/body by name
 	classBind paramClass = iota
-	// *http.Request, injected directly
-	classRequest
 	// http.ResponseWriter (or a satisfying interface)
 	classWriter
 	// one of the multipart.FileHeader shapes
@@ -116,7 +113,7 @@ var (
 	multipleRequireError = errors.New("multiple handler parameters require a JSON object")
 	// a handler asked to write through an unexpected writer type
 	responseMismatch = errors.New("response writer type mismatch")
-	// parameter type recognized as the raw request
+	// raw request type rejected at startup in favor of *Context accessors
 	requestType = reflect.TypeFor[*http.Request]()
 	// type whose custom JSON decoder owns its exact field-matching semantics
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
@@ -260,9 +257,6 @@ func classifyParam(t reflect.Type) paramClass {
 	if t == contextType {
 		return classContext
 	}
-	if t == requestType {
-		return classRequest
-	}
 	if t == sseWriterType {
 		return classSSE
 	}
@@ -294,12 +288,16 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 	for i := range n {
 		t := rt.In(i)
 		plan.types[i] = t
+		if t == requestType {
+			return plan, fmt.Errorf("handler parameter %d uses *http.Request; use *gbl.Context accessors instead", i)
+		}
 
 		class := classifyParam(t)
 		plan.classes[i] = class
 		switch class {
 		case classBind:
-			if _, ok := derefType(t); !ok {
+			terminal, ok := derefType(t)
+			if !ok {
 				return plan, fmt.Errorf("recursive pointer type: %s", t)
 			}
 			plan.businessIndexes = append(plan.businessIndexes, i)
@@ -312,18 +310,16 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			if err := prewarmNestedStructs(t, visited); err != nil {
 				return plan, err
 			}
-			if t.Kind() == reflect.Struct {
-				plan.structFields[i] = structFieldsOf(t)
+			if terminal.Kind() == reflect.Struct {
+				plan.structFields[i] = structFieldsOf(terminal)
 			}
 			if !selfDescribing(t) {
 				plan.needsNames = true
 			}
 			if t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(validatableType) {
-				plan.validatableIndexes = append(plan.validatableIndexes, i)
-				plan.validatablePointers = append(plan.validatablePointers, true)
+				plan.validatableTargets = append(plan.validatableTargets, validatableTarget{index: i, pointer: true})
 			} else if t.Implements(validatableType) {
-				plan.validatableIndexes = append(plan.validatableIndexes, i)
-				plan.validatablePointers = append(plan.validatablePointers, false)
+				plan.validatableTargets = append(plan.validatableTargets, validatableTarget{index: i})
 			}
 		case classFiles:
 			plan.needsParse = true
@@ -344,10 +340,33 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 	return plan, nil
 }
 
+// missingParamName reports the first parameter that needs a request-data name
+// but has none. Injected collaborators and a lone self-describing struct do not
+// require DWARF names.
+func (p *bindPlan) missingParamName(names []string) (int, bool) {
+	multiple := len(p.businessIndexes) > 1
+	for i, class := range p.classes {
+		switch class {
+		case classFiles:
+			if name := paramNameAt(names, i); name == empty || name == "_" {
+				return i, true
+			}
+		case classBind:
+			name := paramNameAt(names, i)
+			if (multiple || !selfDescribing(p.types[i])) && (name == empty || name == "_") {
+				return i, true
+			}
+		case classWriter, classContext, classSSE:
+			// Injected collaborators do not consume request-data names.
+		}
+	}
+	return 0, false
+}
+
 // prepareKeys records the exact query and JSON names this handler can consume.
 // It runs after parameter-name recovery and never changes during serving.
 func (p *bindPlan) prepareKeys(names []string) {
-	if len(p.businessIndexes) > 0 && p.queryKeys == nil {
+	if p.needsParse && p.queryKeys == nil {
 		p.queryKeys = make(requestKeySet)
 	}
 	clear(p.queryKeys)

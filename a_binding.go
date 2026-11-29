@@ -105,9 +105,6 @@ func injectedParameters(
 		case classContext:
 			params[i] = reflect.ValueOf(c)
 			continue
-		case classRequest:
-			params[i] = reflect.ValueOf(c.Request)
-			continue
 		case classWriter:
 			if !plan.writerOK[i] {
 				return fmt.Errorf(injectParameterErrFormat, name, responseMismatch)
@@ -173,6 +170,11 @@ func injectedParameters(
 			} else {
 				v = reflect.New(t).Elem()
 			}
+			if fields := plan.structFields[i]; len(fields) > 0 {
+				if err := applyJSONPathOverrides(t, v, fields, src); err != nil {
+					return fmt.Errorf(jsonParameterErrFormat, name, err)
+				}
+			}
 			params[i] = v
 			continue
 		}
@@ -181,7 +183,7 @@ func injectedParameters(
 			v   reflect.Value
 			err error
 		)
-		if fields := plan.structFields[i]; fields != nil {
+		if fields := plan.structFields[i]; fields != nil && t.Kind() != reflect.Pointer {
 			v, err = bindStructFields(t, fields, src)
 		} else {
 			v, err = bindFormParameter(t, name, src)
@@ -195,17 +197,144 @@ func injectedParameters(
 	return nil
 }
 
-// paramNameAt is a bounds-safe lookup of a handler parameter name.
-//
-// generateRoute pads the recovered names to exactly one per parameter, so this
-// normally just reads the slice. The fallback keeps a name list of any length
-// from turning into an index-out-of-range panic, which the recover path would
-// otherwise hand back to the client as a 200 response.
-func paramNameAt(names []string, index int) string {
-	if index < len(names) {
-		return names[index]
+// applyJSONPathOverrides lets matched path leaves replace JSON values after the
+// standard decoder has populated the struct. Form values remain ignored for JSON.
+// The cached field list supplies promoted index paths, while setTextValue keeps
+// scalar and scalar-pointer conversion identical to path/form binding.
+func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
+	fields []structField, src *nameSources) error {
+	if len(src.path) == 0 || len(fields) == 0 {
+		return nil
 	}
-	return unnamedParamName(index)
+	terminal, ok := derefType(t)
+	if !ok || terminal.Kind() != reflect.Struct || hasCustomJSONDecoder(terminal) {
+		return nil
+	}
+	var state formBindState
+	needed, err := jsonPathTargetsStruct(terminal, fields, src, &state)
+	if err != nil || !needed {
+		return err
+	}
+	root, err := jsonPathStructValue(value)
+	if err != nil {
+		return err
+	}
+	return applyJSONPathFields(root, fields, src, &state)
+}
+
+// jsonPathTargetsStruct checks the type before allocating any nil pointer, so an
+// unrelated path parameter cannot change the shape of a decoded JSON value.
+func jsonPathTargetsStruct(t reflect.Type, fields []structField,
+	src *nameSources, state *formBindState) (bool, error) {
+	if state.contains(t) {
+		return false, nil
+	}
+	if err := state.push(t); err != nil {
+		return false, err
+	}
+	defer state.pop()
+
+	for _, field := range fields {
+		fieldType, ok := derefType(field.typ)
+		if !ok {
+			continue
+		}
+		if fieldType.Kind() == reflect.Struct {
+			if hasCustomJSONDecoder(fieldType) {
+				continue
+			}
+			matched, err := jsonPathTargetsStruct(fieldType, structFieldsOf(fieldType), src, state)
+			if err != nil || matched {
+				return matched, err
+			}
+			continue
+		}
+		if _, ok := src.pathGet(field.name); ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// jsonPathStructValue dereferences a struct value, allocating pointer levels only
+// after a matching descendant path has been confirmed.
+func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
+	for depth := 0; value.Kind() == reflect.Pointer; depth++ {
+		if depth >= maxTypePointerDepth {
+			return reflect.Value{}, fmt.Errorf("recursive pointer type: %s", value.Type())
+		}
+		if value.IsNil() {
+			value.Set(reflect.New(value.Type().Elem()))
+		}
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct {
+		return reflect.Value{}, fmt.Errorf("unsupported parameter type: %s", value.Type())
+	}
+	return value, nil
+}
+
+// applyJSONPathFields writes matching leaves into an already decoded struct.
+func applyJSONPathFields(value reflect.Value, fields []structField,
+	src *nameSources, state *formBindState) error {
+	t := value.Type()
+	if state.contains(t) {
+		return nil
+	}
+	if err := state.push(t); err != nil {
+		return err
+	}
+	defer state.pop()
+	if err := state.allocate(); err != nil {
+		return err
+	}
+
+	for _, field := range fields {
+		pathValue, matched := src.pathGet(field.name)
+		fieldType, ok := derefType(field.typ)
+		if !ok {
+			continue
+		}
+		if fieldType.Kind() == reflect.Struct {
+			if hasCustomJSONDecoder(fieldType) {
+				continue
+			}
+			needed, err := jsonPathTargetsStruct(fieldType, structFieldsOf(fieldType), src, state)
+			if err != nil {
+				return err
+			}
+			if !needed {
+				continue
+			}
+			dst := fieldByIndex(value, field.index)
+			child, err := jsonPathStructValue(dst)
+			if err != nil {
+				return err
+			}
+			if err := applyJSONPathFields(child, structFieldsOf(fieldType), src, state); err != nil {
+				return err
+			}
+			continue
+		}
+		if !matched {
+			continue
+		}
+		dst := fieldByIndex(value, field.index)
+		if err := setTextValue(dst, []string{pathValue}); err != nil {
+			return fmt.Errorf("path field %q: %w", field.name, err)
+		}
+	}
+	return nil
+}
+
+// paramNameAt returns the recovered name for a parameter, or an empty string
+// when no name is available. Route generation rejects missing names for every
+// parameter class that requires request-data lookup.
+func paramNameAt(names []string, index int) string {
+	if index < 0 || index >= len(names) {
+		return empty
+	}
+	return names[index]
 }
 
 // hasNonWhitespace reports whether data holds at least one byte beyond JSON

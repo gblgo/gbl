@@ -59,16 +59,16 @@ func init() {
 	maxUploadFileSize.Store(defaultMaxUploadFileSize)
 }
 
-// bodyBufferPool recycles the buffer used to read JSON, URL-encoded and
-// multipart request bodies, so repeated requests reuse one backing array. sync.Pool drops its contents at GC, so an
+// bodyBufferPool recycles the buffer used to read JSON and multipart request
+// bodies, so repeated requests reuse one backing array. URL-encoded bodies use
+// pooledForm-owned storage instead. sync.Pool drops its contents at GC, so an
 // oversized body buffer is not pinned indefinitely.
 var bodyBufferPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
-// releaseBodyBuffer returns a body buffer to the pool. The caller must be done
-// with every slice aliasing it: the decoded parameters are independent copies,
-// so this is safe once binding has finished.
+// releaseBodyBuffer returns a JSON or multipart body buffer to the pool. The
+// caller must be done with every slice aliasing it before releasing ownership.
 func releaseBodyBuffer(buf *bytes.Buffer) {
 	if buf.Cap() > maxPooledBodyCapacity {
 		return
@@ -81,11 +81,17 @@ func releaseBodyBuffer(buf *bytes.Buffer) {
 // to every body method (POST, PUT, PATCH), multipart uploads included. Known
 // oversized bodies are rejected with 413 before the handler. Unknown-length
 // bodies are bounded while they are read: parameter parsing returns 413, while
-// a raw handler observes http.MaxBytesError itself. Panics on a non-positive
-// size, and once Run is claimed: the limits are assembling input like everything
-// else the frozen request pipeline reads.
+// a raw handler observes http.MaxBytesError itself. It may be called only once.
+// Panics on a non-positive size, a second call, and once Run is claimed: the
+// limits are assembling input like everything else the frozen request pipeline
+// reads.
 func SetMaxBodySize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxBodySize")
+	if !defaultEngine.maxBodySizeSet.CompareAndSwap(false, true) {
+		unlock()
+		defaultEngine.failStartup("gbl.SetMaxBodySize may only be called once")
+		return
+	}
 	if size <= 0 {
 		unlock()
 		defaultEngine.failStartup("gbl: max body size must be greater than zero")
@@ -98,10 +104,15 @@ func SetMaxBodySize(size ByteSize) {
 // SetMaxFileSize sets the multipart in-memory spill threshold for file content:
 // file content up to size stays in memory, and excess spills to temporary files.
 // The parser also reserves memory for non-file form fields. This does not limit
-// the total upload size; see SetMaxBodySize for that. Panics on a non-positive
-// size, and once Run is claimed.
+// the total upload size; see SetMaxBodySize for that. It may be called only once.
+// Panics on a non-positive size, a second call, and once Run is claimed.
 func SetMaxFileSize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxFileSize")
+	if !defaultEngine.maxFileSizeSet.CompareAndSwap(false, true) {
+		unlock()
+		defaultEngine.failStartup("gbl.SetMaxFileSize may only be called once")
+		return
+	}
 	if size <= 0 {
 		unlock()
 		defaultEngine.failStartup("gbl: multipart memory threshold must be greater than zero")
@@ -116,9 +127,15 @@ func SetMaxFileSize(size ByteSize) {
 // the request with 413, before the handler runs. It defaults to
 // defaultMaxUploadFileSize (1 MiB). Distinct from SetMaxFileSize, which is
 // only the in-memory spill threshold, and from SetMaxBodySize, which caps the
-// total body. Panics on a non-positive size, and once Run is claimed.
+// total body. It may be called only once. Panics on a non-positive size, a second
+// call, and once Run is claimed.
 func SetMaxUploadFileSize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxUploadFileSize")
+	if !defaultEngine.maxUploadFileSizeSet.CompareAndSwap(false, true) {
+		unlock()
+		defaultEngine.failStartup("gbl.SetMaxUploadFileSize may only be called once")
+		return
+	}
 	if size <= 0 {
 		unlock()
 		defaultEngine.failStartup("gbl: max upload file size must be greater than zero")

@@ -6,11 +6,12 @@ package gbl
 
 import "time"
 
-// Config is the engine runtime configuration, set entirely in code. The
-// kernel reads no configuration file: defaults apply as-is, and Configure
-// overlays only the fields the application touches. File-based configuration
-// (YAML, environment, profiles, config centers) belongs to an integration
-// layer that resolves its sources and calls Configure like any other caller.
+// Config is the engine runtime configuration, set entirely in code. Applications
+// construct their own Config and pass it to SetConfig, which replaces the whole
+// snapshot rather than overlaying selected fields. The kernel reads no
+// configuration file: file-based configuration (YAML, environment, profiles,
+// config centers) belongs to an integration layer that resolves its sources and
+// calls SetConfig like any other caller.
 //
 // useTLS is derived, not set directly: CertFile and KeyFile must both be set
 // or both be empty.
@@ -46,83 +47,64 @@ func defaultConfig() *Config {
 	}
 }
 
-// Configure overlays the default engine configuration in code. The function
-// receives a copy of the current configuration snapshot, already filled with
-// defaults, so it only assigns the fields it cares about:
+// SetConfig replaces the default engine runtime configuration in code. It may
+// be called only once; the single-use slot is claimed before validation, so an
+// invalid first call still prevents a later replacement. Passing nil, leaving
+// Port empty, setting a negative timeout, or providing only one of CertFile and
+// KeyFile aborts startup. Zero timeouts are valid and disable the corresponding
+// server deadline.
 //
-//	gbl.Configure(func(c *gbl.Config) {
-//	    c.Port = "8080"
-//	    c.ReadTimeout = 5 * time.Second
-//	})
-//
-// Call it before Run. Passing nil is a no-op.
-func Configure(fn func(*Config)) { defaultEngine.configure(fn) }
+// The engine keeps a private copy, so later edits to the caller's Config cannot
+// change the running server. useTLS is derived from the copied certificate and
+// key paths. Like every assembling API, SetConfig panics once Run is claimed.
+func SetConfig(cfg *Config) { defaultEngine.setConfig(cfg) }
 
-// mergeConfigChanges applies only fields changed since the snapshot, preserving
-// independent updates published by an overlapping or nested Configure call.
-func mergeConfigChanges(dst, base, changed *Config) {
-	if changed.Port != base.Port {
-		dst.Port = changed.Port
-	}
-	if changed.CertFile != base.CertFile {
-		dst.CertFile = changed.CertFile
-	}
-	if changed.KeyFile != base.KeyFile {
-		dst.KeyFile = changed.KeyFile
-	}
-	if changed.ReadTimeout != base.ReadTimeout {
-		dst.ReadTimeout = changed.ReadTimeout
-	}
-	if changed.ReadHeaderTimeout != base.ReadHeaderTimeout {
-		dst.ReadHeaderTimeout = changed.ReadHeaderTimeout
-	}
-	if changed.WriteTimeout != base.WriteTimeout {
-		dst.WriteTimeout = changed.WriteTimeout
-	}
-	if changed.IdleTimeout != base.IdleTimeout {
-		dst.IdleTimeout = changed.IdleTimeout
-	}
-}
-
-// configure overlays this engine configuration. After fn returns, useTLS is
-// re-derived from the certificate and key paths, so setting or clearing either
-// path takes effect without a separate switch. Once Run is claimed the
-// configuration is frozen and re-Configure panics.
-func (e *engine) configure(fn func(*Config)) {
-	e.assemblyMu.Lock()
-	if e.runState.Load() != runStateIdle {
-		e.assemblyMu.Unlock()
-		e.failAssembling("Configure")
+// setConfig claims the single configuration slot, validates a full replacement,
+// and publishes a private copy on this engine.
+func (e *engine) setConfig(cfg *Config) {
+	unlock := e.assertAssembling("SetConfig")
+	if !e.configSet.CompareAndSwap(false, true) {
+		unlock()
+		e.failStartup("gbl.SetConfig may only be called once")
 		return
 	}
-	next := *e.cfg
-	base := next
-	baseVersion := e.configVersion
-	e.assemblyMu.Unlock()
-
-	if fn != nil {
-		callbackCfg := next
-		fn(&callbackCfg)
-		next = callbackCfg
-	}
-	e.assemblyMu.Lock()
-	if e.runState.Load() != runStateIdle {
-		e.assemblyMu.Unlock()
-		e.failAssembling("Configure")
+	if cfg == nil {
+		unlock()
+		e.failStartup("gbl: SetConfig requires a non-nil Config")
 		return
 	}
-	latest := next
-	if e.configVersion != baseVersion {
-		latest = *e.cfg
-		mergeConfigChanges(&latest, &base, &next)
+	next := *cfg
+	if next.Port == empty {
+		unlock()
+		e.failStartup("gbl: SetConfig requires a non-empty Port")
+		return
 	}
-	if (latest.CertFile == empty) != (latest.KeyFile == empty) {
-		e.assemblyMu.Unlock()
+	if next.ReadTimeout < 0 {
+		unlock()
+		e.failStartup("gbl: SetConfig ReadTimeout must not be negative")
+		return
+	}
+	if next.ReadHeaderTimeout < 0 {
+		unlock()
+		e.failStartup("gbl: SetConfig ReadHeaderTimeout must not be negative")
+		return
+	}
+	if next.WriteTimeout < 0 {
+		unlock()
+		e.failStartup("gbl: SetConfig WriteTimeout must not be negative")
+		return
+	}
+	if next.IdleTimeout < 0 {
+		unlock()
+		e.failStartup("gbl: SetConfig IdleTimeout must not be negative")
+		return
+	}
+	if (next.CertFile == empty) != (next.KeyFile == empty) {
+		unlock()
 		e.failStartup("gbl: CertFile and KeyFile must both be set or both be empty")
 		return
 	}
-	latest.useTLS = latest.CertFile != empty && latest.KeyFile != empty
-	e.cfg = &latest
-	e.configVersion++
-	e.assemblyMu.Unlock()
+	next.useTLS = next.CertFile != empty && next.KeyFile != empty
+	e.cfg = &next
+	unlock()
 }

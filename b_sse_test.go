@@ -52,6 +52,10 @@ func (l *sseTestLogger) Error(msg string, keysAndValues ...any) {
 	}
 }
 
+func (l *sseTestLogger) Print(msg string, keysAndValues ...any) {
+	l.record(msg, keysAndValues)
+}
+
 func (l *sseTestLogger) record(msg string, keysAndValues []any) {
 	entry := sseTestLogEntry{message: msg, keys: append([]any(nil), keysAndValues...)}
 	l.mu.Lock()
@@ -65,7 +69,7 @@ func (l *sseTestLogger) snapshot() []sseTestLogEntry {
 	return append([]sseTestLogEntry(nil), l.entries...)
 }
 
-func sseTestWaitForLog(t *testing.T, logger *sseTestLogger, message string) sseTestLogEntry {
+func testWaitForLog(t *testing.T, logger *sseTestLogger, message string) sseTestLogEntry {
 	t.Helper()
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
@@ -236,36 +240,39 @@ func sseTestStart(t *testing.T, writer *sseWriter, sink *sseTestSink) {
 	}
 }
 
-func sseTestWait[T any](t *testing.T, ch <-chan T, what string) T {
+func sseTestRequireNoValue[T any](t *testing.T, ch <-chan T, what string) {
 	t.Helper()
-	timer := time.NewTimer(3 * time.Second)
-	defer timer.Stop()
-	select {
-	case value := <-ch:
-		return value
-	case <-timer.C:
-		t.Fatalf("timed out waiting for %s", what)
-		var zero T
-		return zero
-	}
-}
-
-func sseTestRequireNoValue[T any](t *testing.T, ch <-chan T, duration time.Duration, what string) {
-	t.Helper()
-	if duration <= 0 {
-		select {
-		case value := <-ch:
-			t.Errorf("unexpected %s: %v", what, value)
-		default:
-		}
-		return
-	}
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
 	select {
 	case value := <-ch:
 		t.Errorf("unexpected %s: %v", what, value)
-	case <-timer.C:
+	default:
+	}
+}
+
+func sseTestCallbackState(writer *sseWriter) (terminalErr error, errorNotified, completeNotified, drained bool) {
+	writer.callbackMu.Lock()
+	defer writer.callbackMu.Unlock()
+	return writer.terminalErr, writer.errorNotified, writer.completeNotified, writer.drained
+}
+
+func testWaitClosing(t *testing.T, writer *sseWriter) {
+	t.Helper()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		writer.sendMu.Lock()
+		closing := writer.closing
+		writer.sendMu.Unlock()
+		if closing {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatal("timed out waiting for SSE close to begin")
+		}
 	}
 }
 
@@ -287,11 +294,11 @@ func sseTestAsyncRegistration(t *testing.T, register func(func())) {
 		})
 		close(registered)
 	}()
-	sseTestWait(t, registered, "callback registration to return")
-	sseTestWait(t, entered, "asynchronous callback to start")
-	sseTestRequireNoValue(t, returned, 20*time.Millisecond, "callback completion before release")
+	testWait(t, registered, "callback registration to return")
+	testWait(t, entered, "asynchronous callback to start")
+	sseTestRequireNoValue(t, returned, "callback completion before release")
 	releaseOnce.Do(func() { close(release) })
-	sseTestWait(t, returned, "callback completion")
+	testWait(t, returned, "callback completion")
 }
 
 func TestSSEStartup(t *testing.T) {
@@ -303,7 +310,7 @@ func TestSSEStartup(t *testing.T) {
 	if got := header.Get(contentType); got != empty {
 		t.Errorf("new writer Content-Type = %q, want unset", got)
 	}
-	sseTestRequireNoValue(t, writer.Done(), 0, "Done to close before startup")
+	sseTestRequireNoValue(t, writer.Done(), "Done to close before startup")
 
 	before := time.Now()
 	sseTestStart(t, writer, sink)
@@ -329,7 +336,7 @@ func TestSSEStartup(t *testing.T) {
 	if deadline.Before(before.Add(time.Second)) || deadline.After(time.Now().Add(3*time.Second)) {
 		t.Errorf("write deadline = %v, want approximately two seconds ahead", deadline)
 	}
-	sseTestRequireNoValue(t, writer.Done(), 0, "Done to close after successful startup")
+	sseTestRequireNoValue(t, writer.Done(), "Done to close after successful startup")
 }
 
 func TestSSEStartupFailureRetainsError(t *testing.T) {
@@ -342,7 +349,7 @@ func TestSSEStartupFailureRetainsError(t *testing.T) {
 	if got := writer.fail(failure); !errors.Is(got, failure) {
 		t.Fatalf("fail error = %v, want %v", got, failure)
 	}
-	sseTestWait(t, writer.Done(), "stream cancellation after startup failure")
+	testWait(t, writer.Done(), "stream cancellation after startup failure")
 	_, _, status, flushes, _, _ := sink.snapshot()
 	if status != 0 || flushes != 0 {
 		t.Errorf("failed startup committed status=%d flushes=%d, want 0 and 0", status, flushes)
@@ -355,7 +362,7 @@ func TestSSEStartupFailureRetainsError(t *testing.T) {
 			callback()
 		})
 	})
-	if got := sseTestWait(t, errorResult, "late error callback"); !errors.Is(got, failure) {
+	if got := testWait(t, errorResult, "late error callback"); !errors.Is(got, failure) {
 		t.Errorf("late callback error = %v, want %v", got, failure)
 	}
 	writer.complete()
@@ -388,13 +395,70 @@ func TestSSEStartupFailureDoesNotRunHandler(t *testing.T) {
 	if flushes != 0 {
 		t.Errorf("flushes = %d, want 0", flushes)
 	}
-	entry := sseTestWaitForLog(t, logger, "SSE startup failed")
+	entry := testWaitForLog(t, logger, "SSE startup failed")
 	if len(entry.keys) < 2 || entry.keys[0] != "error" || !errors.Is(entry.keys[1].(error), failure) {
 		t.Errorf("startup log fields = %v, want original error", entry.keys)
 	}
 	if got := sseTestCountLog(logger.snapshot(), "SSE stream failed"); got != 0 {
 		t.Errorf("default stream-failure logs = %d, want 0 before startup succeeds", got)
 	}
+}
+
+func TestSSELoggerPanicInvokesFatalHook(t *testing.T) {
+	logTestDisableDiagnosticFile(t)
+	t.Run("startup failure log", func(t *testing.T) {
+		fatalCalls := logTestCaptureFatal(t)
+		e := newEngine()
+		t.Cleanup(e.cancelStreams)
+		e.setLogger(&logTestPanicLogger{})
+		e.register(methodGet, "/events", func(SSEWriter) {})
+		e.generateRoute()
+		sink := newSSETestSink()
+		sink.setDeadlineErr(errors.New("deadline unavailable"))
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/events", nil)
+		recovered := logTestPanicValue(func() { e.ServeHTTP(sink, req) })
+		if recovered != nil {
+			t.Fatalf("SSE startup logger panic = %T %v, want fatal hook without loggerFailure panic", recovered, recovered)
+		}
+		logTestRequireFatal(t, fatalCalls)
+	})
+
+	t.Run("stream failure log", func(t *testing.T) {
+		fatalCalls := logTestCaptureFatal(t)
+		writer, sink := sseTestNewWriter(t, time.Second, decorateLogger(&logTestPanicLogger{}), nil)
+		sseTestStart(t, writer, sink)
+		sink.setWriteErr(errors.New("write failed"))
+		recovered := logTestPanicValue(func() { _ = writer.Send("x") })
+		if recovered != nil {
+			t.Fatalf("SSE failure logger panic = %T %v, want fatal hook without loggerFailure panic", recovered, recovered)
+		}
+		logTestRequireFatal(t, fatalCalls)
+	})
+
+	t.Run("callback panic log", func(t *testing.T) {
+		fatalCalls := logTestCaptureFatal(t)
+		writer, _ := sseTestNewWriter(t, time.Second, decorateLogger(&logTestPanicLogger{}), nil)
+		recovered := logTestPanicValue(func() {
+			writer.runCallback("complete", func() { panic("callback panic") })
+		})
+		if recovered != nil {
+			t.Fatalf("SSE callback logger panic = %T %v, want fatal hook without loggerFailure panic", recovered, recovered)
+		}
+		logTestRequireFatal(t, fatalCalls)
+	})
+
+	t.Run("heartbeat failure log", func(t *testing.T) {
+		fatalCalls := logTestCaptureFatal(t)
+		writer, sink := sseTestNewWriter(t, time.Millisecond, decorateLogger(&logTestPanicLogger{}), nil)
+		sseTestStart(t, writer, sink)
+		sink.setWriteErr(errors.New("heartbeat write failed"))
+		stop := writer.startHeartbeat()
+		testWait(t, writer.Done(), "heartbeat logger failure cancellation")
+		stop()
+		if code := testWait(t, fatalCalls, "heartbeat logger fatal hook"); code != 1 {
+			t.Fatalf("heartbeat logger fatal status = %d, want 1", code)
+		}
+	})
 }
 
 func TestSSEHEADOnlyCommitsHeaders(t *testing.T) {
@@ -432,6 +496,7 @@ func TestWriteSSEDataFraming(t *testing.T) {
 		{name: "CRLF and CR", data: []byte("first\r\nsecond\rthird"), want: "data: first\ndata: second\ndata: third\n\n"},
 		{name: "trailing newline preserved", data: []byte("first\n"), want: "data: first\ndata: \n\n"},
 		{name: "single newline preserved", data: []byte("\n"), want: "data: \ndata: \n\n"},
+		{name: "invalid UTF-8 replaced", data: []byte{'a', 0xff, 'b'}, want: "data: a\xef\xbf\xbdb\n\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -457,6 +522,7 @@ func TestSSESendSerialization(t *testing.T) {
 		{name: "bytes", value: []byte("a\nb"), want: "data: a\ndata: b\n\n"},
 		{name: "JSON object", value: map[string]int{"answer": 42}, want: "data: {\"answer\":42}\n\n"},
 		{name: "scalar", value: 42, want: "data: 42\n\n"},
+		{name: "invalid UTF-8 string", value: string([]byte{0xff}), want: "data: \xef\xbf\xbd\n\n"},
 		{name: "nil", value: nil, want: "data: \n\n"},
 	}
 	for _, tt := range tests {
@@ -486,7 +552,7 @@ func TestSSESendSerialization(t *testing.T) {
 		if body != empty || flushes != 1 {
 			t.Errorf("failed serialization wrote body=%q flushes=%d", body, flushes)
 		}
-		sseTestRequireNoValue(t, writer.Done(), 20*time.Millisecond, "Done after serialization error")
+		sseTestRequireNoValue(t, writer.Done(), "Done after serialization error")
 	})
 }
 
@@ -514,7 +580,7 @@ func TestSSEHeartbeat(t *testing.T) {
 	sseTestStart(t, writer, sink)
 	_, _, _, _, _, startupDeadline := sink.snapshot()
 	stop := writer.startHeartbeat()
-	sseTestWait(t, sink.flushed, "heartbeat flush")
+	testWait(t, sink.flushed, "heartbeat flush")
 	_, body, _, flushes, deadlines, heartbeatDeadline := sink.snapshot()
 	if body != string(sseHeartbeat) {
 		t.Errorf("heartbeat body = %q, want %q", body, sseHeartbeat)
@@ -527,7 +593,7 @@ func TestSSEHeartbeat(t *testing.T) {
 	}
 	stop()
 	_, _, _, stoppedFlushes, _, _ := sink.snapshot()
-	sseTestRequireNoValue(t, sink.flushed, 3*sseHeartbeatInterval(timeout), "heartbeat after stop")
+	sseTestRequireNoValue(t, sink.flushed, "heartbeat after stop")
 	_, _, _, finalFlushes, _, _ := sink.snapshot()
 	if finalFlushes != stoppedFlushes {
 		t.Errorf("flushes continued after stop: %d -> %d", stoppedFlushes, finalFlushes)
@@ -551,13 +617,13 @@ func TestSSEHeartbeatFailure(t *testing.T) {
 			writer.OnError(func(err error) { errorResult <- err })
 			writer.OnComplete(func() { completeResult <- struct{}{} })
 			stop := writer.startHeartbeat()
-			sseTestWait(t, writer.Done(), "heartbeat failure cancellation")
-			if got := sseTestWait(t, errorResult, "heartbeat error callback"); !errors.Is(got, failure) {
+			testWait(t, writer.Done(), "heartbeat failure cancellation")
+			if got := testWait(t, errorResult, "heartbeat error callback"); !errors.Is(got, failure) {
 				t.Errorf("callback error = %v, want %v", got, failure)
 			}
 			stop()
 			writer.complete()
-			sseTestWait(t, completeResult, "completion after heartbeat failure")
+			testWait(t, completeResult, "completion after heartbeat failure")
 			if got := sseTestCountLog(logger.snapshot(), "SSE stream failed"); got != 1 {
 				t.Errorf("stream failure logs = %d, want 1", got)
 			}
@@ -580,12 +646,12 @@ func TestSSEWriteFailures(t *testing.T) {
 			if err := writer.Send("x"); !errors.Is(err, failure) {
 				t.Fatalf("Send error = %v, want %v", err, failure)
 			}
-			sseTestWait(t, writer.Done(), "write failure cancellation")
-			if got := sseTestWait(t, errorResult, "write failure callback"); !errors.Is(got, failure) {
+			testWait(t, writer.Done(), "write failure cancellation")
+			if got := testWait(t, errorResult, "write failure callback"); !errors.Is(got, failure) {
 				t.Errorf("callback error = %v, want %v", got, failure)
 			}
 			writer.complete()
-			sseTestWait(t, completeResult, "completion after write failure")
+			testWait(t, completeResult, "completion after write failure")
 			if got := sseTestCountLog(logger.snapshot(), "SSE stream failed"); got != 1 {
 				t.Errorf("stream failure logs = %d, want 1", got)
 			}
@@ -600,7 +666,7 @@ func TestSSEWriteFailures(t *testing.T) {
 		if err := writer.Send("payload"); !errors.Is(err, failure) {
 			t.Fatalf("Send error = %v, want %v", err, failure)
 		}
-		sseTestWait(t, writer.Done(), "flush failure cancellation")
+		testWait(t, writer.Done(), "flush failure cancellation")
 		_, body, _, _, _, _ := sink.snapshot()
 		if body != "data: payload\n\n" {
 			t.Errorf("body before failed flush = %q", body)
@@ -617,15 +683,18 @@ func TestSSENormalCompletion(t *testing.T) {
 	writer.OnError(func(err error) { errorResult <- err })
 	writer.OnComplete(func() { completeResult <- struct{}{} })
 	writer.complete()
-	sseTestWait(t, writer.Done(), "normal completion cancellation")
-	sseTestWait(t, completeResult, "normal completion callback")
+	testWait(t, writer.Done(), "normal completion cancellation")
+	testWait(t, completeResult, "normal completion callback")
 	if cause := context.Cause(writer.ctx); !errors.Is(cause, context.Canceled) {
 		t.Errorf("completion cause = %v, want context.Canceled", cause)
 	}
 	if err := writer.Send("late"); !errors.Is(err, context.Canceled) {
 		t.Errorf("Send after completion = %v, want context.Canceled", err)
 	}
-	sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "error callback after normal completion")
+	terminalErr, errorNotified, _, _ := sseTestCallbackState(writer)
+	if terminalErr != nil || errorNotified {
+		t.Fatalf("normal completion invoked error callback: err=%v notified=%t", terminalErr, errorNotified)
+	}
 	if got := sseTestCountLog(logger.snapshot(), "SSE stream failed"); got != 0 {
 		t.Errorf("stream failure logs = %d, want 0", got)
 	}
@@ -651,7 +720,7 @@ func TestSSECallbacksRunAsynchronously(t *testing.T) {
 				callback()
 			})
 		})
-		if got := sseTestWait(t, errorResult, "late error value"); !errors.Is(got, failure) {
+		if got := testWait(t, errorResult, "late error value"); !errors.Is(got, failure) {
 			t.Errorf("late error = %v, want %v", got, failure)
 		}
 	})
@@ -681,15 +750,37 @@ func TestSSECallbacksRunAsynchronously(t *testing.T) {
 			writer.complete()
 			close(completeReturned)
 		}()
-		sseTestWait(t, completeReturned, "complete to return")
-		sseTestWait(t, entered, "completion callback to start")
-		sseTestRequireNoValue(t, returned, 20*time.Millisecond, "blocked callback to return")
+		testWait(t, completeReturned, "complete to return")
+		testWait(t, entered, "completion callback to start")
+		sseTestRequireNoValue(t, returned, "blocked callback to return")
 		releaseOnce.Do(func() { close(release) })
-		sseTestWait(t, returned, "completion callback to return")
+		testWait(t, returned, "completion callback to return")
 	})
 }
 
 func TestSSELateAndOnceCallbacks(t *testing.T) {
+	t.Run("completion waits for handler exit after failure", func(t *testing.T) {
+		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
+		sseTestStart(t, writer, sink)
+		errorResult := make(chan error, 1)
+		writer.OnError(func(err error) { errorResult <- err })
+		sink.setWriteErr(errors.New("stream failed"))
+		if err := writer.Send("x"); err == nil {
+			t.Fatal("failing Send returned nil")
+		}
+		testWait(t, errorResult, "error callback before handler exit")
+
+		completeResult := make(chan struct{}, 1)
+		writer.OnComplete(func() { completeResult <- struct{}{} })
+		_, _, completeNotified, _ := sseTestCallbackState(writer)
+		if completeNotified {
+			t.Fatal("OnComplete ran before the handler exited")
+		}
+		sseTestRequireNoValue(t, completeResult, "completion before handler exit")
+		writer.complete()
+		testWait(t, completeResult, "completion after handler exit")
+	})
+
 	t.Run("callbacks registered after failure and drain", func(t *testing.T) {
 		failure := errors.New("retained failure")
 		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
@@ -709,7 +800,7 @@ func TestSSELateAndOnceCallbacks(t *testing.T) {
 				callback()
 			})
 		})
-		if got := sseTestWait(t, errorResult, "retained error"); !errors.Is(got, failure) {
+		if got := testWait(t, errorResult, "retained error"); !errors.Is(got, failure) {
 			t.Errorf("retained error = %v, want %v", got, failure)
 		}
 		sseTestAsyncRegistration(t, writer.OnComplete)
@@ -718,8 +809,12 @@ func TestSSELateAndOnceCallbacks(t *testing.T) {
 		secondComplete := make(chan struct{}, 1)
 		writer.OnError(func(err error) { secondError <- err })
 		writer.OnComplete(func() { secondComplete <- struct{}{} })
-		sseTestRequireNoValue(t, secondError, 50*time.Millisecond, "second error callback")
-		sseTestRequireNoValue(t, secondComplete, 50*time.Millisecond, "second completion callback")
+		_, errorNotified, completeNotified, _ := sseTestCallbackState(writer)
+		if !errorNotified || !completeNotified {
+			t.Fatalf("late callback state = (error=%t complete=%t), want both notified", errorNotified, completeNotified)
+		}
+		sseTestRequireNoValue(t, secondError, "second error callback")
+		sseTestRequireNoValue(t, secondComplete, "second completion callback")
 	})
 
 	t.Run("pre-registered callbacks fire once", func(t *testing.T) {
@@ -737,12 +832,16 @@ func TestSSELateAndOnceCallbacks(t *testing.T) {
 		writer.complete()
 		writer.complete()
 		_ = writer.fail(errors.New("second failure"))
-		if got := sseTestWait(t, errorResult, "first error callback"); !errors.Is(got, firstFailure) {
+		if got := testWait(t, errorResult, "first error callback"); !errors.Is(got, firstFailure) {
 			t.Errorf("first error = %v, want %v", got, firstFailure)
 		}
-		sseTestWait(t, completeResult, "completion callback")
-		sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "duplicate error callback")
-		sseTestRequireNoValue(t, completeResult, 50*time.Millisecond, "duplicate completion callback")
+		testWait(t, completeResult, "completion callback")
+		_, errorNotified, completeNotified, _ := sseTestCallbackState(writer)
+		if !errorNotified || !completeNotified {
+			t.Fatalf("callback state = (error=%t complete=%t), want both notified", errorNotified, completeNotified)
+		}
+		sseTestRequireNoValue(t, errorResult, "duplicate error callback")
+		sseTestRequireNoValue(t, completeResult, "duplicate completion callback")
 	})
 
 	t.Run("latest callback registered before termination wins", func(t *testing.T) {
@@ -762,10 +861,10 @@ func TestSSELateAndOnceCallbacks(t *testing.T) {
 			t.Fatalf("Send error = %v, want %v", err, failure)
 		}
 		writer.complete()
-		sseTestWait(t, newError, "replacement error callback")
-		sseTestWait(t, newComplete, "replacement completion callback")
-		sseTestRequireNoValue(t, oldError, 50*time.Millisecond, "replaced error callback")
-		sseTestRequireNoValue(t, oldComplete, 50*time.Millisecond, "replaced completion callback")
+		testWait(t, newError, "replacement error callback")
+		testWait(t, newComplete, "replacement completion callback")
+		sseTestRequireNoValue(t, oldError, "replaced error callback")
+		sseTestRequireNoValue(t, oldComplete, "replaced completion callback")
 	})
 }
 
@@ -780,23 +879,11 @@ func TestSSECallbackPanicIsolation(t *testing.T) {
 			panic("completion callback panic")
 		})
 		writer.complete()
-		sseTestWait(t, panicReturned, "panicking completion callback to unwind")
-		entry := sseTestWaitForLog(t, logger, "SSE complete callback panic")
+		testWait(t, panicReturned, "panicking completion callback to unwind")
+		entry := testWaitForLog(t, logger, "SSE complete callback panic")
 		if len(entry.keys) < 4 || entry.keys[2] != "stack" {
 			t.Errorf("panic log fields = %v, want error and stack", entry.keys)
 		}
-	})
-
-	t.Run("panicking logger cannot escape callback recovery", func(t *testing.T) {
-		writer, sink := sseTestNewWriter(t, time.Second, &logTestPanicLogger{}, nil)
-		sseTestStart(t, writer, sink)
-		panicReturned := make(chan struct{})
-		writer.OnComplete(func() {
-			defer close(panicReturned)
-			panic("completion callback panic")
-		})
-		writer.complete()
-		sseTestWait(t, panicReturned, "callback recovery with a panicking logger")
 	})
 
 	t.Run("error panic does not prevent completion", func(t *testing.T) {
@@ -815,10 +902,10 @@ func TestSSECallbackPanicIsolation(t *testing.T) {
 		if err := writer.Send("x"); !errors.Is(err, failure) {
 			t.Fatalf("Send error = %v, want %v", err, failure)
 		}
-		sseTestWait(t, panicReturned, "panicking error callback to unwind")
-		sseTestWaitForLog(t, logger, "SSE error callback panic")
+		testWait(t, panicReturned, "panicking error callback to unwind")
+		testWaitForLog(t, logger, "SSE error callback panic")
 		writer.complete()
-		sseTestWait(t, completeResult, "completion after error callback panic")
+		testWait(t, completeResult, "completion after error callback panic")
 	})
 }
 
@@ -868,7 +955,7 @@ func TestSSEShutdownCancellation(t *testing.T) {
 	writer.OnError(func(err error) { errorResult <- err })
 	writer.OnComplete(func() { completeResult <- struct{}{} })
 	cancel()
-	sseTestWait(t, writer.Done(), "shutdown cancellation")
+	testWait(t, writer.Done(), "shutdown cancellation")
 	if cause := context.Cause(writer.ctx); !errors.Is(cause, context.Canceled) {
 		t.Errorf("shutdown cause = %v, want context.Canceled", cause)
 	}
@@ -876,8 +963,11 @@ func TestSSEShutdownCancellation(t *testing.T) {
 		t.Errorf("Send after shutdown = %v, want context.Canceled", err)
 	}
 	writer.complete()
-	sseTestWait(t, completeResult, "completion after shutdown")
-	sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "error callback on clean shutdown")
+	testWait(t, completeResult, "completion after shutdown")
+	terminalErr, errorNotified, _, _ := sseTestCallbackState(writer)
+	if terminalErr != nil || errorNotified {
+		t.Fatalf("clean shutdown invoked error callback: err=%v notified=%t", terminalErr, errorNotified)
+	}
 	if got := sseTestCountLog(logger.snapshot(), "SSE stream failed"); got != 0 {
 		t.Errorf("stream failure logs = %d, want 0", got)
 	}
@@ -891,7 +981,9 @@ func sseTestServer(t *testing.T, handler any, writeTimeout time.Duration) (*engi
 	t.Helper()
 	e := newEngine()
 	e.setLogger(newSSETestLogger())
-	e.configure(func(config *Config) { config.WriteTimeout = writeTimeout })
+	cfg := *e.cfg
+	cfg.WriteTimeout = writeTimeout
+	e.setConfig(&cfg)
 	e.register(methodGet, "/events", handler)
 	e.generateRoute()
 	server := httptest.NewServer(e.buildHandler())
@@ -927,7 +1019,9 @@ func TestSSEClientDisconnect(t *testing.T) {
 	handlerExited := make(chan struct{})
 	errorResult := make(chan error, 1)
 	completeResult := make(chan struct{}, 1)
+	writerResult := make(chan *sseWriter, 1)
 	_, server := sseTestServer(t, func(stream SSEWriter) {
+		writerResult <- stream.(*sseWriter)
 		stream.OnError(func(err error) { errorResult <- err })
 		stream.OnComplete(func() { completeResult <- struct{}{} })
 		if err := stream.Send("ready"); err != nil {
@@ -947,16 +1041,22 @@ func TestSSEClientDisconnect(t *testing.T) {
 	if err := response.Body.Close(); err != nil {
 		t.Fatalf("close client body: %v", err)
 	}
-	sseTestWait(t, handlerExited, "handler exit after client disconnect")
-	sseTestWait(t, completeResult, "completion after client disconnect")
-	sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "error callback on client disconnect")
+	testWait(t, handlerExited, "handler exit after client disconnect")
+	testWait(t, completeResult, "completion after client disconnect")
+	writer := testWait(t, writerResult, "SSE writer from handler")
+	terminalErr, errorNotified, _, _ := sseTestCallbackState(writer)
+	if terminalErr != nil || errorNotified {
+		t.Fatalf("client disconnect invoked error callback: err=%v notified=%t", terminalErr, errorNotified)
+	}
 }
 
 func TestSSEGracefulShutdown(t *testing.T) {
 	handlerExited := make(chan struct{})
 	errorResult := make(chan error, 1)
 	completeResult := make(chan struct{}, 1)
+	writerResult := make(chan *sseWriter, 1)
 	e, server := sseTestServer(t, func(stream SSEWriter) {
+		writerResult <- stream.(*sseWriter)
 		stream.OnError(func(err error) { errorResult <- err })
 		stream.OnComplete(func() { completeResult <- struct{}{} })
 		if err := stream.Send("ready"); err != nil {
@@ -979,9 +1079,13 @@ func TestSSEGracefulShutdown(t *testing.T) {
 	if err := e.shutdown(shutdownCtx); err != nil {
 		t.Fatalf("graceful shutdown: %v", err)
 	}
-	sseTestWait(t, handlerExited, "handler exit after graceful shutdown")
-	sseTestWait(t, completeResult, "completion after graceful shutdown")
-	sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "error callback on graceful shutdown")
+	testWait(t, handlerExited, "handler exit after graceful shutdown")
+	testWait(t, completeResult, "completion after graceful shutdown")
+	writer := testWait(t, writerResult, "SSE writer from handler")
+	terminalErr, errorNotified, _, _ := sseTestCallbackState(writer)
+	if terminalErr != nil || errorNotified {
+		t.Fatalf("graceful shutdown invoked error callback: err=%v notified=%t", terminalErr, errorNotified)
+	}
 	if _, err := io.ReadAll(response.Body); err != nil {
 		t.Fatalf("read stream after shutdown: %v", err)
 	}
@@ -1053,7 +1157,7 @@ func TestSSEErrorCallbackWaitsForInflightSend(t *testing.T) {
 	go func() {
 		queuedResult <- writer.Send(sseTestBlockingJSON{entered: marshalEntered, release: marshalRelease})
 	}()
-	sseTestWait(t, marshalEntered, "queued Send to enter MarshalJSON")
+	testWait(t, marshalEntered, "queued Send to enter MarshalJSON")
 
 	sink.mu.Lock()
 	sink.writeErr = errors.New("write failed")
@@ -1061,11 +1165,14 @@ func TestSSEErrorCallbackWaitsForInflightSend(t *testing.T) {
 	if err := writer.Send("fail"); err == nil {
 		t.Fatal("failing Send returned nil")
 	}
-	sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "OnError before in-flight Send drained")
+	_, errorNotified, _, drained := sseTestCallbackState(writer)
+	if errorNotified || drained {
+		t.Fatalf("OnError ran before in-flight Send drained: notified=%t drained=%t", errorNotified, drained)
+	}
 
 	releaseMarshal()
-	sseTestWait(t, queuedResult, "queued Send to finish")
-	sseTestWait(t, errorResult, "OnError after in-flight Send drained")
+	testWait(t, queuedResult, "queued Send to finish")
+	testWait(t, errorResult, "OnError after in-flight Send drained")
 	writer.complete()
 }
 
@@ -1086,7 +1193,7 @@ func TestSSEConcurrentSendDuringNormalClose(t *testing.T) {
 
 	firstResult := make(chan error, 1)
 	go func() { firstResult <- writer.Send("first") }()
-	sseTestWait(t, sink.writeStarted, "first Send to block in Write")
+	testWait(t, sink.writeStarted, "first Send to block in Write")
 
 	marshalEntered := make(chan struct{}, queued)
 	marshalRelease := make(chan struct{})
@@ -1100,7 +1207,7 @@ func TestSSEConcurrentSendDuringNormalClose(t *testing.T) {
 		}()
 	}
 	for range queued {
-		sseTestWait(t, marshalEntered, "queued Send to begin")
+		testWait(t, marshalEntered, "queued Send to begin")
 	}
 
 	completeReturned := make(chan struct{})
@@ -1108,23 +1215,27 @@ func TestSSEConcurrentSendDuringNormalClose(t *testing.T) {
 		writer.complete()
 		close(completeReturned)
 	}()
-	sseTestRequireNoValue(t, completeReturned, 30*time.Millisecond, "complete before in-flight writes drain")
-	sseTestRequireNoValue(t, completeResult, 0, "completion callback before writes drain")
-	sseTestRequireNoValue(t, errorResult, 0, "error callback before writes drain")
+	testWaitClosing(t, writer)
+	sseTestRequireNoValue(t, completeReturned, "complete before in-flight writes drain")
+	sseTestRequireNoValue(t, completeResult, "completion callback before writes drain")
+	sseTestRequireNoValue(t, errorResult, "error callback before writes drain")
 
 	releaseMarshal()
 	closeGate()
-	sseTestWait(t, completeReturned, "normal close to drain sends")
-	if err := sseTestWait(t, firstResult, "first Send result"); err != nil {
+	testWait(t, completeReturned, "normal close to drain sends")
+	if err := testWait(t, firstResult, "first Send result"); err != nil {
 		t.Errorf("first in-flight Send = %v, want success", err)
 	}
 	for range queued {
-		if err := sseTestWait(t, queuedResults, "queued Send result"); !errors.Is(err, context.Canceled) {
+		if err := testWait(t, queuedResults, "queued Send result"); !errors.Is(err, context.Canceled) {
 			t.Errorf("queued Send = %v, want context.Canceled", err)
 		}
 	}
-	sseTestWait(t, completeResult, "completion after queued sends drain")
-	sseTestRequireNoValue(t, errorResult, 50*time.Millisecond, "error callback for sends canceled by normal close")
+	testWait(t, completeResult, "completion after queued sends drain")
+	terminalErr, errorNotified, _, _ := sseTestCallbackState(writer)
+	if terminalErr != nil || errorNotified {
+		t.Fatalf("normal close invoked error callback: err=%v notified=%t", terminalErr, errorNotified)
+	}
 	if got := sseTestCountLog(logger.snapshot(), "SSE stream failed"); got != 0 {
 		t.Errorf("normal close emitted %d stream-failure logs, want 0", got)
 	}

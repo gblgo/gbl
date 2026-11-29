@@ -77,6 +77,37 @@ func FuzzFilterExactJSONValueNoPanic(f *testing.F) {
 	})
 }
 
+func FuzzJSONExactValidationNoPanic(f *testing.F) {
+	f.Add([]byte(`{"value":1}`), uint8(0))
+	f.Add([]byte(`{"Value":1}`), uint8(0))
+	f.Add([]byte(`{"\u0076alue":1}`), uint8(0))
+	f.Add([]byte(`[{"value":1},{"Value":2}]`), uint8(2))
+	f.Add([]byte(`{"item":{"Value":1}}`), uint8(4))
+	f.Add([]byte(`{"other":}`), uint8(0))
+	f.Add([]byte(`{"value":1,}`), uint8(0))
+	f.Add([]byte(`[1,]`), uint8(5))
+	f.Add([]byte(`"unterminated`), uint8(6))
+	f.Add([]byte(`1e+`), uint8(6))
+	f.Fuzz(func(t *testing.T, data []byte, kind uint8) {
+		typ := fuzzJSONFilterTypes[int(kind)%len(fuzzJSONFilterTypes)]
+		valid, needsFilter := jsonValidAndNeedsExactFilter(data, typ)
+		standardValid := json.Valid(data)
+		if valid && !standardValid {
+			t.Fatalf("scanner accepted invalid JSON for type %v: %q", typ, data)
+		}
+		if standardValid {
+			standardNeeds := jsonNeedsExactFilter(data, typ)
+			if needsFilter != standardNeeds {
+				t.Fatalf("filter detection mismatch for type %v: input=%q got=%v want=%v",
+					typ, data, needsFilter, standardNeeds)
+			}
+			if !needsFilter && !valid {
+				t.Fatalf("scanner rejected valid JSON for type %v: %q", typ, data)
+			}
+		}
+	})
+}
+
 // fuzzJSONObject preserves duplicate members and their order so the independent
 // oracle can retain the standard decoder's first-type-error behavior.
 type fuzzJSONObject []fuzzJSONMember
@@ -247,8 +278,8 @@ func fuzzJSONMarshalOracle(value any) ([]byte, error) {
 }
 
 // FuzzWriteSSEDataNoPanic requires arbitrary bytes to produce one correctly
-// framed SSE event without panicking. CRLF and bare CR normalize to LF, and a
-// trailing line break remains visible as a final empty data field.
+// framed UTF-8 SSE event without panicking. CRLF and bare CR normalize to LF,
+// invalid UTF-8 is replaced, and a trailing line break remains visible.
 func FuzzWriteSSEDataNoPanic(f *testing.F) {
 	seeds := [][]byte{
 		{},
@@ -267,7 +298,8 @@ func FuzzWriteSSEDataNoPanic(f *testing.F) {
 		if err := writeSSEData(recorder, data); err != nil {
 			t.Fatalf("writeSSEData() error = %v", err)
 		}
-		normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+		normalized := string(bytes.ToValidUTF8(data, []byte("\xef\xbf\xbd")))
+		normalized = strings.ReplaceAll(normalized, "\r\n", "\n")
 		normalized = strings.ReplaceAll(normalized, "\r", "\n")
 		want := "data: " + strings.ReplaceAll(normalized, "\n", "\ndata: ") + "\n\n"
 		if got := recorder.Body.String(); got != want {

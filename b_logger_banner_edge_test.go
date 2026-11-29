@@ -31,11 +31,11 @@ func (w *loggerBannerEdgeErrorWriter) Write(p []byte) (int, error) {
 
 func TestLoggerBannerEdgeSinkErrorsAreIgnored(t *testing.T) {
 	sink := &loggerBannerEdgeErrorWriter{err: errors.New("sink closed")}
-	logger := stdLogger{l: log.New(sink, "", 0)}
+	logger := stdLogger{l: log.New(sink, "", 0), raw: sink}
 	logger.Info("info", "attempt", 1)
 	logger.Warn("warn", "retry", true)
 	logger.Error("error", "reason", "closed")
-	logger.Banner("banner\nblock")
+	logger.Print("banner\nblock")
 	if sink.calls != 4 {
 		t.Fatalf("sink write calls = %d, want 4", sink.calls)
 	}
@@ -60,9 +60,8 @@ func TestLoggerBannerEdgeEmptyEngineRender(t *testing.T) {
 
 func TestLoggerBannerEdgeWindowsVTInvalidAndClosedHandles(t *testing.T) {
 	t.Run("invalid handle", func(t *testing.T) {
-		// A NULL handle is invalid but still produces a non-nil *os.File;
-		// os.NewFile(^uintptr(0), ...) would return nil instead.
-		file := os.NewFile(0, "invalid-console-handle")
+		// A large invalid non-null handle avoids closing the process's real stdin.
+		file := os.NewFile(^uintptr(0)-1, "invalid-console-handle")
 		if file == nil {
 			t.Fatal("os.NewFile returned nil")
 		}
@@ -112,6 +111,7 @@ func loggerBannerEdgeSetConsoleMode(file *os.File, mode uint32) error {
 }
 
 func TestLoggerBannerEdgeWindowsVTSetFailureWithReadOnlyConsole(t *testing.T) {
+	t.Setenv("TERM", "xterm")
 	console, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
 	if err != nil {
 		t.Skipf("interactive Windows console unavailable: %v", err)
@@ -151,7 +151,52 @@ func TestLoggerBannerEdgeWindowsVTSetFailureWithReadOnlyConsole(t *testing.T) {
 	t.Log("GetConsoleMode succeeded and SetConsoleMode failed on a read-only console handle")
 }
 
+func TestLoggerBannerEdgeWindowsVTModes(t *testing.T) {
+	tests := []struct {
+		name    string
+		mode    uint32
+		getOK   bool
+		setOK   bool
+		want    bool
+		wantSet bool
+	}{
+		{name: "not a console", want: false},
+		{name: "already enabled", mode: enableVirtualTerminalProcessing, getOK: true, want: true},
+		{name: "enable succeeds", getOK: true, setOK: true, want: true, wantSet: true},
+		{name: "enable fails", getOK: true, want: false, wantSet: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setCalls := 0
+			coverageSeamReplace(t, &consoleGetMode, func(_ syscall.Handle, mode *uint32) bool {
+				*mode = tt.mode
+				return tt.getOK
+			})
+			coverageSeamReplace(t, &consoleSetMode, func(_ syscall.Handle, mode uint32) bool {
+				setCalls++
+				if mode&enableVirtualTerminalProcessing == 0 {
+					t.Fatal("SetConsoleMode did not request VT processing")
+				}
+				return tt.setOK
+			})
+			if got := enableConsoleVT(os.Stderr); got != tt.want {
+				t.Fatalf("enableConsoleVT() = %t, want %t", got, tt.want)
+			}
+			if (setCalls != 0) != tt.wantSet {
+				t.Fatalf("SetConsoleMode calls = %d, want called=%t", setCalls, tt.wantSet)
+			}
+		})
+	}
+}
+
+func TestLoggerBannerEdgeWindowsVTDefaultSetModeFailure(t *testing.T) {
+	if consoleSetMode(syscall.Handle(^uintptr(0)-1), enableVirtualTerminalProcessing) {
+		t.Fatal("SetConsoleMode succeeded with an invalid handle")
+	}
+}
+
 func TestLoggerBannerEdgeWindowsVTRealConsoleSuccess(t *testing.T) {
+	t.Setenv("TERM", "xterm")
 	t.Setenv("NO_COLOR", "")
 	console, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
 	if err != nil {
