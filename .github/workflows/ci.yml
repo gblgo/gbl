@@ -68,13 +68,13 @@ jobs:
       - name: Run fuzz smoke tests
         if: matrix.os == 'ubuntu-latest'
         run: |
-          for target in \
-            FuzzFilterExactJSONValueNoPanic \
-            FuzzWriteSSEDataNoPanic \
-            FuzzSplitPathIntoNoPanic
-          do
+          for target in $(go test -list '^Fuzz' | awk '/^Fuzz/'); do
             go test -run='^$' -fuzz="^${target}$" -fuzztime=5s
           done
+
+      - name: Run benchmark smoke tests
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -run '^$' -bench . -benchtime=1x -timeout=10m
 
       - name: Coverage summary
         run: |
