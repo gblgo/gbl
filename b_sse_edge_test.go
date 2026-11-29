@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,6 +47,62 @@ type sseEdgeCancelOnFlush struct {
 func (w *sseEdgeCancelOnFlush) FlushError() error {
 	w.cancel(context.Canceled)
 	return w.pooledResponseWriter.FlushError()
+}
+
+type sseEdgeBlockingWriter struct {
+	header  http.Header
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *sseEdgeBlockingWriter) Header() http.Header { return w.header }
+func (w *sseEdgeBlockingWriter) WriteHeader(int)     {}
+func (w *sseEdgeBlockingWriter) Flush()             {}
+func (w *sseEdgeBlockingWriter) SetWriteDeadline(time.Time) error {
+	return nil
+}
+func (w *sseEdgeBlockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return len(p), nil
+}
+
+func TestSSEEdgeDoneClosesBeforeBlockedHeartbeatStops(t *testing.T) {
+	sink := &sseEdgeBlockingWriter{
+		header:  make(http.Header),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-sink.release:
+		default:
+			close(sink.release)
+		}
+	})
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	e.cfg.WriteTimeout = 20 * time.Millisecond
+	streamDone := make(chan (<-chan struct{}), 1)
+	e.register(methodGet, "/events", func(stream SSEWriter) {
+		streamDone <- stream.Done()
+		<-sink.entered
+	})
+	e.generateRoute()
+
+	serveDone := make(chan struct{})
+	go func() {
+		e.ServeHTTP(sink, httptest.NewRequest(http.MethodGet, "/events", nil))
+		close(serveDone)
+	}()
+	done := testWait(t, streamDone, "stream Done channel")
+	testWait(t, sink.entered, "blocked heartbeat write")
+	testWait(t, done, "Done closure before heartbeat release")
+	close(sink.release)
+	testWait(t, serveDone, "SSE pipeline shutdown")
 }
 
 func TestSSEEdgeWriteSSEDataEveryErrorPoint(t *testing.T) {
@@ -540,22 +597,56 @@ type sseEdgePanicMarshaler struct{}
 
 func (sseEdgePanicMarshaler) MarshalJSON() ([]byte, error) { panic("marshal boom") }
 
-func TestSSEEdgeSendSerializationPanicThenRecovery(t *testing.T) {
+func TestSSEEdgeSendSerializationPanicTerminatesStream(t *testing.T) {
 	for _, value := range []any{&sseEdgePanicError{}, &sseEdgePanicMarshaler{}} {
 		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
 		sseTestStart(t, writer, sink)
-		if err := writer.Send(value); err == nil {
-			t.Fatalf("Send(%T) succeeded, want serialization panic error", value)
+		errorResult := make(chan error, 1)
+		completeResult := make(chan struct{}, 1)
+		writer.OnError(func(err error) {
+			select {
+			case errorResult <- err:
+			default:
+				t.Error("duplicate SSE OnError callback")
+			}
+		})
+		writer.OnComplete(func() {
+			select {
+			case completeResult <- struct{}{}:
+			default:
+				t.Error("duplicate SSE OnComplete callback")
+			}
+		})
+
+		err := writer.Send(value)
+		if !errors.Is(err, errSSESerializationPanic) {
+			t.Fatalf("Send(%T) error = %v, want serialization panic sentinel", value, err)
 		}
-		if cause := context.Cause(writer.ctx); cause != nil {
-			t.Fatalf("serialization panic canceled stream with %v", cause)
+		testWait(t, writer.Done(), "serialization panic cancellation")
+		if cause := context.Cause(writer.ctx); cause != err {
+			t.Fatalf("serialization panic cause = %v, want %v", cause, err)
 		}
 		_, body, _, flushes, deadlines, _ := sink.snapshot()
 		if body != "" || flushes != 1 || deadlines != 1 {
 			t.Fatalf("serialization panic touched sink: body=%q flushes=%d deadlines=%d", body, flushes, deadlines)
 		}
-		if err := writer.Send("after panic"); err != nil {
-			t.Fatalf("Send after serialization panic: %v", err)
+		if nextErr := writer.Send("after panic"); nextErr != err {
+			t.Fatalf("Send after serialization panic = %v, want %v", nextErr, err)
+		}
+		writer.complete()
+		if got := testWait(t, errorResult, "serialization panic OnError"); got != err {
+			t.Fatalf("OnError = %v, want %v", got, err)
+		}
+		testWait(t, completeResult, "serialization panic OnComplete")
+		select {
+		case <-errorResult:
+			t.Fatal("serialization panic invoked OnError twice")
+		default:
+		}
+		select {
+		case <-completeResult:
+			t.Fatal("serialization panic invoked OnComplete twice")
+		default:
 		}
 	}
 }
@@ -580,11 +671,15 @@ func TestSSEEdgeNilPanicUnderPanicNilMode(t *testing.T) {
 	t.Run("serialization", func(t *testing.T) {
 		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
 		sseTestStart(t, writer, sink)
-		if err := writer.Send(sseEdgeNilPanicMarshaler{}); err == nil {
-			t.Fatal("nil-panicking serializer succeeded")
+		if err := writer.Send(sseEdgeNilPanicMarshaler{}); !errors.Is(err, errSSESerializationPanic) {
+			t.Fatalf("nil-panicking serializer error = %v, want serialization panic sentinel", err)
 		}
-		if err := writer.Send("after panic"); err != nil {
-			t.Fatalf("Send after nil serialization panic: %v", err)
+		testWait(t, writer.Done(), "nil serialization panic cancellation")
+		if cause := context.Cause(writer.ctx); !errors.Is(cause, errSSESerializationPanic) {
+			t.Fatalf("nil serialization panic cause = %v", cause)
+		}
+		if err := writer.Send("after panic"); !errors.Is(err, errSSESerializationPanic) {
+			t.Fatalf("Send after nil serialization panic = %v, want stream failure", err)
 		}
 	})
 
