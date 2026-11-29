@@ -484,6 +484,45 @@ func TestIntegrationSSEFlow(t *testing.T) {
 	}
 }
 
+func TestIntegrationSSEWithCORSAndCompress(t *testing.T) {
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	e.use(Compress(DefaultCompression))
+	e.useCors(&CorsConfig{
+		AllowedOrigins: []string{"https://app.example.test"},
+		AllowedMethods: []string{http.MethodGet},
+	})
+	e.register(methodGet, "/events", func(stream SSEWriter) {
+		_ = stream.Send("one")
+	})
+	e.generateRoute()
+	server := integrationTestServer(t, e.buildHandler())
+	client := integrationTestClient(t, server)
+	request, err := http.NewRequest(http.MethodGet, server.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set(headerOrigin, "https://app.example.test")
+	request.Header.Set(acceptEncoding, encodingGzip)
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("SSE CORS/Compress request: %v", err)
+	}
+	body := integrationTestReadBody(t, response)
+	if response.StatusCode != http.StatusOK || string(body) != "data: one\n\n" {
+		t.Fatalf("SSE response = %d %q, want 200 data frame", response.StatusCode, body)
+	}
+	if got := response.Header.Get(contentType); got != sseContentType {
+		t.Errorf("SSE Content-Type = %q, want %q", got, sseContentType)
+	}
+	if got := response.Header.Get(accessControlAllowOrigin); got != "https://app.example.test" {
+		t.Errorf("CORS Allow-Origin = %q", got)
+	}
+	if got := response.Header.Get(contentEncoding); got != empty {
+		t.Errorf("flushed SSE was compressed: Content-Encoding=%q", got)
+	}
+}
+
 func TestIntegrationRawRequestBodyLimitFlow(t *testing.T) {
 	oldLimit := maxBodySize.Load()
 	maxBodySize.Store(32)

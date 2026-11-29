@@ -140,7 +140,7 @@ func collectPromotedBindFields(t reflect.Type) []bindFieldCandidate {
 			if field.Anonymous && fieldType.Kind() == reflect.Pointer {
 				fieldType = fieldType.Elem()
 			}
-			name, tagged := jsonStructFieldName(field)
+			name, tagged := structFieldBindName(field)
 			path := field.Name
 			if embedded.path != empty {
 				path = embedded.path + "." + field.Name

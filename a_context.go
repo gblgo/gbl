@@ -59,6 +59,8 @@ type Context struct {
 	// handlers own the response by declaring an http.ResponseWriter parameter,
 	// and it must never be stored beyond the request.
 	writer responseWriter
+	// publicWriter is the capability-aware view injected into user handlers.
+	publicWriter http.ResponseWriter
 	// runtime media type chosen after the handler result is serialized
 	contentType string
 	// memoized boxed ret, filled only once Result is called
@@ -86,6 +88,8 @@ type Context struct {
 	form *pooledForm
 	// sse is non-nil while an SSE handler is binding or running.
 	sse *sseWriter
+	// bodyRecorder owns the lazy replay state until the request fully unwinds.
+	bodyRecorder *recordedRequestBody
 
 	// method is the normalized HTTP method used for routing and body policy.
 	method httpMethod
@@ -95,6 +99,8 @@ type Context struct {
 	skipWriteback bool
 	// compressTried prevents stacked middleware from repeating deflate work.
 	compressTried bool
+	// bodyParsed prevents installing replay after terminal parameter parsing.
+	bodyParsed bool
 }
 
 // maxPooledContextKeys bounds retained map capacity after unusually large requests.
@@ -113,6 +119,7 @@ func (c *Context) clearReferences() {
 	c.ret = reflect.Value{}
 	c.src = nameSources{}
 	c.writer = nil
+	c.publicWriter = nil
 	c.contentType = empty
 	c.result = nil
 	c.logger = nil
@@ -126,10 +133,12 @@ func (c *Context) clearReferences() {
 	c.responseBuf = nil
 	c.form = nil
 	c.sse = nil
+	c.bodyRecorder = nil
 	c.method = 0
 	c.handled = false
 	c.skipWriteback = false
 	c.compressTried = false
+	c.bodyParsed = false
 }
 
 // newContext fetches a Context primed for one request. handlers already holds
@@ -142,7 +151,7 @@ func newContext(w *pooledResponseWriter,
 	logger Logger,
 ) *Context {
 	c := contextPool.Get().(*Context)
-	c.clearReferences()
+	// recycle clears every field before pooling, and New returns a zero Context.
 	c.writer = w
 	c.request = r
 	c.handlers = rh.handlers
@@ -152,6 +161,9 @@ func newContext(w *pooledResponseWriter,
 	c.method = method
 	c.contentType = rh.contentType
 	c.logger = logger
+	if rh.plan.hasWriter {
+		c.publicWriter = w.acquirePublicResponseWriter()
+	}
 	return c
 }
 
@@ -176,6 +188,20 @@ func (c *Context) recycle() {
 	if c.form != nil {
 		releasePooledForm(c.form)
 	}
+	if c.publicWriter != nil {
+		releasePublicResponseWriter(c.publicWriter)
+	}
+	if c.bodyRecorder != nil {
+		// net/http closes Request.Body after the chain unwinds, so detach the
+		// recorder before its storage can be reused by another request.
+		if c.request != nil {
+			if prepared, ok := c.request.Body.(*preparedRequestBody); ok && prepared.recorded == c.bodyRecorder {
+				prepared.ReadCloser = c.bodyRecorder.ReadCloser
+				prepared.recorded = nil
+			}
+		}
+		releaseRecordedRequestBody(c.bodyRecorder)
+	}
 	c.clearReferences()
 	contextPool.Put(c)
 }
@@ -190,14 +216,16 @@ func (c *Context) Next() {
 	}
 }
 
-// Abort stops the chain and suppresses automatic result writeback. Any remaining
-// links, the handler included, are skipped.
-func (c *Context) Abort() {
+func (c *Context) stopChain() {
 	c.index = abortIndex
 }
 
-// Aborted reports whether the chain has been stopped.
-func (c *Context) Aborted() bool { return c.index >= abortIndex }
+func (c *Context) chainStopped() bool { return c.index >= abortIndex }
+
+func (c *Context) terminateResponse(status int) {
+	c.stopChain()
+	panic(responseAbort{status: status})
+}
 
 // IsWritten reports whether Write has been called, including a zero-length write,
 // letting post-handler middleware decide whether to override the default rendering.
@@ -276,7 +304,9 @@ func (c *Context) QueryValues(name string) []string {
 
 func (c *Context) queryValues() url.Values {
 	if !c.queryLoaded {
-		c.query = c.request.URL.Query()
+		if queryWithinParameterLimit(c.request.URL.RawQuery) {
+			c.query = parseQueryValues(c.request.URL.RawQuery)
+		}
 		c.queryLoaded = true
 	}
 	return c.query
@@ -301,7 +331,22 @@ func (c *Context) ContentType() string { return c.Header(contentType) }
 func (c *Context) ContentLength() int64 { return c.request.ContentLength }
 
 // Body returns the bounded request body stream. It must not outlive the request.
-func (c *Context) Body() io.ReadCloser { return c.request.Body }
+// On routes that bind parameters, reads made before terminal parsing are recorded
+// within the existing body limit and replayed before the remaining stream. Raw
+// routes keep the original streaming path and pay no recording cost.
+func (c *Context) Body() io.ReadCloser {
+	wrapRequestBody(c.writer, c.request, requestBodyLimit())
+	if c.rh != nil && c.rh.plan.needsParse && !c.bodyParsed {
+		if prepared, ok := c.request.Body.(*preparedRequestBody); ok {
+			if prepared.recorded == nil {
+				prepared.recorded = acquireRecordedRequestBody(prepared.ReadCloser)
+				prepared.ReadCloser = prepared.recorded
+			}
+			c.bodyRecorder = prepared.recorded
+		}
+	}
+	return c.request.Body
+}
 
 // Context returns the request cancellation and deadline context.
 func (c *Context) Context() context.Context { return c.request.Context() }
@@ -379,45 +424,47 @@ func validateFinalAbortStatus(status int) {
 	}
 }
 
-// AbortWithStatusString denies the request with a plain-text body and stops the chain.
+// AbortWithStatusString writes a plain-text response and terminates the current
+// chain, including upstream post-Next code. Deferred functions still run.
 func (c *Context) AbortWithStatusString(status int, body string) {
 	if c.writer.headed() || c.writer.flushed() || c.writer.written() || c.writer.hijacked() {
 		c.commitPendingResponse()
-		c.Abort()
+		c.terminateResponse(c.writer.status())
 		return
 	}
 	validateFinalAbortStatus(status)
-	resetRepresentationHeaders(c.writer.Header())
+	resetRepresentationHeadersForStatus(c.writer.Header(), status)
 	c.writer.Header().Set(contentType, textPlainCharset)
 	c.writer.WriteHeader(status)
 	c.writer.writeHeader()
 	if bodyAllowedForStatus(status) {
 		_, _ = c.writer.Write([]byte(body))
 	}
-	c.Abort()
+	c.terminateResponse(status)
 }
 
-// AbortWithStatusJSON denies the request with a JSON body and stops the chain.
-// A marshaling failure is a server-side fault, so it aborts with a generic 500
-// rather than echoing detail.
+// AbortWithStatusJSON writes a JSON response and terminates the current chain,
+// including upstream post-Next code. Deferred functions still run. A marshaling
+// failure is a server-side fault, so it aborts with a generic 500 rather than
+// echoing detail.
 func (c *Context) AbortWithStatusJSON(status int, body any) {
 	if c.writer.headed() || c.writer.flushed() || c.writer.written() || c.writer.hijacked() {
 		c.commitPendingResponse()
-		c.Abort()
+		c.terminateResponse(c.writer.status())
 		return
 	}
 	validateFinalAbortStatus(status)
-	resetRepresentationHeaders(c.writer.Header())
+	resetRepresentationHeadersForStatus(c.writer.Header(), status)
 	if !bodyAllowedForStatus(status) {
 		c.writer.Header().Set(contentType, applicationJsonCharset)
 		c.writer.WriteHeader(status)
 		c.writer.writeHeader()
-		c.Abort()
+		c.terminateResponse(status)
 		return
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
-		c.Abort()
+		c.stopChain()
 		abort(http.StatusInternalServerError, responseSerializationFailed)
 		return
 	}
@@ -427,7 +474,7 @@ func (c *Context) AbortWithStatusJSON(status int, body any) {
 	if bodyAllowedForStatus(status) {
 		_, _ = c.writer.Write(data)
 	}
-	c.Abort()
+	c.terminateResponse(status)
 }
 
 // Use appends global middleware to the default engine.
@@ -458,12 +505,19 @@ func (e *engine) use(middleware ...HandlerFunc) {
 // chain unwinds, so a post-handler middleware can inspect Result and override.
 func (c *Context) invokeHandler() {
 	rh := c.rh
+	var stopHeartbeat func()
 
 	if rh.plan.hasSSE {
 		c.skipWriteback = true
 		sw := newSSEWriter(c.writer, c.request, rh.writeTimeout, c.logger, rh.streamCtx)
 		c.sse = sw
-		defer sw.complete()
+		defer func() {
+			if stopHeartbeat != nil {
+				sw.cancel(nil)
+				stopHeartbeat()
+			}
+			sw.complete()
+		}()
 	}
 
 	var (
@@ -474,11 +528,15 @@ func (c *Context) invokeHandler() {
 		err     error
 	)
 	if rh.plan.needsParse {
+		c.bodyParsed = true
 		form, files, bodyBuf, isJSON, err = parseRequestParameters(
 			c.writer, c.request, c.method, rh.plan.queryKeys,
 		)
 		c.form = form
 		if err != nil {
+			if isRequestBodyTooLarge(err) {
+				closeBodyLimitConnection(c.request, c.writer)
+			}
 			writeRequestError(err, c.logger)
 			return
 		}
@@ -535,7 +593,7 @@ func (c *Context) invokeHandler() {
 			c.handled = true
 			return
 		}
-		stopHeartbeat, err := c.startSSE()
+		stopHeartbeat, err = c.startSSE()
 		if err != nil {
 			c.logger.Error("SSE startup failed", "error", err)
 			if c.writer.flushed() {
@@ -546,7 +604,6 @@ func (c *Context) invokeHandler() {
 		if stopHeartbeat == nil {
 			return
 		}
-		defer stopHeartbeat()
 	}
 
 	out := rh.v.Call(in)
@@ -560,20 +617,23 @@ func (c *Context) invokeHandler() {
 		}
 		buf := responseBufferPool.Get().(*bytes.Buffer)
 		buf.Reset()
+		c.responseBuf = buf
 		mediaType, convertErr := convertToBuffer(buf, out[0])
 		if convertErr != nil {
 			releaseResponseBuffer(buf)
+			c.responseBuf = nil
 			// Serialization failures are server side: only the fixed text leaks.
 			abort(http.StatusInternalServerError, responseSerializationFailed)
 			return
 		}
 		c.contentType = mediaType
+		// The startup type is provisional; an explicit handler or middleware value wins.
+		currentContentType := c.writer.Header().Get(contentType)
 		if !c.writer.flushed() && !c.writer.hijacked() &&
-			c.writer.Header().Get(contentType) != mediaType {
+			(currentContentType == empty || currentContentType == rh.contentType) {
 			c.writer.Header().Set(contentType, mediaType)
 		}
 		c.bytes = buf.Bytes()
-		c.responseBuf = buf
 	}
 	c.handled = true
 }

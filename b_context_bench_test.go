@@ -5,6 +5,9 @@
 package gbl
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 )
@@ -22,6 +25,28 @@ var (
 	ctxTestBenchOK     bool
 )
 
+type ctxBenchResponseWriter struct {
+	header http.Header
+}
+
+func (w *ctxBenchResponseWriter) Header() http.Header { return w.header }
+func (w *ctxBenchResponseWriter) WriteHeader(int)     {}
+func (w *ctxBenchResponseWriter) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func BenchmarkContextNewRecycle(b *testing.B) {
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	writer := &pooledResponseWriter{w: &ctxBenchResponseWriter{header: make(http.Header)}}
+	handler := &routeHandler{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		c := newContext(writer, request, nil, handler, methodGet, nil)
+		c.recycle()
+	}
+}
+
 // BenchmarkContextSetRequestCycle measures pooled Context acquisition, lazy
 // keys-map acquisition, four first insertions, and recycling. It reports the
 // end-to-end Set lifecycle rather than isolated Set latency; sync.Pool reuse
@@ -37,6 +62,29 @@ func BenchmarkContextSetRequestCycle(b *testing.B) {
 		for i := range keys {
 			c.Set(keys[i], values[i])
 		}
+		c.recycle()
+	}
+}
+
+// BenchmarkContextKeysHighWaterRelease models middleware that temporarily uses
+// many keys and removes them before request recycling.
+func BenchmarkContextKeysHighWaterRelease(b *testing.B) {
+	const peak = 1024
+	keys := make([]string, peak)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("ctxTest-high-%d", i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		c := contextPool.Get().(*Context)
+		for _, key := range keys {
+			c.Set(key, 1)
+		}
+		for _, key := range keys[1:] {
+			delete(c.keys, key)
+		}
+		ctxTestBenchInt = len(c.keys)
 		c.recycle()
 	}
 }

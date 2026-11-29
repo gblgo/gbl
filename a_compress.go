@@ -101,7 +101,7 @@ func Compress(level int) HandlerFunc {
 		ensureVaryAcceptEncoding(c.writer.Header())
 
 		// Only compress if the handler produced a result and nothing wrote yet
-		if c.Aborted() || !c.handled || c.writer.written() || c.writer.flushed() ||
+		if c.chainStopped() || !c.handled || c.writer.written() || c.writer.flushed() ||
 			c.writer.status() == http.StatusPartialContent || !bodyAllowedForStatus(c.writer.status()) {
 			return
 		}
@@ -206,32 +206,44 @@ func ensureVaryAcceptEncoding(header http.Header) {
 
 // gzipAcceptance accumulates encoding decisions across repeated header lines.
 type gzipAcceptance struct {
-	explicit bool
-	allowed  bool
-	wildcard bool
+	explicit        bool
+	allowed         bool
+	refused         bool
+	wildcard        bool
+	wildcardRefused bool
 }
 
 // add scans one Accept-Encoding field line.
 func (a *gzipAcceptance) add(header string) {
 	for part := range strings.SplitSeq(header, comma) {
 		token, params, _ := strings.Cut(part, ";")
-		zero := hasZeroWeight(params)
+		weight, valid := parseEncodingQuality(params)
+		allowed := valid && weight > 0
 		switch strings.ToLower(strings.TrimSpace(token)) {
 		case encodingGzip, encodingXGzip:
 			a.explicit = true
-			a.allowed = a.allowed || !zero
+			if allowed {
+				a.allowed = true
+			} else {
+				a.refused = true
+			}
 		case asterisk:
-			a.wildcard = a.wildcard || !zero
+			if allowed {
+				a.wildcard = true
+			} else {
+				a.wildcardRefused = true
+			}
 		}
 	}
 }
 
-// result applies explicit gzip entries before the wildcard.
+// result applies explicit gzip entries before the wildcard. Any explicit
+// refusal or malformed weight conservatively disables gzip.
 func (a *gzipAcceptance) result() bool {
 	if a.explicit {
-		return a.allowed
+		return a.allowed && !a.refused
 	}
-	return a.wildcard
+	return a.wildcard && !a.wildcardRefused
 }
 
 // acceptsGzip reports whether one Accept-Encoding header permits gzip.
@@ -250,18 +262,59 @@ func acceptsGzipValues(values []string) bool {
 	return acceptance.result()
 }
 
-// hasZeroWeight reports whether coding parameters pin the quality value to
-// zero, the RFC way of explicitly refusing an encoding.
-func hasZeroWeight(params string) bool {
+// parseEncodingQuality validates the RFC quality value grammar without accepting NaN,
+// infinity, negative values, values above one, or more than three decimals.
+func parseEncodingQuality(params string) (float64, bool) {
+	seen := false
+	weight := 1.0
 	for param := range strings.SplitSeq(params, ";") {
 		key, value, ok := strings.Cut(param, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+		if !ok {
+			if strings.EqualFold(strings.TrimSpace(param), "q") {
+				return 0, false
+			}
 			continue
 		}
-		weight, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		return err == nil && weight <= 0
+		if !strings.EqualFold(strings.TrimSpace(key), "q") {
+			continue
+		}
+		if seen {
+			return 0, false
+		}
+		seen = true
+		value = strings.TrimSpace(value)
+		if !validEncodingQValue(value) {
+			return 0, false
+		}
+		parsed, _ := strconv.ParseFloat(value, 64)
+		weight = parsed
 	}
-	return false
+	return weight, true
+}
+
+func validEncodingQValue(value string) bool {
+	if value == empty || (value[0] != '0' && value[0] != '1') {
+		return false
+	}
+	if len(value) == 1 {
+		return true
+	}
+	if value[1] != '.' {
+		return false
+	}
+	digits := value[2:]
+	if len(digits) > 3 {
+		return false
+	}
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+		if value[0] == '1' && digits[i] != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 // isCompressible reports whether the given Content-Type benefits from

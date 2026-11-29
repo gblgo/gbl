@@ -67,6 +67,34 @@ var bodyBufferPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
+// recordedBodyPool reuses recorders and bounded prefix storage for requests
+// whose Body was read before terminal parameter parsing.
+var recordedBodyPool = sync.Pool{
+	New: func() any { return new(recordedRequestBody) },
+}
+
+func acquireRecordedRequestBody(body io.ReadCloser) *recordedRequestBody {
+	recorded := recordedBodyPool.Get().(*recordedRequestBody)
+	recorded.ReadCloser = body
+	recorded.prefix.Reset()
+	recorded.err = nil
+	return recorded
+}
+
+func releaseRecordedRequestBody(recorded *recordedRequestBody) {
+	if recorded == nil {
+		return
+	}
+	recorded.ReadCloser = nil
+	recorded.err = nil
+	if recorded.prefix.Cap() > maxPooledBodyCapacity {
+		recorded.prefix = bytes.Buffer{}
+		return
+	}
+	recorded.prefix.Reset()
+	recordedBodyPool.Put(recorded)
+}
+
 // releaseBodyBuffer returns a JSON or multipart body buffer to the pool. The
 // caller must be done with every slice aliasing it before releasing ownership.
 func releaseBodyBuffer(buf *bytes.Buffer) {
@@ -145,12 +173,11 @@ func SetMaxUploadFileSize(size ByteSize) {
 	unlock()
 }
 
-// replayRequestBody restores a body after bounded buffering on the unsupported-
-// media parameter-parsing path and retains the original closer so replacing Body
-// does not change its lifecycle. Raw handlers keep the streaming body instead.
+// replayRequestBody replays a reader while retaining the original closer, so
+// replacing Body does not change its lifecycle.
 type replayRequestBody struct {
-	// Reader replays the bounded body bytes.
-	*bytes.Reader
+	// Reader replays cached bytes, optionally followed by the remaining stream.
+	io.Reader
 	// closer owns the original request body lifecycle.
 	closer io.Closer
 }
@@ -163,11 +190,90 @@ func (b *replayRequestBody) Close() error {
 	return b.closer.Close()
 }
 
+// recordedRequestBody lazily records bytes read through Context.Body. The
+// underlying reader remains the bounded stream, so replay cannot exceed the
+// original request limit and partial reads preserve streaming semantics.
+type recordedRequestBody struct {
+	io.ReadCloser
+	prefix bytes.Buffer
+	err    error
+}
+
+func (b *recordedRequestBody) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		_, _ = b.prefix.Write(p[:n])
+	}
+	if err != nil {
+		b.err = err
+	}
+	return n, err
+}
+
+type recordedBodyReplay struct {
+	prefix    []byte
+	offset    int
+	remaining io.Reader
+	err       error
+	closer    io.Closer
+}
+
+func (b *recordedBodyReplay) Read(p []byte) (int, error) {
+	if b.offset < len(b.prefix) {
+		n := copy(p, b.prefix[b.offset:])
+		b.offset += n
+		return n, nil
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	return b.remaining.Read(p)
+}
+
+func (b *recordedBodyReplay) Close() error {
+	if b.closer == nil {
+		return nil
+	}
+	return b.closer.Close()
+}
+
+func (b *recordedRequestBody) replay() io.ReadCloser {
+	if b.prefix.Len() == 0 && b.err == nil {
+		return b.ReadCloser
+	}
+	replay := &recordedBodyReplay{
+		prefix: b.prefix.Bytes(),
+		closer: b.ReadCloser,
+	}
+	if b.err != nil {
+		replay.err = b.err
+	} else {
+		replay.remaining = b.ReadCloser
+	}
+	return replay
+}
+
 // preparedRequestBody marks a body already wrapped with the framework limit.
 // The wrapper makes boundary preparation idempotent while still allowing a
 // middleware-replaced body to be limited again during parameter parsing.
 type preparedRequestBody struct {
 	io.ReadCloser
+	// recorded is installed only when Context.Body is read before parsing.
+	recorded *recordedRequestBody
+}
+
+// replayRecordedRequestBody switches a lazily recorded body to prefix replay
+// plus its remaining bounded stream. Bodies never read through Context.Body
+// retain the original streaming path.
+func replayRecordedRequestBody(r *http.Request) {
+	prepared, ok := r.Body.(*preparedRequestBody)
+	if !ok || prepared.recorded == nil {
+		return
+	}
+	r.Body = prepared.recorded.replay()
 }
 
 // prepareRequestBody applies the total body cap before media-type parsing. A
@@ -181,22 +287,30 @@ func prepareRequestBody(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 
-	limit := maxBodySize.Load()
-	if limit <= 0 {
-		limit = defaultMaxBodySize
-	}
+	limit := requestBodyLimit()
 	if r.ContentLength > limit {
 		return requestBodyTooLargeError
 	}
+	wrapRequestBody(w, r, limit)
+	return nil
+}
+
+func requestBodyLimit() int64 {
+	limit := maxBodySize.Load()
+	if limit <= 0 {
+		return defaultMaxBodySize
+	}
+	return limit
+}
+
+func wrapRequestBody(w http.ResponseWriter, r *http.Request, limit int64) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return nil
+		return
 	}
 	if _, ok := r.Body.(*preparedRequestBody); ok {
-		return nil
+		return
 	}
-
 	r.Body = &preparedRequestBody{ReadCloser: http.MaxBytesReader(w, r.Body, limit)}
-	return nil
 }
 
 // replayUnsupportedRequestBody buffers an unknown-length body after

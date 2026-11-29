@@ -408,7 +408,9 @@ func bindStructFieldsInto(result reflect.Value, fields []structField, src *nameS
 
 	for _, field := range fields {
 		dst := fieldByIndex(result, field.index)
-		if pathValue, ok := src.pathGet(field.name); ok && !isFileHeaderType(dst.Type()) {
+		terminal, ok := derefType(field.typ)
+		pathLeaf := !ok || terminal.Kind() != reflect.Struct
+		if pathValue, ok := src.pathGet(field.name); ok && pathLeaf && !isFileHeaderType(dst.Type()) {
 			if err := setTextValue(dst, []string{pathValue}); err != nil {
 				return fmt.Errorf("path field %q: %w", field.name, err)
 			}

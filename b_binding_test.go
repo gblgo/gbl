@@ -816,6 +816,7 @@ func TestBindJSONMultipleParameterErrors(t *testing.T) {
 		{name: "array is not an object", body: `[]`},
 		{name: "null is not an object", body: `null`},
 		{name: "wrong member type", body: `{"id":"not-an-int"}`},
+		{name: "earlier duplicate type error", body: `{"id":"bad","id":2}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -848,6 +849,69 @@ func TestBindJSONDuplicateAndEscapedKeys(t *testing.T) {
 	if got := bindTestInterface(t, values[1]); got != `a"b` {
 		t.Fatalf("escaped name = %q, want %q", got, `a"b`)
 	}
+}
+
+func TestBindJSONDuplicateParametersPreserveStandardSemantics(t *testing.T) {
+	t.Run("struct members merge", func(t *testing.T) {
+		body := []byte(`{"payload":{"name":"alice"},"payload":{"count":2},"id":1}`)
+		values, err := bindTestInject(t, func(payload bindTestJSONStruct, id int) {},
+			[]string{"payload", "id"}, nameSources{}, body, true)
+		if err != nil {
+			t.Fatalf("inject duplicate struct members: %v", err)
+		}
+		want := bindTestJSONStruct{Name: "alice", Count: 2}
+		if got := bindTestInterface(t, values[0]); !reflect.DeepEqual(got, want) {
+			t.Fatalf("merged struct = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("pointer members merge", func(t *testing.T) {
+		body := []byte(`{"payload":{"name":"alice"},"payload":{"count":2},"id":1}`)
+		values, err := bindTestInject(t, func(payload *bindTestJSONStruct, id int) {},
+			[]string{"payload", "id"}, nameSources{}, body, true)
+		if err != nil {
+			t.Fatalf("inject duplicate pointer members: %v", err)
+		}
+		want := &bindTestJSONStruct{Name: "alice", Count: 2}
+		if got := bindTestInterface(t, values[0]); !reflect.DeepEqual(got, want) {
+			t.Fatalf("merged pointer = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("exact filtering precedes merge", func(t *testing.T) {
+		body := []byte(`{"payload":{"Name":"ignored"},"payload":{"name":"alice","count":2},"id":1}`)
+		values, err := bindTestInject(t, func(payload bindTestJSONStruct, id int) {},
+			[]string{"payload", "id"}, nameSources{}, body, true)
+		if err != nil {
+			t.Fatalf("inject duplicate exact struct members: %v", err)
+		}
+		want := bindTestJSONStruct{Name: "alice", Count: 2}
+		if got := bindTestInterface(t, values[0]); !reflect.DeepEqual(got, want) {
+			t.Fatalf("merged exact struct = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("three occurrences preserve order", func(t *testing.T) {
+		body := []byte(`{"id":1,"id":2,"id":3}`)
+		values, err := bindTestInject(t, func(id int, name string) {},
+			[]string{"id", "name"}, nameSources{}, body, true)
+		if err != nil {
+			t.Fatalf("inject three duplicate members: %v", err)
+		}
+		if got := bindTestInterface(t, values[0]); got != 3 {
+			t.Fatalf("third duplicate id = %v, want 3", got)
+		}
+	})
+
+	t.Run("escaped duplicate keeps earlier error", func(t *testing.T) {
+		body := []byte(`{"i\u0064":"bad","id":2}`)
+		_, err := bindTestInject(t, func(id int, name string) {},
+			[]string{"id", "name"}, nameSources{}, body, true)
+		var typeError *json.UnmarshalTypeError
+		if !errors.As(err, &typeError) {
+			t.Fatalf("escaped duplicate error = %v, want UnmarshalTypeError", err)
+		}
+	})
 }
 
 func TestBindMissingJSONFieldsValidateZeroValues(t *testing.T) {

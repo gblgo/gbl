@@ -468,6 +468,69 @@ func TestRequestResponseEdgeQueryAndKeySources(t *testing.T) {
 	}
 }
 
+func TestQueryParameterLimitIsShared(t *testing.T) {
+	atLimit := strings.Repeat("noise=x&", maxQueryParameters-1) + "name=ok"
+	overLimit := strings.Repeat("noise=x&", maxQueryParameters) + "name=hidden"
+	if !queryWithinParameterLimit(atLimit) || queryWithinParameterLimit(overLimit) {
+		t.Fatal("query parameter limit boundary is incorrect")
+	}
+	keys := newRequestKeySet([]string{"name"})
+	r := &http.Request{URL: &url.URL{RawQuery: atLimit}}
+	if got := queryValuesForSet(r, keys).Get("name"); got != "ok" {
+		t.Fatalf("at-limit selected name = %q, want ok", got)
+	}
+	r.URL.RawQuery = overLimit
+	if got := queryValuesForSet(r, keys); len(got) != 0 {
+		t.Fatalf("over-limit selected query = %#v, want empty", got)
+	}
+	if got := parseQueryValues(overLimit); len(got) != 0 {
+		t.Fatalf("over-limit native query = %#v, want empty", got)
+	}
+	if got := queryMapCapacity(overLimit, 3); got != 3 {
+		t.Fatalf("over-limit query capacity = %d, want base 3", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+		over bool
+	}{
+		{name: "at limit", body: atLimit},
+		{name: "over limit", body: overLimit, over: true},
+	} {
+		t.Run("urlencoded/"+tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			r.Header.Set(contentType, xWwwFormUrlencoded)
+			form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, keys)
+			if tc.over {
+				if err == nil || !strings.Contains(err.Error(), "number of URL query parameters exceeded limit") {
+					t.Fatalf("over-limit urlencoded error = %v", err)
+				}
+				return
+			}
+			if err != nil || form.urlValues().Get("name") != "ok" {
+				t.Fatalf("at-limit urlencoded form/error = (%#v, %v)", form.urlValues(), err)
+			}
+		})
+	}
+
+	native := url.Values{"name": {"body"}}
+	appendQueryValues(native, overLimit)
+	form := acquirePooledForm(len(keys))
+	form.appendValue("name", "body")
+	mergeQueryViews(r, native, form, keys)
+	if !reflect.DeepEqual(native, url.Values{"name": {"body"}}) ||
+		!reflect.DeepEqual(form.values, url.Values{"name": {"body"}}) {
+		t.Fatalf("over-limit query changed body views: native=%#v selected=%#v", native, form.values)
+	}
+	releasePooledForm(form)
+
+	c := &Context{request: r}
+	if got := c.Query("name"); got != empty {
+		t.Fatalf("Context.Query over limit = %q, want empty", got)
+	}
+}
+
 func TestRequestResponseEdgeParseInputErrors(t *testing.T) {
 	testWithLimits(t, 128, 8, 128)
 	readFailure := errors.New("parser read failed")
@@ -836,6 +899,30 @@ func TestRequestResponseEdgeJSONKeyTable(t *testing.T) {
 	}
 	if string(fields["name"]) != `"last"` || string(fields["Name"]) != "10" || len(fields) != 2 {
 		t.Fatalf("table-selected fields = %#v, want last escaped name and case-sensitive Name", fields)
+	}
+}
+
+func TestDecodeJSONSequenceNilTarget(t *testing.T) {
+	if _, err := decodeJSONSequence(nil, []json.RawMessage{json.RawMessage(`1`)}, false); err == nil {
+		t.Fatal("decodeJSONSequence accepted a nil target")
+	}
+}
+
+func TestDecodeJSONDuplicateBudget(t *testing.T) {
+	keys := []string{"value"}
+	atLimit := []byte(`{"value":0,` + strings.Repeat(`"value":0,`, maxJSONDuplicateValues-1) + `"value":0}`)
+	overLimit := []byte(`{"value":0,` + strings.Repeat(`"value":0,`, maxJSONDuplicateValues) + `"value":0}`)
+
+	fields := make(map[string]json.RawMessage)
+	duplicates, err := decodeJSONFieldsIntoState(atLimit, keys, nil, fields)
+	if err != nil || len(duplicates["value"]) != maxJSONDuplicateValues+1 {
+		t.Fatalf("at-limit duplicates/error = (%d, %v), want (%d, nil)", len(duplicates["value"]), err, maxJSONDuplicateValues+1)
+	}
+
+	fields = make(map[string]json.RawMessage)
+	_, err = decodeJSONFieldsIntoState(overLimit, keys, nil, fields)
+	if !errors.Is(err, errJSONDuplicateLimit) {
+		t.Fatalf("over-limit duplicate error = %v, want errJSONDuplicateLimit", err)
 	}
 }
 

@@ -38,14 +38,36 @@ func cloneFormValues(values url.Values) url.Values {
 	return cloned
 }
 
+// maxQueryParameters matches the default request query limit in net/url.
+const maxQueryParameters = 10000
+
+func queryWithinParameterLimit(raw string) bool {
+	if len(raw) < maxQueryParameters {
+		return true
+	}
+	return strings.Count(raw, "&")+1 <= maxQueryParameters
+}
+
 func queryMapCapacity(raw string, base int) int {
-	if raw == empty {
+	if raw == empty || !queryWithinParameterLimit(raw) {
 		return base
 	}
 	return base + strings.Count(raw, "&") + 1
 }
 
+func parseQueryValues(raw string) url.Values {
+	if raw == empty || !queryWithinParameterLimit(raw) {
+		return nil
+	}
+	values := make(url.Values)
+	appendQueryValues(values, raw)
+	return values
+}
+
 func appendQueryValues(dst url.Values, raw string) {
+	if !queryWithinParameterLimit(raw) {
+		return
+	}
 	iterator := queryIterator{raw: raw}
 	for {
 		key, value, ok := iterator.nextDecoded()
@@ -65,6 +87,9 @@ func appendFormValues(dst, src url.Values) {
 // mergeQueryViews appends the complete query to the native Form view and only
 // query-only planned keys to the independent binding selection.
 func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, keys requestKeySet) {
+	if !queryWithinParameterLimit(r.URL.RawQuery) {
+		return
+	}
 	iterator := queryIterator{raw: r.URL.RawQuery}
 	for {
 		key, value, ok := iterator.nextDecoded()
@@ -153,7 +178,7 @@ func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool)
 // built by bindPlan.prepareKeys, avoiding both a key slice and a linear scan of
 // that slice for every query pair.
 func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
-	if len(keys) == 0 || r.URL.RawQuery == empty {
+	if len(keys) == 0 || r.URL.RawQuery == empty || !queryWithinParameterLimit(r.URL.RawQuery) {
 		return nil
 	}
 	var values url.Values
@@ -252,7 +277,7 @@ func (form *pooledForm) appendValue(key, value string) {
 
 // parseQuery selects request query values into the same pool used for form bodies.
 func (form *pooledForm) parseQuery(r *http.Request, keys requestKeySet) {
-	if len(keys) == 0 || r.URL.RawQuery == empty {
+	if len(keys) == 0 || r.URL.RawQuery == empty || !queryWithinParameterLimit(r.URL.RawQuery) {
 		return
 	}
 	iterator := queryIterator{raw: r.URL.RawQuery}
@@ -388,8 +413,12 @@ func (form *pooledForm) parseOwned(keys requestKeySet) error {
 // selection. Strings may alias the form-owned buffer, so release drops it.
 func (form *pooledForm) parseNativeAndSelected(keys requestKeySet, selective bool) (url.Values, error) {
 	form.bodyRetained = true
+	raw := unsafe.String(unsafe.SliceData(form.body), len(form.body))
+	if !queryWithinParameterLimit(raw) {
+		return nil, errors.New("number of URL query parameters exceeded limit")
+	}
 	values := make(url.Values)
-	iterator := queryIterator{raw: unsafe.String(unsafe.SliceData(form.body), len(form.body))}
+	iterator := queryIterator{raw: raw}
 	for {
 		part, ok := iterator.next()
 		if !ok {

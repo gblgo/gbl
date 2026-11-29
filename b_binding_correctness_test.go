@@ -833,6 +833,47 @@ func TestJSONStructFieldsEmbeddingEdgeCases(t *testing.T) {
 	}
 }
 
+func TestStructBindNameValidationUsesFormNamesForPromotedFields(t *testing.T) {
+	left := reflect.StructOf([]reflect.StructField{{
+		Name: "First",
+		Type: reflect.TypeFor[string](),
+		Tag:  reflect.StructTag(`json:"bad\name"`),
+	}})
+	right := reflect.StructOf([]reflect.StructField{{
+		Name: "Second",
+		Type: reflect.TypeFor[string](),
+		Tag:  reflect.StructTag(`json:"bad\name"`),
+	}})
+	root := reflect.StructOf([]reflect.StructField{
+		{Name: "Left", Type: left, Anonymous: true},
+		{Name: "Right", Type: right, Anonymous: true},
+	})
+	if err := validateStructBindNames(root); err == nil || !strings.Contains(err.Error(), "duplicate exact bind name") {
+		t.Fatalf("promoted invalid-tag conflict = %v, want duplicate exact bind name", err)
+	}
+}
+
+func TestNestedStructPathNameBindsLeafFormValue(t *testing.T) {
+	type nested struct {
+		Value string
+	}
+	type root struct {
+		Nested nested
+	}
+	src := &nameSources{
+		path: map[string]string{"nested": "container-name"},
+		form: url.Values{"value": {"leaf-value"}},
+	}
+	typ := reflect.TypeFor[root]()
+	value, err := bindStructFields(typ, structFieldsOf(typ), src)
+	if err != nil {
+		t.Fatalf("nested struct binding failed: %v", err)
+	}
+	if got := value.Interface().(root).Nested.Value; got != "leaf-value" {
+		t.Fatalf("nested leaf = %q, want leaf-value", got)
+	}
+}
+
 // TestBuildBindPlanRejectsAmbiguousStructFields checks startup validation for
 // direct fields, promoted fields and structs reached through every container.
 func TestBuildBindPlanRejectsAmbiguousStructFields(t *testing.T) {

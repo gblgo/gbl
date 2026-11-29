@@ -16,8 +16,8 @@ import (
 // This file holds JSON field selection and exact struct decoding.
 
 // decodeJSONFields validates one JSON object and retains only the raw fields
-// named by keys. Duplicate names keep the last value, matching encoding/json map
-// semantics, and the returned slices alias body until binding completes.
+// named by keys. Duplicate names keep the last value for map-like direct callers;
+// request binding uses decodeJSONFieldsIntoState to preserve ordered duplicates.
 func decodeJSONFields(body []byte, keys []string) (map[string]json.RawMessage, error) {
 	return decodeJSONFieldsList(body, keys)
 }
@@ -25,10 +25,17 @@ func decodeJSONFields(body []byte, keys []string) (map[string]json.RawMessage, e
 // maxPooledJSONFieldKeys bounds retained multi-parameter JSON field maps.
 const maxPooledJSONFieldKeys = 64
 
+// maxJSONDuplicateValues bounds repeated selected members so a small body cannot
+// force unbounded RawMessage retention and sequential unmarshaling.
+const maxJSONDuplicateValues = 1024
+
+var errJSONDuplicateLimit = errors.New("JSON duplicate key limit exceeded")
+
 // pooledJSONFields owns one request-scoped raw-member map.
 type pooledJSONFields struct {
-	values map[string]json.RawMessage
-	large  bool
+	values     map[string]json.RawMessage
+	duplicates map[string][]json.RawMessage
+	large      bool
 }
 
 // jsonFieldsPool reuses maps whose RawMessage values alias the request body only during binding.
@@ -42,6 +49,7 @@ var jsonFieldsPool = sync.Pool{
 func acquireJSONFields(keyCount int) *pooledJSONFields {
 	fields := jsonFieldsPool.Get().(*pooledJSONFields)
 	clear(fields.values)
+	fields.duplicates = nil
 	fields.large = keyCount > maxPooledJSONFieldKeys
 	return fields
 }
@@ -52,6 +60,10 @@ func releaseJSONFields(fields *pooledJSONFields) {
 		return
 	}
 	clear(fields.values)
+	if fields.duplicates != nil {
+		clear(fields.duplicates)
+		fields.duplicates = nil
+	}
 	if !fields.large {
 		jsonFieldsPool.Put(fields)
 	}
@@ -120,18 +132,28 @@ func decodeJSONFieldsListInto(body []byte, keys []string,
 // retains the list lookup for direct callers that do not have a bind plan.
 func decodeJSONFieldsInto(body []byte, keys []string, table map[string]int,
 	fields map[string]json.RawMessage) error {
+	_, err := decodeJSONFieldsIntoState(body, keys, table, fields)
+	return err
+}
+
+// decodeJSONFieldsIntoState also returns ordered occurrences for duplicate
+// selected keys. The no-duplicate path allocates nothing.
+func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
+	fields map[string]json.RawMessage) (map[string][]json.RawMessage, error) {
 	if !json.Valid(body) {
-		return fmt.Errorf("invalid JSON body: %w", json.Unmarshal(body, &json.RawMessage{}))
+		return nil, fmt.Errorf("invalid JSON body: %w", json.Unmarshal(body, &json.RawMessage{}))
 	}
 
 	index := skipJSONSpace(body, 0)
 	if index+4 <= len(body) && bytes.Equal(body[index:index+4], []byte("null")) {
-		return multipleRequireError
+		return nil, multipleRequireError
 	}
 	if body[index] != '{' {
-		return errors.New("invalid JSON body: expected an object")
+		return nil, errors.New("invalid JSON body: expected an object")
 	}
 
+	var duplicates map[string][]json.RawMessage
+	duplicateCount := 0
 	index = skipJSONSpace(body, index+1)
 	for body[index] != '}' {
 		keyStart := index
@@ -158,17 +180,33 @@ func decodeJSONFieldsInto(body []byte, keys []string, table map[string]int,
 		valueStart := index
 		index = skipJSONValueEnd(body, index)
 		if keyIndex >= 0 {
-			fields[keys[keyIndex]] = body[valueStart:index]
+			key := keys[keyIndex]
+			raw := body[valueStart:index]
+			if _, exists := fields[key]; exists {
+				duplicateCount++
+				if duplicateCount > maxJSONDuplicateValues {
+					return nil, fmt.Errorf("%w for key %q", errJSONDuplicateLimit, key)
+				}
+				if previous, exists := duplicates[key]; exists {
+					duplicates[key] = append(previous, raw)
+				} else {
+					if duplicates == nil {
+						duplicates = make(map[string][]json.RawMessage)
+					}
+					duplicates[key] = []json.RawMessage{fields[key], raw}
+				}
+			}
+			fields[key] = raw
 		}
 		index = skipJSONSpace(body, index)
 		switch body[index] {
 		case ',':
 			index = skipJSONSpace(body, index+1)
 		case '}':
-			return nil
+			return duplicates, nil
 		}
 	}
-	return nil
+	return duplicates, nil
 }
 
 // jsonKeyIndex matches an unescaped JSON key against the startup key slice.
@@ -283,6 +321,15 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
 	}
+	data = filterJSONExactForType(t, data)
+	result := reflect.New(t)
+	if err := json.Unmarshal(data, result.Interface()); err != nil {
+		return reflect.Value{}, err
+	}
+	return result.Elem(), nil
+}
+
+func filterJSONExactForType(t reflect.Type, data []byte) []byte {
 	terminal, ok := derefType(t)
 	if ok && !hasCustomJSONDecoder(terminal) {
 		valid, needsFilter := jsonValidAndNeedsExactFilter(data, terminal)
@@ -290,9 +337,24 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 			data = filterExactJSONValue(data, terminal)
 		}
 	}
+	return data
+}
+
+// decodeJSONSequence applies duplicate members in order to one target, matching
+// encoding/json's merge behavior and retaining errors from earlier occurrences.
+func decodeJSONSequence(t reflect.Type, values []json.RawMessage, exact bool) (reflect.Value, error) {
+	if t == nil {
+		return reflect.Value{}, errors.New("nil JSON target type")
+	}
 	result := reflect.New(t)
-	if err := json.Unmarshal(data, result.Interface()); err != nil {
-		return reflect.Value{}, err
+	for _, raw := range values {
+		data := raw
+		if exact {
+			data = filterJSONExactForType(t, data)
+		}
+		if err := json.Unmarshal(data, result.Interface()); err != nil {
+			return reflect.Value{}, err
+		}
 	}
 	return result.Elem(), nil
 }

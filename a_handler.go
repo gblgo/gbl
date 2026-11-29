@@ -104,6 +104,9 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 	// the body again, but the marker makes that check idempotent.
 	if method.isBodyMethod() {
 		if err := prepareRequestBody(rw, r); err != nil {
+			if isRequestBodyTooLarge(err) {
+				closeBodyLimitConnection(r, rw)
+			}
 			writeRequestError(err, logger)
 			return
 		}
@@ -138,7 +141,7 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 	// rw.WriteHeader is a no-op once a status is recorded, so the 200 here only
 	// applies as a default when nothing set one, and rw.Write flushes the recorded
 	// status before the body.
-	if c.handled && !c.Aborted() && !c.skipWriteback && !rw.written() && !rw.hijacked() {
+	if c.handled && !c.chainStopped() && !c.skipWriteback && !rw.written() && !rw.hijacked() {
 		if !bodyAllowedForStatus(rw.status()) {
 			rw.writeHeader()
 		} else {
@@ -150,6 +153,9 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 			}
 			_, _ = rw.Write(c.bytes)
 		}
+	}
+	if !rw.hijacked() {
+		rw.writeHeader()
 	}
 }
 
@@ -188,8 +194,7 @@ func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, pat
 // are logged through the supplied engine logger (or the default) and hidden
 // behind a fixed 500.
 func writeRequestError(err error, loggers ...Logger) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.Is(err, requestBodyTooLargeError) || errors.As(err, &maxBytesErr) {
+	if isRequestBodyTooLarge(err) {
 		abort(http.StatusRequestEntityTooLarge, http.StatusText(http.StatusRequestEntityTooLarge))
 		return
 	}

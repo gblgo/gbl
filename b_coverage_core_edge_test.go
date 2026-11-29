@@ -459,7 +459,7 @@ func TestCoreEdgeServeHTTPCommitsStagedStatusWhenHandlerSkipped(t *testing.T) {
 	e.register(methodGet, "/core-edge-abort", func() { handlerCalled = true })
 	e.use(func(c *Context) {
 		c.writer.WriteHeader(http.StatusAccepted)
-		c.Abort()
+		c.AbortWithStatusString(http.StatusConflict, "")
 	})
 	e.generateRoute()
 

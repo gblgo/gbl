@@ -6,6 +6,7 @@ package gbl
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -109,7 +110,11 @@ func injectedParameters(
 			if !plan.writerOK[i] {
 				return fmt.Errorf(injectParameterErrFormat, name, responseMismatch)
 			}
-			params[i] = reflect.ValueOf(c.writer)
+			writer := c.publicWriter
+			if writer == nil || (t != writerType && !reflect.TypeOf(writer).AssignableTo(t)) {
+				return fmt.Errorf(injectParameterErrFormat, name, responseMismatch)
+			}
+			params[i] = reflect.ValueOf(writer)
 			continue
 		case classSSE:
 			params[i] = reflect.ValueOf(c.sse)
@@ -143,19 +148,32 @@ func injectedParameters(
 			// A lone business parameter decodes the whole body; several split
 			// the JSON object by parameter name. Decode only after path precedence
 			// has failed for the first parameter that actually needs JSON.
-			if len(plan.businessIndexes) > 1 && jsonFields == nil {
-				jsonFields = acquireJSONFields(len(plan.jsonKeySet))
-				if err := decodeJSONFieldsInto(body, plan.jsonKeys, plan.jsonKeyTable, jsonFields.values); err != nil {
-					return err
+			var duplicateValues []json.RawMessage
+			if len(plan.businessIndexes) > 1 {
+				if jsonFields == nil {
+					jsonFields = acquireJSONFields(len(plan.jsonKeySet))
+					var err error
+					jsonFields.duplicates, err = decodeJSONFieldsIntoState(
+						body, plan.jsonKeys, plan.jsonKeyTable, jsonFields.values)
+					if err != nil {
+						return err
+					}
 				}
+				duplicateValues = jsonFields.duplicates[name]
 			}
 			raw := body
 			found := true
-			if len(plan.businessIndexes) > 1 {
+			if len(plan.businessIndexes) > 1 && len(duplicateValues) == 0 {
 				raw, found = jsonFields.values[name]
 			}
 			var v reflect.Value
-			if found {
+			if len(duplicateValues) > 0 {
+				var err error
+				v, err = decodeJSONSequence(t, duplicateValues, plan.jsonExact[i])
+				if err != nil {
+					return fmt.Errorf(jsonParameterErrFormat, name, err)
+				}
+			} else if found {
 				var decoded reflect.Value
 				var err error
 				if plan.jsonExact[i] {
