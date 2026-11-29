@@ -1,7 +1,7 @@
 # Grand Blue Lore
 
 <p align="center">
-  <a href="https://lutme.github.io/gblWeb/#/docs/introduction"><b>官方文档</b></a> ·
+  <a href="https://gblgo.pages.dev"><b>官方文档</b></a> ·
   <a href="README.md">English</a> ·
   <a href="README_zh-CN.md">简体中文</a>
 </p>
@@ -12,7 +12,7 @@
 </p>
 
 > **想深入了解？** 本 README 只提供快速概览。完整的中英文指南、边界规则和示例见
-> [官方文档](https://lutme.github.io/gblWeb/#/docs/introduction)。建议从
+> [官方文档](https://gblgo.pages.dev)。建议从
 > [快速上手](https://lutme.github.io/gblWeb/#/docs/getting-started) 开始，或查阅
 > [API 总览](https://lutme.github.io/gblWeb/#/docs/api-reference)。
 
