@@ -691,10 +691,13 @@ func TestSSEEdgeNilPanicUnderPanicNilMode(t *testing.T) {
 	if os.Getenv(childEnv) != "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSSEEdgeNilPanicUnderPanicNilMode$")
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSSEEdgeNilPanicUnderPanicNilMode$", "-test.v")
 		cmd.Env = append(os.Environ(), childEnv+"=1", "GODEBUG=panicnil=1")
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("SSE panic(nil) child failed: %v; output: %s", err, output)
+		} else if text := string(output); !strings.Contains(text, "--- PASS: TestSSEEdgeNilPanicUnderPanicNilMode") ||
+			!strings.Contains(text, "GBL_SUBPROCESS_OK:TestSSEEdgeNilPanicUnderPanicNilMode") {
+			t.Fatalf("SSE panic(nil) child did not complete: %s", text)
 		}
 		return
 	}
@@ -743,6 +746,7 @@ func TestSSEEdgeNilPanicUnderPanicNilMode(t *testing.T) {
 		writer.complete()
 		testWaitForLog(t, logger, "SSE complete callback panic")
 	})
+	fmt.Println("GBL_SUBPROCESS_OK:TestSSEEdgeNilPanicUnderPanicNilMode")
 }
 
 func TestSSEEdgeSendSerializationFailureThenRecovery(t *testing.T) {

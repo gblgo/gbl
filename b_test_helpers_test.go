@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -47,20 +46,6 @@ func writeSSEData(w http.ResponseWriter, data []byte) error {
 	frameSSEData(&buf, data)
 	_, err := w.Write(buf.Bytes())
 	return err
-}
-
-func splitPathInto(dst []string, path string) []string {
-	for {
-		for len(path) > 0 && path[0] == '/' {
-			path = path[1:]
-		}
-		if len(path) == 0 {
-			return dst
-		}
-		var segment string
-		segment, path, _ = strings.Cut(path, slash)
-		dst = append(dst, segment)
-	}
 }
 
 func buildDWARFIndex() map[string]dwarfParamNames {

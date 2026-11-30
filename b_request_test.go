@@ -686,14 +686,9 @@ func TestRequestURLEncodedBodyBufferOwnership(t *testing.T) {
 	if value != "alice" || nativeValue != "alice" {
 		t.Fatalf("retained values changed after release: selected=%q native=%q", value, nativeValue)
 	}
-
-	next := acquirePooledForm(1)
-	defer releasePooledForm(next)
-	if err := next.parse([]byte("name=bob"), newRequestKeySet([]string{"name"})); err != nil {
-		t.Fatalf("reuse pooled form: %v", err)
-	}
-	if value != "alice" || nativeValue != "alice" {
-		t.Fatalf("pool reuse corrupted retained values: selected=%q native=%q", value, nativeValue)
+	if len(form.values) != 0 || len(form.objects) != 0 || len(form.sets) != 0 ||
+		len(form.body) != 0 || form.bodyRetained {
+		t.Fatalf("released form retained binding state: %+v", form)
 	}
 }
 
