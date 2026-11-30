@@ -7,6 +7,7 @@ package gbl
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -27,6 +28,10 @@ func BenchmarkRouteMethodOf(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		routeTestMethodSink, routeTestMethodOKSink = methodOf("PATCH")
 	}
+	b.StopTimer()
+	if !routeTestMethodOKSink || routeTestMethodSink != methodPatch {
+		b.Fatalf("methodOf(PATCH) = (%v, %t), want (PATCH, true)", routeTestMethodSink, routeTestMethodOKSink)
+	}
 }
 
 func BenchmarkRouteDealPath(b *testing.B) {
@@ -37,6 +42,10 @@ func BenchmarkRouteDealPath(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		routeTestMetaSink, routeTestPathSink = e.dealPath(" //api///users//:id/ ")
+	}
+	b.StopTimer()
+	if routeTestPathSink != "/api/users/:id" || len(routeTestMetaSink) != 3 {
+		b.Fatalf("dealPath = (%q, %v), want normalized dynamic path", routeTestPathSink, routeTestMetaSink)
 	}
 }
 
@@ -50,6 +59,10 @@ func BenchmarkRouteStaticMatch(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		routeTestHandlerSink = e.matchNode(methodGet, "/api/users/me")
+	}
+	b.StopTimer()
+	if routeTestHandlerSink == nil {
+		b.Fatal("static route did not match")
 	}
 }
 
@@ -87,6 +100,10 @@ func BenchmarkRouteDynamicMatch(b *testing.B) {
 			releasePathSource(routeTestParamsSink)
 		}
 	}
+	b.StopTimer()
+	if routeTestRouteErrSink != nil || routeTestHandlerSink == nil || routeTestValueSink != "42" {
+		b.Fatalf("dynamic route = (%v, %v, %q), want handler and 42", routeTestHandlerSink, routeTestRouteErrSink, routeTestValueSink)
+	}
 }
 
 func BenchmarkRouteMixedStaticDynamicMatch(b *testing.B) {
@@ -118,5 +135,9 @@ func BenchmarkRouteNormalizeParamNames(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		routeTestNamesSink = normalizeParamNames(names, 4)
+	}
+	b.StopTimer()
+	if !slices.Equal(routeTestNamesSink, []string{"id", "", "count", ""}) {
+		b.Fatalf("normalizeParamNames = %v", routeTestNamesSink)
 	}
 }

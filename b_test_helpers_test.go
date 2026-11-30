@@ -52,10 +52,6 @@ func buildDWARFIndex() map[string]dwarfParamNames {
 	return buildDWARFIndexFor(nil)
 }
 
-func isGoTestBinary(testFlags bool, _ []string) bool {
-	return testFlags
-}
-
 func jsonNeedsExactFilter(data []byte, t reflect.Type) bool {
 	parser := jsonExactParser{data: data}
 	return parser.parse(t, nil)

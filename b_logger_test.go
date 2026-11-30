@@ -507,13 +507,20 @@ func TestLoggerFailureConcurrentPanicsWriteDiagnostic(t *testing.T) {
 		osExecutable = func() (string, error) { return filepath.Join(dir, "gbl.test"), nil }
 		SetLogger(&logTestPanicLogger{})
 		var wg sync.WaitGroup
+		var ready sync.WaitGroup
+		start := make(chan struct{})
+		ready.Add(64)
 		for range 64 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				ready.Done()
+				<-start
 				Info("concurrent boom")
 			}()
 		}
+		ready.Wait()
+		close(start)
 		wg.Wait()
 		os.Exit(2)
 	}
