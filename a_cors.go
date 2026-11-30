@@ -243,7 +243,7 @@ func (w *corsResponseWriter) ensurePolicy() {
 }
 
 func (w *corsResponseWriter) WriteHeader(code int) {
-	if code >= http.StatusOK {
+	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
 		w.ensurePolicy()
 	}
 	w.ResponseWriter.WriteHeader(code)

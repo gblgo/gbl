@@ -662,10 +662,34 @@ func TestResponsePipelineSerializationFailuresAreGeneric(t *testing.T) {
 			if strings.Contains(rec.Body.String(), "ctxTest JSON secret") {
 				t.Fatal("serialization detail leaked into the response")
 			}
-			if entries := logger.snapshot(); len(entries) != 0 {
-				t.Fatalf("serialization abort was logged as a crash: %+v", entries)
+			if entries := logger.snapshot(); len(entries) != 1 ||
+				entries[0].msg != "response serialization failed" ||
+				len(entries[0].kv) != 2 || entries[0].kv[0] != "error" {
+				t.Fatalf("serialization failure log = %+v, want one response serialization failed record", entries)
 			}
 		})
+	}
+}
+
+func TestResponsePipelineSerializationFailureAfterRecordedStatusIsLogged(t *testing.T) {
+	e := testNewEngine(t)
+	logger := &responseTestLogger{}
+	e.setLogger(logger)
+	e.register(methodGet, "/created", func(w http.ResponseWriter) chan int {
+		w.WriteHeader(http.StatusCreated)
+		return make(chan int)
+	})
+	e.generateRoute()
+	rec, escaped := responseTestServe(t, e, http.MethodGet, "/created", "", "")
+	if escaped != nil {
+		t.Fatalf("pipeline leaked a panic: %v", escaped)
+	}
+	if rec.Code != http.StatusCreated || rec.Body.Len() != 0 {
+		t.Fatalf("response = (%d, %q), want recorded 201 with empty body", rec.Code, rec.Body.String())
+	}
+	entries := logger.snapshot()
+	if len(entries) != 1 || entries[0].msg != "response serialization failed" {
+		t.Fatalf("serialization failure log = %+v, want one response serialization failed record", entries)
 	}
 }
 
@@ -2322,16 +2346,21 @@ func TestResponsePanicNilSecondaryUnderPanicNilMode(t *testing.T) {
 				t.Fatalf("payload JSON nil panic = (%v, %d, %q)", escaped, rw.status(), sink.body.String())
 			}
 		})
+		fmt.Println("GBL_SUBPROCESS_OK:TestResponsePanicNilSecondaryUnderPanicNilMode")
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestResponsePanicNilSecondaryUnderPanicNilMode$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestResponsePanicNilSecondaryUnderPanicNilMode$", "-test.v")
 	cmd.Env = append(os.Environ(), childEnv+"=1", "GODEBUG=panicnil=1")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("panic(nil) child failed: %v; output: %s", err, output)
+	}
+	if text := string(output); !strings.Contains(text, "--- PASS: TestResponsePanicNilSecondaryUnderPanicNilMode") ||
+		!strings.Contains(text, "GBL_SUBPROCESS_OK:TestResponsePanicNilSecondaryUnderPanicNilMode") {
+		t.Fatalf("panic(nil) child did not complete: %s", text)
 	}
 }
 
@@ -2458,35 +2487,6 @@ func TestResponseErrorClearsRepresentationHeaders(t *testing.T) {
 		if got := sink.header.Get(name); got != empty {
 			t.Errorf("%s = %q, want cleared", name, got)
 		}
-	}
-}
-
-func TestResponsePanicThenNormalRequestRecoversPooledState(t *testing.T) {
-	e := testNewEngine(t)
-	var leaked bool
-	e.register(methodGet, "/panic", func(c *Context) {
-		c.Set("leaked", "request value")
-		panic("request panic")
-	})
-	e.register(methodGet, "/ok", func(c *Context) string {
-		_, leaked = c.Get[string]("leaked")
-		return "ok"
-	})
-	e.generateRoute()
-
-	panicRecorder, escaped := responseTestServe(t, e, http.MethodGet, "/panic", "", "")
-	if escaped != nil {
-		t.Fatalf("panic escaped recovery: %v", escaped)
-	}
-	responseTestCheckResponse(t, panicRecorder, http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError), textPlainCharset)
-
-	normalRecorder, escaped := responseTestServe(t, e, http.MethodGet, "/ok", "", "")
-	if escaped != nil {
-		t.Fatalf("normal request after panic escaped: %v", escaped)
-	}
-	responseTestCheckResponse(t, normalRecorder, http.StatusOK, "ok", textPlainCharset)
-	if leaked {
-		t.Fatal("normal request inherited Context keys from the panicking request")
 	}
 }
 

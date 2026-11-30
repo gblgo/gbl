@@ -918,6 +918,34 @@ func TestCORSResponseWriterUnwrap(t *testing.T) {
 	}
 }
 
+func TestCORSResponseWriterAppliesPolicyTo101(t *testing.T) {
+	t.Run("denied origin strips forged policy", func(t *testing.T) {
+		sink := responseTestNewWriter()
+		sink.header.Set(accessControlAllowOrigin, asterisk)
+		writer := &corsResponseWriter{ResponseWriter: sink, clearPolicy: true}
+		writer.WriteHeader(http.StatusSwitchingProtocols)
+		if got := sink.header.Get(accessControlAllowOrigin); got != empty {
+			t.Fatalf("101 Allow-Origin = %q, want cleared", got)
+		}
+		if !writer.ensured || sink.finalStatus != http.StatusSwitchingProtocols {
+			t.Fatalf("101 policy state = (%t, %d), want ensured final 101", writer.ensured, sink.finalStatus)
+		}
+	})
+
+	t.Run("allowed origin keeps configured policy", func(t *testing.T) {
+		sink := responseTestNewWriter()
+		writer := &corsResponseWriter{
+			ResponseWriter: sink,
+			policySet:      true,
+			allowOrigin:    "https://app.example.test",
+		}
+		writer.WriteHeader(http.StatusSwitchingProtocols)
+		if got := sink.header.Get(accessControlAllowOrigin); got != "https://app.example.test" {
+			t.Fatalf("101 Allow-Origin = %q, want configured origin", got)
+		}
+	})
+}
+
 func TestCORSResponseWriterReset(t *testing.T) {
 	writer := &corsResponseWriter{
 		ResponseWriter:   httptest.NewRecorder(),

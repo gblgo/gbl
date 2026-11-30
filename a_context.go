@@ -643,6 +643,7 @@ func (c *Context) stageHandlerResult(result reflect.Value) {
 	if convertErr != nil {
 		releaseResponseBuffer(buf)
 		c.responseBuf = nil
+		c.logger.Error("response serialization failed", "error", convertErr)
 		// Serialization failures are server side: only the fixed text leaks.
 		abort(http.StatusInternalServerError, responseSerializationFailed)
 		return
