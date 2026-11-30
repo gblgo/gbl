@@ -53,10 +53,6 @@ type dwarfParamNames struct {
 // synthetic "~pN" names or no name at all. Those inputs become empty slots rather
 // than being dropped, so later names never shift left. The caller verifies that
 // the resulting input count exactly matches the reflected handler signature.
-func buildDWARFIndex() map[string]dwarfParamNames {
-	return buildDWARFIndexFor(nil)
-}
-
 // osExecutable and selfDWARFLoader isolate the system lookups so tests can
 // exercise unavailable executable, missing DWARF and loaded-data outcomes.
 var (

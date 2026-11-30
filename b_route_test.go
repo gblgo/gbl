@@ -345,21 +345,59 @@ func TestRouteMatchNormalizesRequestPaths(t *testing.T) {
 		})
 	}
 
-	matched, params := e.matchNode(methodGet, "//static//path/", nil)
-	if params != nil {
-		releasePathParams(params)
-	}
+	matched := e.matchNode(methodGet, "//static//path/")
 	if matched == nil {
 		t.Fatal("direct matchNode did not normalize a static path")
 	}
 
 	deep := "//" + strings.Repeat("a/", maxRoutePathSegments) + "a/"
-	matched, params = e.matchNode(methodGet, deep, nil)
-	if params != nil {
-		releasePathParams(params)
-	}
+	matched = e.matchNode(methodGet, deep)
 	if matched != nil {
 		t.Fatal("direct matchNode accepted an excessive non-normalized path")
+	}
+}
+
+func TestRouteDynamicBindingDoesNotMaterializePathMap(t *testing.T) {
+	e := routeTestNewEngine(t)
+	e.use(func(c *Context) {
+		if c.params != nil {
+			t.Fatal("path map was materialized before handler binding")
+		}
+		c.Next()
+		if c.params != nil {
+			t.Fatal("handler binding materialized the path map")
+		}
+	})
+	e.register(methodGet, "/users/:id", func(id int) int { return id })
+	e.generateRoute()
+	recorder := routeTestServe(e, http.MethodGet, "/users/42")
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "42" {
+		t.Fatalf("GET /users/42 = (%d, %q), want 200 42", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestRoutePathParamMaterializesAndReleasesMap(t *testing.T) {
+	e := routeTestNewEngine(t)
+	e.use(func(c *Context) {
+		if got := c.PathParam("id"); got != "42" {
+			t.Fatalf("PathParam(id) = %q, want 42", got)
+		}
+		if c.params == nil {
+			t.Fatal("PathParam did not materialize the path map")
+		}
+		c.Next()
+	})
+	e.register(methodGet, "/users/:id", func(id int) int { return id })
+	e.generateRoute()
+	recorder := routeTestServe(e, http.MethodGet, "/users/42")
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "42" {
+		t.Fatalf("GET /users/42 = (%d, %q), want 200 42", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestContextPathParamStaticRouteIsEmpty(t *testing.T) {
+	if got := (&Context{}).PathParam("id"); got != "" {
+		t.Fatalf("static PathParam = %q, want empty", got)
 	}
 }
 
@@ -515,6 +553,42 @@ func TestRouteAutomaticOptionsAndAllow(t *testing.T) {
 		t.Errorf("automatic OPTIONS body = %q, want empty", recorder.Body.String())
 	}
 	routeTestRequireAllow(t, recorder.Header().Get(allow), http.MethodGet, http.MethodHead, http.MethodPost, http.MethodOptions)
+}
+
+func TestRouteServerOptionsAsteriskBypassesRoutes(t *testing.T) {
+	e := routeTestNewEngine(t)
+	called := 0
+	e.register(methodOptions, "/*", func() string {
+		called++
+		return "literal"
+	})
+	e.register(methodOptions, "/:name", func(name string) string {
+		called++
+		return name
+	})
+	e.generateRoute()
+
+	request := httptest.NewRequest(http.MethodOptions, "*", nil)
+	recorder := httptest.NewRecorder()
+	e.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNoContent || recorder.Body.Len() != 0 {
+		t.Fatalf("OPTIONS * = (%d, %q), want 204 empty", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get(allow); got != "" {
+		t.Fatalf("OPTIONS * Allow = %q, want empty", got)
+	}
+	if request.URL.Path != asterisk {
+		t.Fatalf("OPTIONS * path = %q, want unchanged *", request.URL.Path)
+	}
+	if called != 0 {
+		t.Fatalf("OPTIONS * called %d route handlers", called)
+	}
+
+	recorder = routeTestServe(e, http.MethodOptions, "/*")
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "literal" || called != 1 {
+		t.Fatalf("OPTIONS /* = (%d, %q), calls=%d; want 200 literal and one call",
+			recorder.Code, recorder.Body.String(), called)
+	}
 }
 
 func TestRouteAutomaticOptionsCanBeOverridden(t *testing.T) {
@@ -892,10 +966,7 @@ func TestRouteDynamicMatchRejectsTooManySegments(t *testing.T) {
 	e.register(methodGet, "/root/:id", func() string { return "ok" })
 	e.generateRoute()
 	path := "/root" + strings.Repeat("/a", maxRoutePathSegments)
-	handler, params := e.matchNode(methodGet, path, nil)
-	if params != nil {
-		releasePathParams(params)
-	}
+	handler := e.matchNode(methodGet, path)
 	if handler != nil {
 		t.Fatalf("dynamic route matched path with %d segments", len(strings.Split(path, "/"))-1)
 	}

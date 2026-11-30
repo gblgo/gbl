@@ -59,7 +59,8 @@ type Context struct {
 	// handlers own the response by declaring an http.ResponseWriter parameter,
 	// and it must never be stored beyond the request.
 	writer responseWriter
-	// publicWriter is the capability-aware view injected into user handlers.
+	// publicWriter is the capability-aware view injected for plain
+	// http.ResponseWriter parameters.
 	publicWriter http.ResponseWriter
 	// runtime media type chosen after the handler result is serialized
 	contentType string
@@ -76,7 +77,9 @@ type Context struct {
 	queryLoaded bool
 	// cursor into handlers; abortIndex means "stopped"
 	index int
-	// params holds matched path parameters for this request
+	// pathValues holds matched dynamic segments in compiled parameter order.
+	pathValues *pathValueSource
+	// params is the lazy map materialized by PathParam.
 	params map[string]string
 	// rh is the immutable-matched route handler
 	rh *routeHandler
@@ -127,6 +130,7 @@ func (c *Context) clearReferences() {
 	c.query = nil
 	c.queryLoaded = false
 	c.index = 0
+	c.pathValues = nil
 	c.params = nil
 	c.rh = nil
 	c.keys = nil
@@ -145,7 +149,7 @@ func (c *Context) clearReferences() {
 // the merged chain with the endpoint appended, so the caller only runs Next.
 func newContext(w *pooledResponseWriter,
 	r *http.Request,
-	params map[string]string,
+	pathValues *pathValueSource,
 	rh *routeHandler,
 	method httpMethod,
 	logger Logger,
@@ -156,12 +160,12 @@ func newContext(w *pooledResponseWriter,
 	c.request = r
 	c.handlers = rh.handlers
 	c.index = -1
-	c.params = params
+	c.pathValues = pathValues
 	c.rh = rh
 	c.method = method
 	c.contentType = rh.contentType
 	c.logger = logger
-	if rh.plan.hasWriter {
+	if rh.plan.needsPublicWriter {
 		c.publicWriter = w.acquirePublicResponseWriter()
 	}
 	return c
@@ -258,6 +262,15 @@ func (c *Context) Size() int {
 // which has no automatic binding; a business handler should bind path parameters
 // by naming its arguments instead.
 func (c *Context) PathParam(name string) string {
+	if c.pathValues == nil || len(c.pathValues.params) == 0 {
+		return empty
+	}
+	if c.params == nil {
+		c.params = pathParamsPool.Get().(map[string]string)
+		for i, param := range c.pathValues.params {
+			c.params[param.name] = c.pathValues.values[i]
+		}
+	}
 	value, _ := lookupString(c.params, name)
 	return value
 }
@@ -438,7 +451,7 @@ func (c *Context) AbortWithStatusString(status int, body string) {
 	c.writer.WriteHeader(status)
 	c.writer.writeHeader()
 	if bodyAllowedForStatus(status) {
-		_, _ = c.writer.Write([]byte(body))
+		writeResponseBody(c.logger, c.writer, []byte(body))
 	}
 	c.terminateResponse(status)
 }
@@ -472,7 +485,7 @@ func (c *Context) AbortWithStatusJSON(status int, body any) {
 	c.writer.WriteHeader(status)
 	c.writer.writeHeader()
 	if bodyAllowedForStatus(status) {
-		_, _ = c.writer.Write(data)
+		writeResponseBody(c.logger, c.writer, data)
 	}
 	c.terminateResponse(status)
 }
@@ -608,33 +621,40 @@ func (c *Context) invokeHandler() {
 
 	out := rh.v.Call(in)
 	if len(out) > 0 {
-		// Retain the raw return; Result boxes it only if a middleware asks.
-		c.ret = out[0]
-		if c.writer.hijacked() || !bodyAllowedForStatus(c.writer.status()) {
-			c.writer.writeHeader()
-			c.handled = true
-			return
-		}
-		buf := responseBufferPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		c.responseBuf = buf
-		mediaType, convertErr := convertToBuffer(buf, out[0])
-		if convertErr != nil {
-			releaseResponseBuffer(buf)
-			c.responseBuf = nil
-			// Serialization failures are server side: only the fixed text leaks.
-			abort(http.StatusInternalServerError, responseSerializationFailed)
-			return
-		}
-		c.contentType = mediaType
-		// The startup type is provisional; an explicit handler or middleware value wins.
-		currentContentType := c.writer.Header().Get(contentType)
-		if !c.writer.flushed() && !c.writer.hijacked() &&
-			(currentContentType == empty || currentContentType == rh.contentType) {
-			c.writer.Header().Set(contentType, mediaType)
-		}
-		c.bytes = buf.Bytes()
+		c.stageHandlerResult(out[0])
+	} else {
+		c.handled = true
 	}
+}
+
+// stageHandlerResult serializes one return value for deferred response writeback.
+func (c *Context) stageHandlerResult(result reflect.Value) {
+	// Retain the raw return; Result boxes it only if a middleware asks.
+	c.ret = result
+	if c.writer.hijacked() || !bodyAllowedForStatus(c.writer.status()) {
+		c.writer.writeHeader()
+		c.handled = true
+		return
+	}
+	buf := responseBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	c.responseBuf = buf
+	mediaType, convertErr := convertToBuffer(buf, result)
+	if convertErr != nil {
+		releaseResponseBuffer(buf)
+		c.responseBuf = nil
+		// Serialization failures are server side: only the fixed text leaks.
+		abort(http.StatusInternalServerError, responseSerializationFailed)
+		return
+	}
+	c.contentType = mediaType
+	// The startup type is provisional; an explicit handler or middleware value wins.
+	currentContentType := c.writer.Header().Get(contentType)
+	if !c.writer.flushed() && !c.writer.hijacked() &&
+		(currentContentType == empty || currentContentType == c.rh.contentType) {
+		c.writer.Header().Set(contentType, mediaType)
+	}
+	c.bytes = buf.Bytes()
 	c.handled = true
 }
 

@@ -181,8 +181,8 @@ func bindTestInject(t *testing.T, fn any, names []string, src nameSources, body 
 	paramNames := normalizeParamNames(names, typ.NumIn())
 	plan.prepareKeys(paramNames)
 	c := &Context{
-		rh:     &routeHandler{plan: plan, paramNames: paramNames},
-		params: src.path,
+		rh:         &routeHandler{plan: plan, paramNames: paramNames},
+		pathValues: src.path,
 	}
 	paramsBuf, params := acquireParams(typ.NumIn())
 	defer releaseParams(paramsBuf, params)
@@ -532,7 +532,7 @@ func TestBindStructPointers(t *testing.T) {
 
 func TestBindPathPrecedence(t *testing.T) {
 	src := nameSources{
-		path: map[string]string{"id": "7", "name": "path-name"},
+		path: testPathValues(map[string]string{"id": "7", "name": "path-name"}),
 		form: url.Values{"id": {"9"}, "name": {"form-name"}},
 	}
 	values, err := bindTestInject(t, func(id int) {}, []string{"id"}, src, []byte(`{"id":11}`), true)
@@ -552,7 +552,7 @@ func TestBindPathPrecedence(t *testing.T) {
 	}
 
 	values, err = bindTestInject(t, func(payload *bindTestJSONStruct) {}, []string{"payload"}, nameSources{
-		path: map[string]string{"name": "pointer-path"},
+		path: testPathValues(map[string]string{"name": "pointer-path"}),
 		form: url.Values{"count": {"9"}},
 	}, nil, false)
 	if err != nil {
@@ -564,7 +564,7 @@ func TestBindPathPrecedence(t *testing.T) {
 	}
 
 	values, err = bindTestInject(t, func(payload bindTestJSONStruct) {}, []string{"payload"}, nameSources{
-		path: map[string]string{"payload": "path-value"},
+		path: testPathValues(map[string]string{"payload": "path-value"}),
 		form: url.Values{"name": {"form-name"}},
 	}, nil, false)
 	if err != nil {
@@ -575,7 +575,7 @@ func TestBindPathPrecedence(t *testing.T) {
 	}
 
 	_, err = bindTestInject(t, func(id int) {}, []string{"id"}, nameSources{
-		path: map[string]string{"id": "not-an-int"},
+		path: testPathValues(map[string]string{"id": "not-an-int"}),
 		form: url.Values{"id": {"9"}},
 	}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), `path parameter "id"`) {
@@ -586,14 +586,14 @@ func TestBindPathPrecedence(t *testing.T) {
 func TestBindJSONPathOverridesStructLeaves(t *testing.T) {
 	body := []byte(`{"name":"json","count":2,"nested":{"value":3}}`)
 	src := nameSources{
-		path: map[string]string{
+		path: testPathValues(map[string]string{
 			"payload":  "outer-is-ignored",
 			"promoted": "10",
 			"name":     "path-name",
 			"count":    "20",
 			"value":    "30",
 			"optional": "true",
-		},
+		}),
 		form: url.Values{"name": {"form-name"}, "count": {"99"}},
 	}
 	values, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"}, src, body, true)
@@ -612,9 +612,9 @@ func TestBindJSONPathOverridesStructLeaves(t *testing.T) {
 	}
 
 	values, err = bindTestInject(t, func(payload *bindTestJSONPathStruct, id int) {},
-		[]string{"payload", "id"}, nameSources{path: map[string]string{
+		[]string{"payload", "id"}, nameSources{path: testPathValues(map[string]string{
 			"payload": "ignored", "name": "pointer-path", "id": "7",
-		}}, []byte(`{"payload":null,"id":1}`), true)
+		})}, []byte(`{"payload":null,"id":1}`), true)
 	if err != nil {
 		t.Fatalf("inject nil JSON struct pointer with path override: %v", err)
 	}
@@ -640,7 +640,7 @@ func TestBindJSONPathOverrideErrorsAndUnrelatedPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"},
-				nameSources{path: tc.path}, []byte(`{"count":2,"tags":["ok"]}`), true)
+				nameSources{path: testPathValues(tc.path)}, []byte(`{"count":2,"tags":["ok"]}`), true)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("JSON path override error = %v, want %q", err, tc.want)
 			}
@@ -648,7 +648,7 @@ func TestBindJSONPathOverrideErrorsAndUnrelatedPaths(t *testing.T) {
 	}
 
 	values, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"},
-		nameSources{path: map[string]string{"payload": "ignored", "nested": "ignored", "name": "path-name"}},
+		nameSources{path: testPathValues(map[string]string{"payload": "ignored", "nested": "ignored", "name": "path-name"})},
 		[]byte(`{"name":"json"}`), true)
 	if err != nil {
 		t.Fatalf("inject JSON struct with unrelated paths: %v", err)

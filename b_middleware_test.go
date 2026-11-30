@@ -729,6 +729,28 @@ func TestCORSActualRequests(t *testing.T) {
 			t.Errorf("wildcard response unnecessarily varies on Origin: %q", rec.Header().Values(vary))
 		}
 	})
+
+	t.Run("wildcard whitespace is normalized", func(t *testing.T) {
+		config := mwTestCORSConfig()
+		config.AllowedOrigins = []string{" \t*\r\n"}
+		config.AllowCredentials = false
+		handler := mwTestCORSHandler(t, config)
+		rec := mwTestCORSRequest(handler, http.MethodGet, "https://any.example", nil)
+		if got := rec.Header().Get(accessControlAllowOrigin); got != asterisk {
+			t.Errorf("Allow-Origin = %q, want *", got)
+		}
+	})
+
+	t.Run("explicit origin whitespace is normalized", func(t *testing.T) {
+		config := mwTestCORSConfig()
+		config.AllowedOrigins = []string{" https://APP.example.test "}
+		handler := mwTestCORSHandler(t, config)
+		origin := "https://APP.example.test"
+		rec := mwTestCORSRequest(handler, http.MethodGet, origin, nil)
+		if got := rec.Header().Get(accessControlAllowOrigin); got != origin {
+			t.Errorf("Allow-Origin = %q, want echoed %q", got, origin)
+		}
+	})
 }
 
 func TestCORSRejectedRequestsStripApplicationPolicyHeaders(t *testing.T) {

@@ -53,17 +53,18 @@ func validMultipartBoundaryToken(boundary string) bool {
 
 // parseRequestParameters collects handler-bindable inputs for the request:
 // selected form values, uploaded files, the JSON body buffer and whether a JSON
-// body with actual content is present. queryKeys may be the startup-prepared set
-// from a bind plan or a plain slice for direct callers. Route handlers parse only
-// planned form keys into an independent pooledForm, while Request.Form/PostForm
+// body with actual content is present. Route handlers parse only planned form
+// keys into an independent pooledForm, while Request.Form/PostForm
 // retain the complete native view for application code. The JSON body buffer is
 // pooled; the caller must release it once binding is done.
 // The returned flag already folds
 // in the non-empty check, so a whitespace-only JSON body fails here and a body
 // that passes is never scanned again downstream.
 func parseRequestParameters(w http.ResponseWriter, r *http.Request,
-	method httpMethod, queryKeys any) (*pooledForm, filesMap, *bytes.Buffer, bool, error) {
-	keyCount, keySet, selective := requestKeySource(queryKeys)
+	method httpMethod, queryKeys requestKeySet) (*pooledForm, filesMap, *bytes.Buffer, bool, error) {
+	keyCount := len(queryKeys)
+	keySet := queryKeys
+	selective := queryKeys != nil
 
 	// GBL deliberately applies a strict parameter-source policy by HTTP method.
 	// GET, HEAD, DELETE and OPTIONS may read only URL path parameters (matched by

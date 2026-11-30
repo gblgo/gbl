@@ -43,6 +43,45 @@ type pathParam struct {
 	index int
 }
 
+// pathValueSource keeps dynamic values in segment order without building a map.
+type pathValueSource struct {
+	params []pathParam
+	values []string
+}
+
+// pathValuePool reuses bounded dynamic-parameter sources.
+var pathValuePool = sync.Pool{
+	New: func() any { return &pathValueSource{values: make([]string, 0, 8)} },
+}
+
+// maxPooledPathValues bounds retained dynamic-parameter storage.
+const maxPooledPathValues = 64
+
+func acquirePathSource(params []pathParam) *pathValueSource {
+	source := pathValuePool.Get().(*pathValueSource)
+	if cap(source.values) < len(params) {
+		source.values = make([]string, len(params))
+	} else {
+		source.values = source.values[:len(params)]
+		clear(source.values)
+	}
+	source.params = params
+	return source
+}
+
+func releasePathSource(source *pathValueSource) {
+	if source == nil {
+		return
+	}
+	clear(source.values)
+	source.params = nil
+	if cap(source.values) > maxPooledPathValues {
+		return
+	}
+	source.values = source.values[:0]
+	pathValuePool.Put(source)
+}
+
 // segmentMeta is one parsed segment of a registration path: its text, whether
 // it is a variable, and the parameter name to bind when it is.
 type segmentMeta struct {
@@ -263,23 +302,6 @@ func releasePathBytes(bufPool *[]byte, buffer []byte) {
 	pathBufPool.Put(bufPool)
 }
 
-// splitPathInto appends the non-empty "/"-separated segments of path to dst and
-// returns the grown slice, reusing dst backing array. Segments are substrings
-// sharing path storage, so unlike strings.Split this copies nothing.
-func splitPathInto(dst []string, path string) []string {
-	for {
-		for len(path) > 0 && path[0] == '/' {
-			path = path[1:]
-		}
-		if len(path) == 0 {
-			return dst
-		}
-		var segment string
-		segment, path, _ = strings.Cut(path, slash)
-		dst = append(dst, segment)
-	}
-}
-
 // splitPathIntoLimited stops before allocating a segment beyond the router's
 // maximum depth. The boolean reports whether the whole path fit.
 func splitPathIntoLimited(dst []string, path string) ([]string, bool) {
@@ -302,44 +324,41 @@ func splitPathIntoLimited(dst []string, path string) ([]string, bool) {
 // matchRequestNode preserves the exact-static fast path while ensuring every
 // path that reaches middleware has already been normalized. HEAD first matches
 // its own static and dynamic routes; only a complete HEAD miss falls back to GET.
-func (e *engine) matchRequestNode(method httpMethod, r *http.Request,
-	params map[string]string) (*routeHandler, map[string]string, error) {
+func (e *engine) matchRequestNode(method httpMethod, r *http.Request) (*routeHandler, *pathValueSource, error) {
 	if hasEncodedPathSlash(r.URL.RawPath) {
-		return nil, params, errRequestPathEncodedSlash
+		return nil, nil, errRequestPathEncodedSlash
 	}
 	path := r.URL.Path
 	if handler, ok := e.staticRoutes[method][path]; ok {
-		return handler, params, nil
+		return handler, nil, nil
 	}
 	if err := normalizeRequestPath(r); err != nil {
-		return nil, params, err
+		return nil, nil, err
 	}
-	handler, params := e.matchNode(method, r.URL.Path, params)
+	handler := e.matchNode(method, r.URL.Path)
 	if handler == nil && method == methodHead {
-		handler, params = e.matchNode(methodGet, r.URL.Path, params)
+		handler = e.matchNode(methodGet, r.URL.Path)
 	}
-	return handler, params, nil
+	if handler == nil || len(handler.pathParams) == 0 {
+		return handler, nil, nil
+	}
+	source := acquirePathSource(handler.pathParams)
+	fillPathValues(handler.pathParams, r.URL.Path, source.values)
+	return handler, source, nil
 }
 
-// matchNode finds the handler registered for method and path, filling params
-// with any bound path-variable values along the way. It returns nil when the
-// method has no tree yet or nothing under it matches. params may be nil; the
-// dynamic path acquires a pooled map only when needed, and the returned map is
-// caller-owned when non-nil.
+// matchNode finds the handler registered for method and path. It returns nil
+// when the method has no tree yet or nothing under it matches.
 //
 // Exact static routes keep the allocation-free map fast path. A non-normalized
 // request is normalized and rechecked against that map before the dynamic tree,
 // so repeated or trailing separators cannot let a variable route shadow a
 // static one.
-func (e *engine) matchNode(
-	method httpMethod,
-	path string,
-	params map[string]string,
-) (*routeHandler, map[string]string) {
+func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
 	// Fast path: try static route map first (O(1))
 	statics := e.staticRoutes[method]
 	if handler, ok := statics[path]; ok {
-		return handler, params
+		return handler
 	}
 
 	if len(statics) > 0 && !isNormalized(path) {
@@ -347,7 +366,7 @@ func (e *engine) matchNode(
 		segments, ok := splitPathIntoLimited((*segmentBuf)[:0], path)
 		if !ok {
 			releaseSegments(segmentBuf, segments)
-			return nil, params
+			return nil
 		}
 		pathBuf := pathBufPool.Get().(*[]byte)
 		normalized := normalizePathBytes((*pathBuf)[:0], segments)
@@ -355,30 +374,16 @@ func (e *engine) matchNode(
 		releasePathBytes(pathBuf, normalized)
 		releaseSegments(segmentBuf, segments)
 		if ok {
-			return handler, params
+			return handler
 		}
 	}
 
-	// Slow path: fall back to the segment trie for dynamic routes
+	// Slow path: fall back to the segment trie for dynamic routes.
 	root := e.roots[method]
 	if root == nil {
-		return nil, params
+		return nil
 	}
-
-	if params == nil {
-		params = pathParamsPool.Get().(map[string]string)
-	}
-	bufPool := segmentPool.Get().(*[]string)
-	segments, ok := splitPathIntoLimited((*bufPool)[:0], path)
-	if !ok {
-		releaseSegments(bufPool, segments)
-		return nil, params
-	}
-	handler := searchNode(root, segments, 0, params)
-
-	releaseSegments(bufPool, segments)
-
-	return handler, params
+	return searchNode(root, path, 0, 0)
 }
 
 // isNormalized reports whether the path already stores itself: no trailing
@@ -399,11 +404,9 @@ func isNormalized(path string) bool {
 // This runs on the 404/405 path only, so the extra tree walks are affordable.
 func (e *engine) allowFor(path string) []string {
 	reachable := make([]bool, methodCount)
-	scratch := make(map[string]string, 4)
 
 	for m := range methodCount {
-		clear(scratch)
-		if handler, _ := e.matchNode(m, path, scratch); handler != nil {
+		if e.matchNode(m, path) != nil {
 			reachable[m] = true
 		}
 	}
@@ -437,31 +440,62 @@ func (e *engine) allowFor(path string) []string {
 // Parameters are bound only after a terminal handler is found, using that
 // handler route-specific names; failed branches therefore leave no stray keys
 // and shared wildcard nodes need no backtracking cleanup.
-func searchNode(root *routeNode, segments []string, index int,
-	params map[string]string) *routeHandler {
-	if root == nil {
+func searchNode(root *routeNode, path string, offset, segmentIndex int) *routeHandler {
+	if root == nil || segmentIndex > maxRoutePathSegments {
 		return nil
 	}
-	if index == len(segments) {
+	segment, next, ok := nextPathSegment(path, offset)
+	if !ok {
 		if !root.exist {
 			return nil
 		}
-		for _, param := range root.handler.pathParams {
-			params[param.name] = segments[param.index]
-		}
 		return root.handler
 	}
-
-	segment := segments[index]
+	if segmentIndex == maxRoutePathSegments {
+		return nil
+	}
 	if staticNode := root.staticNode[segment]; staticNode != nil {
-		if handler := searchNode(staticNode, segments, index+1, params); handler != nil {
+		if handler := searchNode(staticNode, path, next, segmentIndex+1); handler != nil {
 			return handler
 		}
 	}
 	if root.varNode != nil {
-		if handler := searchNode(root.varNode, segments, index+1, params); handler != nil {
+		if handler := searchNode(root.varNode, path, next, segmentIndex+1); handler != nil {
 			return handler
 		}
 	}
 	return nil
+}
+
+// nextPathSegment returns the next non-empty segment without allocating a slice.
+func nextPathSegment(path string, offset int) (string, int, bool) {
+	for offset < len(path) && path[offset] == '/' {
+		offset++
+	}
+	if offset >= len(path) {
+		return empty, len(path), false
+	}
+	end := strings.IndexByte(path[offset:], '/')
+	if end < 0 {
+		return path[offset:], len(path), true
+	}
+	end += offset
+	return path[offset:end], end + 1, true
+}
+
+// fillPathValues copies dynamic segments into the handler's compiled parameter order.
+func fillPathValues(params []pathParam, path string, values []string) {
+	paramIndex, segmentIndex, offset := 0, 0, 0
+	for paramIndex < len(params) {
+		segment, next, ok := nextPathSegment(path, offset)
+		if !ok {
+			return
+		}
+		if segmentIndex == params[paramIndex].index {
+			values[paramIndex] = segment
+			paramIndex++
+		}
+		segmentIndex++
+		offset = next
+	}
 }

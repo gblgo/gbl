@@ -243,7 +243,8 @@ func (l *rrEdgeLogger) snapshot() []rrEdgeLogEntry {
 
 func rrEdgeParse(t *testing.T, r *http.Request, keys any) (url.Values, filesMap, *bytes.Buffer, bool, error) {
 	t.Helper()
-	form, files, body, jsonMedia, err := parseRequestParameters(rrEdgeNewWriter(), r, methodPost, keys)
+	_, keySet, _ := requestKeySource(keys)
+	form, files, body, jsonMedia, err := parseRequestParameters(rrEdgeNewWriter(), r, methodPost, keySet)
 	parsedMultipart := r.MultipartForm
 	t.Cleanup(func() {
 		if form != nil {
@@ -423,6 +424,8 @@ func TestRequestResponseEdgeQueryAndKeySources(t *testing.T) {
 		{name: "malformed key", query: "%zz=bad&name=ok", keys: keys, want: url.Values{"name": {"ok"}}},
 		{name: "malformed value", query: "name=%zz&tag=ok", keys: keys, want: url.Values{"tag": {"ok"}}},
 		{name: "unselected key", query: "other=x&name=ok", keys: keys, want: url.Values{"name": {"ok"}}},
+		{name: "unselected malformed value", query: "other=%zz&name=ok", keys: keys, want: url.Values{"name": {"ok"}}},
+		{name: "escaped key", query: "na%6de=ok&name=second", keys: keys, want: url.Values{"name": {"ok", "second"}}},
 		{name: "decoding", query: "name=a+b&name=c%20d", keys: keys, want: url.Values{"name": {"a b", "c d"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -431,6 +434,11 @@ func TestRequestResponseEdgeQueryAndKeySources(t *testing.T) {
 				t.Fatalf("queryValuesForSet = %#v, want %#v", got, tc.want)
 			}
 		})
+	}
+
+	iterator := queryIterator{raw: "&&name=ok"}
+	if key, value, ok := iterator.nextDecoded(); !ok || key != "name" || value != "ok" {
+		t.Fatalf("nextDecoded with empty parts = (%q, %q, %t), want name ok true", key, value, ok)
 	}
 
 	count, set, selected := requestKeySource(keys)
@@ -1357,7 +1365,7 @@ func TestRequestResponseEdgeFormBindingDepthAndRecursion(t *testing.T) {
 	for range maxTypePointerDepth + 1 {
 		deep = reflect.PointerTo(deep)
 	}
-	src := &nameSources{path: map[string]string{"value": "1"}}
+	src := &nameSources{path: testPathValues(map[string]string{"value": "1"})}
 	if _, err := bindFormParameter(deep, "value", src); err == nil || !strings.Contains(err.Error(), "recursive pointer type") {
 		t.Fatalf("deep pointer bind error = %v", err)
 	}
@@ -1392,7 +1400,7 @@ func TestRequestResponseEdgeFormBindingDepthAndRecursion(t *testing.T) {
 	if _, err := bindStructFieldsState(reflect.TypeFor[rrEdgeCountForm](), structFieldsOf(reflect.TypeFor[rrEdgeCountForm]()), &nameSources{}, &full); err == nil {
 		t.Fatal("over-nested struct binding succeeded")
 	}
-	if _, err := bindStruct(reflect.TypeFor[rrEdgeCountForm](), &nameSources{path: map[string]string{"count": "bad"}}); err == nil || !strings.Contains(err.Error(), `path field "count"`) {
+	if _, err := bindStruct(reflect.TypeFor[rrEdgeCountForm](), &nameSources{path: testPathValues(map[string]string{"count": "bad"})}); err == nil || !strings.Contains(err.Error(), `path field "count"`) {
 		t.Fatalf("path field error = %v", err)
 	}
 	if _, err := bindStruct(reflect.TypeFor[rrEdgeCountForm](), &nameSources{form: url.Values{"count": {"bad"}}}); err == nil || !strings.Contains(err.Error(), `field "count"`) {
@@ -1415,7 +1423,7 @@ func TestRequestResponseEdgeParamNamesAndSourcePresence(t *testing.T) {
 		src  nameSources
 		want bool
 	}{
-		{name: "path", src: nameSources{path: map[string]string{"key": ""}}, want: true},
+		{name: "path", src: nameSources{path: testPathValues(map[string]string{"key": ""})}, want: true},
 		{name: "form", src: nameSources{form: url.Values{"key": nil}}, want: true},
 		{name: "files", src: nameSources{files: filesMap{"key": nil}}, want: true},
 		{name: "missing", src: nameSources{}},

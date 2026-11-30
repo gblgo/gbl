@@ -200,6 +200,23 @@ func (rw *pooledResponseWriter) WriteString(data string) (int, error) {
 	return n, err
 }
 
+// writeResponseBody records sink failures because a committed response cannot be replaced.
+func writeResponseBody(logger Logger, rw responseWriter, body []byte) {
+	n, err := rw.Write(body)
+	if err == nil && n == len(body) {
+		return
+	}
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	logger.Error("response write failed",
+		"status", rw.status(),
+		"written", n,
+		"total", len(body),
+		"error", err,
+	)
+}
+
 // status reports the response code as it stands or was sent: the recorded one
 // once WriteHeader has run, otherwise net/http implicit 200 default.
 func (rw *pooledResponseWriter) status() int {

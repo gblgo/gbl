@@ -305,7 +305,10 @@ func appendLogFieldString(b *strings.Builder, value string) {
 // is called the default engine logs through the console helper described above:
 // that console logger is a development aid, and integrating a real logging
 // component simply means plugging its adapter in here. SetLogger must complete
-// during serial initialization before concurrent logging starts.
+// during serial initialization before concurrent logging starts. Logger methods
+// may be called concurrently by request goroutines, SSE heartbeat and callback
+// goroutines, and package-level logging calls. The implementation must be safe for
+// concurrent use; SetLogger does not serialize calls to the underlying logger.
 func SetLogger(l Logger) { defaultEngine.setLogger(l) }
 
 // Info logs at info level through the Logger installed on the default engine.

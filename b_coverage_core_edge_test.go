@@ -5,7 +5,6 @@
 package gbl
 
 import (
-	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -242,19 +241,6 @@ func TestBindPlanMissingFileName(t *testing.T) {
 }
 
 func TestCoreEdgeInjectedParametersSpecialAndDefensiveBranches(t *testing.T) {
-	t.Run("writer mismatch", func(t *testing.T) {
-		plan := bindPlan{
-			types:    []reflect.Type{writerType},
-			classes:  []paramClass{classWriter},
-			writerOK: []bool{false},
-		}
-		c := &Context{rh: &routeHandler{plan: plan, paramNames: []string{"writer"}}}
-		err := injectedParameters(c, nil, nil, nil, false, make([]reflect.Value, 1))
-		if !errors.Is(err, responseMismatch) {
-			t.Fatalf("injectedParameters() error = %v, want responseMismatch", err)
-		}
-	})
-
 	t.Run("SSE", func(t *testing.T) {
 		stream := &sseWriter{}
 		plan := bindPlan{
@@ -443,14 +429,31 @@ func TestCoreEdgeReleaseSegmentsOverCapacity(t *testing.T) {
 }
 
 func TestCoreEdgeSearchNodeNilAndNonTerminal(t *testing.T) {
-	if got := searchNode(nil, nil, 0, nil); got != nil {
+	if got := searchNode(nil, "", 0, 0); got != nil {
 		t.Fatalf("searchNode(nil) = %v, want nil", got)
 	}
 	root := newNode()
 	root.handler = &routeHandler{}
-	if got := searchNode(root, nil, 0, map[string]string{}); got != nil {
+	if got := searchNode(root, "", 0, 0); got != nil {
 		t.Fatalf("searchNode(non-terminal) = %v, want nil", got)
 	}
+	if got := searchNode(root, "/a", 0, maxRoutePathSegments); got != nil {
+		t.Fatalf("searchNode(excessive depth) = %v, want nil", got)
+	}
+}
+
+func TestCoreEdgePathValuePoolAndFillBoundaries(t *testing.T) {
+	releasePathSource(nil)
+	source := acquirePathSource(make([]pathParam, maxPooledPathValues+1))
+	if len(source.values) != maxPooledPathValues+1 {
+		t.Fatalf("acquired path values length = %d, want %d", len(source.values), maxPooledPathValues+1)
+	}
+	source.values[0] = "retained"
+	releasePathSource(source)
+	if source.values[0] != "" {
+		t.Fatal("released path values retained request data")
+	}
+	fillPathValues([]pathParam{{name: "id", index: 2}}, "/a/b", []string{""})
 }
 
 func TestCoreEdgeServeHTTPCommitsStagedStatusWhenHandlerSkipped(t *testing.T) {

@@ -81,7 +81,12 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		// not a routing failure and 405 would be the wrong answer.
 		abort(http.StatusNotImplemented, http.StatusText(http.StatusNotImplemented))
 	}
-	rh, pathParams, err := e.matchRequestNode(method, r, nil)
+	if method == methodOptions && r.RequestURI == asterisk {
+		rw.WriteHeader(http.StatusNoContent)
+		rw.writeHeader()
+		return
+	}
+	rh, pathValues, err := e.matchRequestNode(method, r)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errRequestPathTooManySegments) {
@@ -90,8 +95,8 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		abort(status, http.StatusText(status))
 	}
 
-	if pathParams != nil {
-		defer releasePathParams(pathParams)
+	if pathValues != nil {
+		defer releasePathSource(pathValues)
 	}
 
 	if rh == nil {
@@ -112,8 +117,13 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		}
 	}
 
-	c := newContext(rw, r, pathParams, rh, method, logger)
+	c := newContext(rw, r, pathValues, rh, method, logger)
 	defer c.recycle()
+	defer func() {
+		if c.params != nil {
+			releasePathParams(c.params)
+		}
+	}()
 
 	// Concrete return-value handlers expose a provisional media type before
 	// middleware or the handler can flush. Interface returns stay unset because
@@ -151,7 +161,7 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 			if !rw.headed() {
 				rw.WriteHeader(http.StatusOK)
 			}
-			_, _ = rw.Write(c.bytes)
+			writeResponseBody(logger, rw, c.bytes)
 		}
 	}
 	if !rw.hijacked() {

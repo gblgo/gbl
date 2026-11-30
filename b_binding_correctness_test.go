@@ -257,6 +257,29 @@ type CorrectnessJSONItem struct {
 	Value int `json:"value"`
 }
 
+type correctnessFlatExact struct {
+	ID     int     `json:"id"`
+	Name   string  `json:"name"`
+	Active bool    `json:"active"`
+	Score  float64 `json:"score"`
+	Count  uint16  `json:"count"`
+}
+
+type correctnessFlatStringTag struct {
+	Value int `json:"value,string"`
+}
+
+type correctnessFlatText string
+
+func (v *correctnessFlatText) UnmarshalText(data []byte) error {
+	*v = correctnessFlatText(data)
+	return nil
+}
+
+type correctnessFlatTextUnmarshal struct {
+	Value correctnessFlatText `json:"value"`
+}
+
 // CorrectnessJSONCustom owns its case-sensitive JSON representation.
 type CorrectnessJSONCustom struct {
 	Seen map[string]json.RawMessage
@@ -435,6 +458,97 @@ func TestJSONWalkersRejectOtherShapes(t *testing.T) {
 
 // TestJSONExactParserScalarsAndShapeMismatch checks raw-value retention and the
 // parser offset after scalars, mismatched containers and trailing whitespace.
+func TestFlatExactJSONDecoderMatchesSlowPath(t *testing.T) {
+	typ := reflect.TypeFor[correctnessFlatExact]()
+	plan := flatExactPlanOf(typ)
+	if !plan.ok {
+		t.Fatal("flat scalar struct did not get a fast plan")
+	}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		fastOK  bool
+		wantErr bool
+	}{
+		{name: "exact", body: ` {"id":7,"name":"alice","active":true,"score":1.5,"count":9} `, fastOK: true},
+		{name: "empty object", body: `{}`, fastOK: true},
+		{name: "false bool", body: `{"id":7,"name":"alice","active":false,"score":1.5,"count":9}`, fastOK: true},
+		{name: "unknown wrong case", body: `{"ID":99,"id":7,"Name":"ignored","name":"alice","active":true,"score":1.5,"count":9}`, fastOK: true},
+		{name: "unknown nested value", body: `{"other":{"a":[1,true,null]},"id":7,"name":"alice","active":true,"score":1.5,"count":9}`, fastOK: true},
+		{name: "escaped key", body: `{"\u0069d":7,"name":"alice","active":true,"score":1.5,"count":9}`, fastOK: true},
+		{name: "null scalar", body: `{"id":null,"name":"alice","active":true,"score":1.5,"count":9}`, fastOK: true},
+		{name: "duplicate exact key", body: `{"id":1,"id":2,"name":"alice","active":true,"score":1.5,"count":9}`},
+		{name: "type error before valid duplicate", body: `{"id":"bad","id":2,"name":"alice","active":true,"score":1.5,"count":9}`, wantErr: true},
+		{name: "string type mismatch", body: `{"id":7,"name":1,"active":true,"score":1.5,"count":9}`, wantErr: true},
+		{name: "bool type mismatch", body: `{"id":7,"name":"alice","active":"yes","score":1.5,"count":9}`, wantErr: true},
+		{name: "int invalid number", body: `{"id":x,"name":"alice","active":true,"score":1.5,"count":9}`, wantErr: true},
+		{name: "int overflow", body: `{"id":999999999999999999999999,"name":"alice","active":true,"score":1.5,"count":9}`, wantErr: true},
+		{name: "uint invalid number", body: `{"id":7,"name":"alice","active":true,"score":1.5,"count":x}`, wantErr: true},
+		{name: "uint overflow", body: `{"id":7,"name":"alice","active":true,"score":1.5,"count":70000}`, wantErr: true},
+		{name: "float invalid number", body: `{"id":7,"name":"alice","active":true,"score":x,"count":9}`, wantErr: true},
+		{name: "float overflow", body: `{"id":7,"name":"alice","active":true,"score":1e9999,"count":9}`, wantErr: true},
+		{name: "missing colon", body: `{"id" 1}`, wantErr: true},
+		{name: "invalid delimiter", body: `{"id":1 "name":"alice"}`, wantErr: true},
+		{name: "truncated object", body: `{"id":1`, wantErr: true},
+		{name: "trailing data", body: `{}x`, wantErr: true},
+		{name: "invalid UTF-8 key", body: "{\"\xff\":1}"},
+		{name: "invalid JSON", body: `{"id":`, wantErr: true},
+		{name: "shape mismatch", body: `[]`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.body)
+			_, fastOK := decodeFlatJSONExact(plan, data)
+			if fastOK != tc.fastOK {
+				t.Fatalf("fast decoder success = %t, want %t", fastOK, tc.fastOK)
+			}
+			got, gotErr := decodeJSONExactStruct(typ, data)
+			filtered := filterJSONExactForType(typ, data)
+			want := reflect.New(typ)
+			wantErr := json.Unmarshal(filtered, want.Interface())
+			if (gotErr != nil) != tc.wantErr || (wantErr != nil) != tc.wantErr {
+				t.Fatalf("errors = (%v, %v), want error = %t", gotErr, wantErr, tc.wantErr)
+			}
+			if gotErr != nil {
+				if gotErr.Error() != wantErr.Error() {
+					t.Fatalf("error = %v, want %v", gotErr, wantErr)
+				}
+				return
+			}
+			if !reflect.DeepEqual(got.Interface(), want.Elem().Interface()) {
+				t.Fatalf("value = %#v, want %#v", got.Interface(), want.Elem().Interface())
+			}
+		})
+	}
+
+	depthParser := jsonExactParser{data: []byte("{}"), depth: maxJSONNestingDepth}
+	if depthParser.decodeFlatObject(plan, reflect.New(typ).Elem()) {
+		t.Fatal("flat decoder accepted excessive nesting")
+	}
+	if (&jsonExactParser{data: []byte("[1]")}).decodeFlatScalar(reflect.TypeFor[[]int](), reflect.Value{}) {
+		t.Fatal("flat scalar decoder accepted an unsupported kind")
+	}
+
+	for _, unsupported := range []reflect.Type{
+		reflect.TypeFor[correctnessFlatStringTag](),
+		reflect.TypeFor[correctnessFlatTextUnmarshal](),
+		reflect.TypeFor[CorrectnessJSONCustom](),
+		reflect.TypeFor[struct {
+			Value json.Number `json:"value"`
+		}](),
+		reflect.StructOf([]reflect.StructField{
+			{Name: "First", Type: reflect.TypeFor[string](), Tag: `json:"value"`},
+			{Name: "Second", Type: reflect.TypeFor[string](), Tag: `json:"value"`},
+		}),
+		reflect.TypeFor[struct {
+			Nested CorrectnessJSONItem `json:"nested"`
+		}](),
+	} {
+		if flatExactPlanOf(unsupported).ok {
+			t.Fatalf("unsupported type %v got a flat fast plan", unsupported)
+		}
+	}
+}
+
 func TestJSONExactParserScalarsAndShapeMismatch(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -552,7 +666,7 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 	intType := reflect.TypeFor[int]()
 	itemType := reflect.TypeFor[CorrectnessJSONItem]()
 	dummyFields := []structField{{index: []int{0}, name: "value", typ: intType}}
-	path := nameSources{path: map[string]string{"value": "8"}}
+	path := nameSources{path: testPathValues(map[string]string{"value": "8"})}
 
 	if err := applyJSONPathOverrides(itemType, reflect.New(itemType).Elem(), nil, &path); err != nil {
 		t.Fatalf("empty field list: %v", err)
@@ -569,7 +683,7 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 	}
 	customType := reflect.TypeFor[CorrectnessJSONCustom]()
 	if err := applyJSONPathOverrides(customType, reflect.New(customType).Elem(),
-		structFieldsOf(customType), &nameSources{path: map[string]string{"seen": "x"}}); err != nil {
+		structFieldsOf(customType), &nameSources{path: testPathValues(map[string]string{"seen": "x"})}); err != nil {
 		t.Fatalf("custom-decoder target: %v", err)
 	}
 	if _, err := jsonPathStructValue(reflect.ValueOf(1)); err == nil {
@@ -582,7 +696,7 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 		t.Fatal("mismatched root path value succeeded")
 	}
 	if err := applyJSONPathOverrides(itemType, reflect.New(itemType).Elem(), structFieldsOf(itemType),
-		&nameSources{path: map[string]string{"missing": "x"}}); err != nil {
+		&nameSources{path: testPathValues(map[string]string{"missing": "x"})}); err != nil {
 		t.Fatalf("unmatched root path: %v", err)
 	}
 	deepType := itemType
@@ -597,7 +711,7 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 		recursiveType := reflect.TypeFor[CorrectnessRecursiveNode]()
 		state := &formBindState{}
 		matched, err := jsonPathTargetsStruct(recursiveType, structFieldsOf(recursiveType),
-			&nameSources{path: map[string]string{"missing": "x"}}, state)
+			&nameSources{path: testPathValues(map[string]string{"missing": "x"})}, state)
 		if err != nil || matched {
 			t.Fatalf("recursive target probe = (%t, %v), want (false, nil)", matched, err)
 		}
@@ -623,13 +737,13 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 	t.Run("target skips custom and endless fields", func(t *testing.T) {
 		customHolderType := reflect.TypeFor[correctnessJSONPathCustomAndValue]()
 		matched, err := jsonPathTargetsStruct(customHolderType, structFieldsOf(customHolderType),
-			&nameSources{path: map[string]string{"seen": "x"}}, &formBindState{})
+			&nameSources{path: testPathValues(map[string]string{"seen": "x"})}, &formBindState{})
 		if err != nil || matched {
 			t.Fatalf("custom target probe = (%t, %v), want (false, nil)", matched, err)
 		}
 		endlessHolderType := reflect.TypeFor[correctnessJSONPathEndlessHolder]()
 		matched, err = jsonPathTargetsStruct(endlessHolderType, structFieldsOf(endlessHolderType),
-			&nameSources{path: map[string]string{"endless": "x"}}, &formBindState{})
+			&nameSources{path: testPathValues(map[string]string{"endless": "x"})}, &formBindState{})
 		if err != nil || matched {
 			t.Fatalf("endless-field target probe = (%t, %v), want (false, nil)", matched, err)
 		}
@@ -646,7 +760,7 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 		}
 		endlessHolderType := reflect.TypeFor[correctnessJSONPathEndlessHolder]()
 		if err := applyJSONPathFields(reflect.New(endlessHolderType).Elem(),
-			structFieldsOf(endlessHolderType), &nameSources{path: map[string]string{"endless": "x"}}, &formBindState{}); err != nil {
+			structFieldsOf(endlessHolderType), &nameSources{path: testPathValues(map[string]string{"endless": "x"})}, &formBindState{}); err != nil {
 			t.Fatalf("apply endless-field path: %v", err)
 		}
 	})
@@ -694,7 +808,7 @@ func TestJSONPathOverrideHelperBranches(t *testing.T) {
 		deepType := reflect.TypeFor[correctnessJSONPathDeepHolder]()
 		deepValue := reflect.New(deepType).Elem()
 		deepValue.Field(0).Set(reflect.New(itemType))
-		badLeaf := &nameSources{path: map[string]string{"value": "bad"}}
+		badLeaf := &nameSources{path: testPathValues(map[string]string{"value": "bad"})}
 		if err := applyJSONPathFields(deepValue, structFieldsOf(deepType), badLeaf, &formBindState{}); err == nil {
 			t.Fatal("nested path conversion error was not propagated")
 		}
@@ -861,7 +975,7 @@ func TestNestedStructPathNameBindsLeafFormValue(t *testing.T) {
 		Nested nested
 	}
 	src := &nameSources{
-		path: map[string]string{"nested": "container-name"},
+		path: testPathValues(map[string]string{"nested": "container-name"}),
 		form: url.Values{"value": {"leaf-value"}},
 	}
 	typ := reflect.TypeFor[root]()
@@ -1091,7 +1205,7 @@ func TestBuildBindPlanCachesStructValidation(t *testing.T) {
 		{name: "invalid", typ: correctnessBindDuplicateType(), wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			structBindNameCache.Delete(tt.typ)
+			structBindCache.Delete(tt.typ)
 			fnType := reflect.FuncOf([]reflect.Type{tt.typ}, nil, false)
 			_, firstErr := buildBindPlan(fnType)
 			_, secondErr := buildBindPlan(fnType)
@@ -1101,11 +1215,11 @@ func TestBuildBindPlanCachesStructValidation(t *testing.T) {
 			if firstErr != secondErr {
 				t.Fatalf("validation was not reused: first %v, second %v", firstErr, secondErr)
 			}
-			cached, ok := structBindNameCache.Load(tt.typ)
+			cached, ok := structBindCache.Load(tt.typ)
 			if !ok {
 				t.Fatal("validation result was not cached")
 			}
-			if got := cached.(structBindValidation).err; got != firstErr {
+			if got := cached.(structBindPlan).err; got != firstErr {
 				t.Fatalf("cached error = %v, want %v", got, firstErr)
 			}
 		})
@@ -1289,7 +1403,7 @@ func TestRecursivePointerAllocatesForLeafSources(t *testing.T) {
 	}{
 		{name: "form leaf", src: nameSources{form: url.Values{"value": {"7"}}}, want: 7},
 		{name: "zero leaf is still present", src: nameSources{form: url.Values{"value": {"0"}}}},
-		{name: "path leaf", src: nameSources{path: map[string]string{"value": "8"}}, want: 8},
+		{name: "path leaf", src: nameSources{path: testPathValues(map[string]string{"value": "8"})}, want: 8},
 		{name: "no leaf", wantNil: true},
 		{name: "recursive edge is not a leaf", src: nameSources{form: url.Values{"next": {"present"}}}, wantNil: true},
 		{name: "cycle is stopped", src: nameSources{form: url.Values{"value": {"9"}, "next": {"present"}}}, want: 9},

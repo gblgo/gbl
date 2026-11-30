@@ -451,7 +451,7 @@ func TestContextPathParamAndLookupString(t *testing.T) {
 	if got, ok := lookupString(values, "missing"); ok || got != "" {
 		t.Fatalf("lookupString missing = %q, %v", got, ok)
 	}
-	c := &Context{params: values}
+	c := &Context{pathValues: testPathValues(values)}
 	if got := c.PathParam("id"); got != "42" {
 		t.Fatalf("PathParam = %q, want 42", got)
 	}

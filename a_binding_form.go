@@ -22,8 +22,8 @@ import (
 // field names are pre-lowercased at registration so clients can send lowercase
 // keys without tags; the request data itself is never transformed.
 type nameSources struct {
-	// path holds matched path parameters
-	path map[string]string
+	// path holds matched path parameters in compiled order.
+	path *pathValueSource
 	// form holds query and body form values
 	form url.Values
 	// files holds multipart file headers by field name
@@ -32,8 +32,15 @@ type nameSources struct {
 
 // pathGet looks up an exact path-parameter name.
 func (s *nameSources) pathGet(name string) (string, bool) {
-	v, ok := s.path[name]
-	return v, ok
+	if s.path == nil {
+		return empty, false
+	}
+	for i, param := range s.path.params {
+		if param.name == name {
+			return s.path.values[i], true
+		}
+	}
+	return empty, false
 }
 
 // formGet looks up an exact query or form key.
@@ -46,7 +53,7 @@ func (s *nameSources) formGet(name string) ([]string, bool) {
 // pointer allocation probes individual leaf fields rather than inferring data
 // from the outer struct parameter name.
 func (s *nameSources) has(name string) bool {
-	if _, ok := s.path[name]; ok {
+	if _, ok := s.pathGet(name); ok {
 		return true
 	}
 	if _, ok := s.form[name]; ok {
@@ -346,14 +353,6 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 		return nil
 	}
 	return setTextValue(dst, values)
-}
-
-// bindStruct fills an exported-field struct from form and path values, matching
-// each field's exact bind name (JSON tag, or the field name with its first letter
-// lowercased). The field list is cached per type, so nested structs cost no
-// per-request reflection introspection either.
-func bindStruct(t reflect.Type, src *nameSources) (reflect.Value, error) {
-	return bindStructFields(t, structFieldsOf(t), src)
 }
 
 // bindStructFields populates a fresh struct of type t from a precomputed field

@@ -22,21 +22,25 @@ type bindFieldCandidate struct {
 	name string
 	// path identifies the field from the validated struct root.
 	path string
+	// index is the reflected field path from the root struct.
+	index []int
+	// typ is the field type used by request-time binding.
+	typ reflect.Type
 	// depth counts field and anonymous-embedding edges from that root.
 	depth int
 	// tagged records whether an explicit JSON name supplied the bind key.
 	tagged bool
 }
 
-// structBindValidation is the immutable validation result cached for one struct.
-type structBindValidation struct {
-	// err is nil exactly when the struct has unambiguous bind names.
-	err error
+// structBindPlan is the immutable validation and field-list result for one struct.
+type structBindPlan struct {
+	fields []structField
+	err    error
 }
 
-// structBindNameCache stores startup validation results by struct type. Keeping
-// valid results too avoids rewalking shared request models across routes.
-var structBindNameCache sync.Map
+// structBindCache stores startup plans by struct type. Keeping valid results too
+// avoids rewalking shared request models across routes.
+var structBindCache sync.Map
 
 // prewarmNestedStructs validates every reachable struct and warms both field
 // caches, including structs inside pointers, arrays, slices and maps. The visited
@@ -74,54 +78,74 @@ func prewarmNestedStructs(t reflect.Type, visited map[reflect.Type]bool) error {
 
 // validateStructBindNames returns the cached ambiguity result for a struct type.
 func validateStructBindNames(t reflect.Type) error {
-	if cached, ok := structBindNameCache.Load(t); ok {
-		return cached.(structBindValidation).err
-	}
-	err := computeStructBindNameError(t)
-	actual, _ := structBindNameCache.LoadOrStore(t, structBindValidation{err: err})
-	return actual.(structBindValidation).err
+	_, err := structBindPlanOf(t)
+	return err
 }
 
-// computeStructBindNameError checks the promoted form/JSON binding view.
-// Shallower fields dominate deeper embedded members; equal-depth conflicts fail
-// unless one exact name has a single explicit-tag claimant.
-func computeStructBindNameError(t reflect.Type) error {
+// structBindPlanOf computes validation and effective fields from one candidate walk.
+func structBindPlanOf(t reflect.Type) ([]structField, error) {
+	if cached, ok := structBindCache.Load(t); ok {
+		plan := cached.(structBindPlan)
+		return plan.fields, plan.err
+	}
+	fields, err := computeStructBindPlan(t)
+	actual, _ := structBindCache.LoadOrStore(t, structBindPlan{fields: fields, err: err})
+	plan := actual.(structBindPlan)
+	return plan.fields, plan.err
+}
+
+// computeStructBindPlan validates direct and promoted names, then selects effective fields.
+func computeStructBindPlan(t reflect.Type) ([]structField, error) {
+	candidates, err := collectBindFieldCandidates(t)
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]bindFieldCandidate, t.NumField())
-	for field := range t.Fields() {
-		if !bindableStructField(field) {
+	for _, candidate := range candidates {
+		if candidate.depth != 1 {
 			continue
 		}
-		if field.Anonymous && !field.IsExported() && field.Type.Kind() == reflect.Pointer {
-			if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
-				return fmt.Errorf("struct %s has an unexported anonymous pointer %s that cannot be allocated", t, field.Name)
-			}
-		}
-		name, tagged := structFieldBindName(field)
-		if field.Anonymous && !tagged {
-			if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
-				continue
-			}
-		}
-		candidate := bindFieldCandidate{name: name, path: field.Name, depth: 1}
-		folded := foldBindName(name)
+		folded := foldBindName(candidate.name)
 		if previous, exists := seen[folded]; exists {
-			return bindFieldConflictError(t, []bindFieldCandidate{previous, candidate})
+			return nil, bindFieldConflictError(t, []bindFieldCandidate{previous, candidate})
 		}
 		seen[folded] = candidate
 	}
-	return resolvePromotedBindFields(t, collectPromotedBindFields(t))
+	if err := resolvePromotedBindFields(t, candidates); err != nil {
+		return nil, err
+	}
+	winners := make(map[string]bindFieldCandidate, len(candidates))
+	for _, candidate := range candidates {
+		key := foldBindName(candidate.name)
+		previous, exists := winners[key]
+		if !exists || candidate.depth < previous.depth ||
+			(candidate.depth == previous.depth && candidate.tagged && !previous.tagged &&
+				candidate.name == previous.name) {
+			winners[key] = candidate
+		}
+	}
+	fields := make([]structField, 0, len(winners))
+	for _, candidate := range winners {
+		fields = append(fields, structField{index: candidate.index, name: candidate.name, typ: candidate.typ})
+	}
+	slices.SortFunc(fields, func(a, b structField) int {
+		return slices.Compare(a.index, b.index)
+	})
+	return fields, nil
 }
 
-// collectPromotedBindFields walks anonymous structs breadth-first. Active types
+// collectBindFieldCandidates walks anonymous structs breadth-first. Active types
 // are tracked per path, which stops recursive embedding without hiding repeated
 // sibling paths that can make a promoted member ambiguous.
-func collectPromotedBindFields(t reflect.Type) []bindFieldCandidate {
+func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 	// bindEmbeddedType is one anonymous-struct path queued for promotion.
 	type bindEmbeddedType struct {
 		// typ is the embedded struct to scan.
 		typ reflect.Type
 		// path identifies this embedding from the validated root.
 		path string
+		// index is the reflected field path from the root.
+		index []int
 		// depth is the number of embedding edges already followed.
 		depth int
 		// active holds the struct types on this embedding path.
@@ -132,7 +156,8 @@ func collectPromotedBindFields(t reflect.Type) []bindFieldCandidate {
 	var candidates []bindFieldCandidate
 	for head := 0; head < len(queue); head++ {
 		embedded := queue[head]
-		for field := range embedded.typ.Fields() {
+		for i := range embedded.typ.NumField() {
+			field := embedded.typ.Field(i)
 			if !bindableStructField(field) {
 				continue
 			}
@@ -140,11 +165,17 @@ func collectPromotedBindFields(t reflect.Type) []bindFieldCandidate {
 			if field.Anonymous && fieldType.Kind() == reflect.Pointer {
 				fieldType = fieldType.Elem()
 			}
+			if embedded.depth == 0 && field.Anonymous && !field.IsExported() && field.Type.Kind() == reflect.Pointer {
+				if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
+					return nil, fmt.Errorf("struct %s has an unexported anonymous pointer %s that cannot be allocated", t, field.Name)
+				}
+			}
 			name, tagged := structFieldBindName(field)
 			path := field.Name
 			if embedded.path != empty {
 				path = embedded.path + "." + field.Name
 			}
+			index := append(slices.Clone(embedded.index), i)
 			if field.Anonymous && !tagged && fieldType.Kind() == reflect.Struct {
 				if slices.Contains(embedded.active, fieldType) {
 					continue
@@ -153,6 +184,7 @@ func collectPromotedBindFields(t reflect.Type) []bindFieldCandidate {
 				queue = append(queue, bindEmbeddedType{
 					typ:    fieldType,
 					path:   path,
+					index:  index,
 					depth:  embedded.depth + 1,
 					active: active,
 				})
@@ -161,12 +193,14 @@ func collectPromotedBindFields(t reflect.Type) []bindFieldCandidate {
 			candidates = append(candidates, bindFieldCandidate{
 				name:   name,
 				path:   path,
+				index:  index,
+				typ:    field.Type,
 				depth:  embedded.depth + 1,
 				tagged: tagged,
 			})
 		}
 	}
-	return candidates
+	return candidates, nil
 }
 
 // resolvePromotedBindFields rejects folded-name collisions that remain after
@@ -302,20 +336,10 @@ func isRecursiveStruct(t reflect.Type) bool {
 	return recursive
 }
 
-// structFieldsCache stores field lists per struct type so nested structs bound
-// through bindStruct skip request-time reflection introspection. Concurrent first
-// computations may both run; LoadOrStore keeps the first slice. The duplicate
-// computation is harmless and rare.
-var structFieldsCache sync.Map
-
 // structFieldsOf returns the cached bindable-field list of a struct type.
 func structFieldsOf(t reflect.Type) []structField {
-	if cached, ok := structFieldsCache.Load(t); ok {
-		return cached.([]structField)
-	}
-	fields := computeStructFields(t)
-	actual, _ := structFieldsCache.LoadOrStore(t, fields)
-	return actual.([]structField)
+	fields, _ := structBindPlanOf(t)
+	return fields
 }
 
 // jsonStructFieldsCache stores exact JSON member names and their field types.
@@ -518,73 +542,4 @@ func structFieldBindName(field reflect.StructField) (string, bool) {
 		}
 	}
 	return lowerFirst(field.Name), false
-}
-
-// computeStructFields flattens the effective form-binding view once at startup.
-// Anonymous structs promote their members, shallow fields dominate deeper ones,
-// and an explicit tag wins an equal-depth untagged claim with the same name.
-func computeStructFields(t reflect.Type) []structField {
-	type embeddedType struct {
-		typ   reflect.Type
-		index []int
-		depth int
-	}
-	type candidate struct {
-		name   string
-		index  []int
-		typ    reflect.Type
-		depth  int
-		tagged bool
-	}
-
-	queue := []embeddedType{{typ: t}}
-	visited := make(map[reflect.Type]bool)
-	var candidates []candidate
-	for len(queue) > 0 {
-		embedded := queue[0]
-		queue = queue[1:]
-		if visited[embedded.typ] {
-			continue
-		}
-		visited[embedded.typ] = true
-		for i := range embedded.typ.NumField() {
-			field := embedded.typ.Field(i)
-			if !bindableStructField(field) {
-				continue
-			}
-			fieldType := field.Type
-			if field.Anonymous && fieldType.Kind() == reflect.Pointer {
-				fieldType = fieldType.Elem()
-			}
-			name, tagged := structFieldBindName(field)
-			index := append(slices.Clone(embedded.index), i)
-			if field.Anonymous && !tagged && fieldType.Kind() == reflect.Struct {
-				queue = append(queue, embeddedType{typ: fieldType, index: index, depth: embedded.depth + 1})
-				continue
-			}
-			candidates = append(candidates, candidate{
-				name: name, index: index, typ: field.Type,
-				depth: embedded.depth + 1, tagged: tagged,
-			})
-		}
-	}
-
-	winners := make(map[string]candidate, len(candidates))
-	for _, field := range candidates {
-		key := foldBindName(field.name)
-		previous, exists := winners[key]
-		if !exists || field.depth < previous.depth ||
-			(field.depth == previous.depth && field.tagged && !previous.tagged &&
-				field.name == previous.name) {
-			winners[key] = field
-		}
-	}
-	fields := make([]structField, 0, len(winners))
-	for _, field := range winners {
-		fields = append(fields, structField{index: field.index, name: field.name, typ: field.typ})
-	}
-	slices.SortFunc(fields, func(a, b structField) int {
-		return slices.Compare(a.index, b.index)
-	})
-	return fields
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,7 +59,7 @@ type sseEdgeBlockingWriter struct {
 
 func (w *sseEdgeBlockingWriter) Header() http.Header { return w.header }
 func (w *sseEdgeBlockingWriter) WriteHeader(int)     {}
-func (w *sseEdgeBlockingWriter) Flush()             {}
+func (w *sseEdgeBlockingWriter) Flush()              {}
 func (w *sseEdgeBlockingWriter) SetWriteDeadline(time.Time) error {
 	return nil
 }
@@ -405,6 +406,7 @@ func TestSSEEdgeWriteDataDeadlineWriteFlushAndCancellation(t *testing.T) {
 	}{
 		{name: "deadline error", setup: func(s *sseTestSink) { s.setDeadlineErr(deadlineFailure) }, wantErr: deadlineFailure, wantFailed: true},
 		{name: "write error", setup: func(s *sseTestSink) { s.setWriteErr(writeFailure) }, wantErr: writeFailure, wantFailed: true},
+		{name: "short write", setup: func(s *sseTestSink) { s.writeN = 1 }, wantErr: io.ErrShortWrite, wantFailed: true, wantBody: "d"},
 		{name: "flush error", setup: func(s *sseTestSink) { s.setFlushErr(flushFailure) }, wantErr: flushFailure, wantFailed: true, wantBody: "data: payload\n\n", wantFlush: 1},
 		{name: "matching cancellation cause", cancel: cancelCause, wantErr: cancelCause},
 	}
@@ -427,6 +429,34 @@ func TestSSEEdgeWriteDataDeadlineWriteFlushAndCancellation(t *testing.T) {
 	}
 }
 
+func TestSSEEdgeSendShortWriteFailsStream(t *testing.T) {
+	logger := newSSETestLogger()
+	writer, sink := sseTestNewWriter(t, time.Second, logger, nil)
+	sseTestStart(t, writer, sink)
+	sink.mu.Lock()
+	sink.writeN = 1
+	sink.mu.Unlock()
+	errorResult := make(chan error, 1)
+	writer.OnError(func(err error) { errorResult <- err })
+
+	err := writer.Send("payload")
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("Send() = %v, want io.ErrShortWrite", err)
+	}
+	sseEdgeRequireOutcome(t, writer, err, io.ErrShortWrite, true)
+	if got := testWait(t, errorResult, "short write error callback"); !errors.Is(got, io.ErrShortWrite) {
+		t.Fatalf("OnError = %v, want io.ErrShortWrite", got)
+	}
+	entry := testWaitForLog(t, logger, "SSE stream failed")
+	if len(entry.keys) < 2 || entry.keys[0] != "error" || !errors.Is(entry.keys[1].(error), io.ErrShortWrite) {
+		t.Fatalf("stream failure log fields = %v", entry.keys)
+	}
+	_, body, _, _, _, _ := sink.snapshot()
+	if body != "d" {
+		t.Fatalf("sink body = %q, want one delivered byte", body)
+	}
+}
+
 func TestSSEEdgeHeartbeatDeadlineWriteFlushAndCancellation(t *testing.T) {
 	deadlineFailure := errors.New("heartbeat deadline failed")
 	writeFailure := errors.New("heartbeat write failed")
@@ -443,6 +473,7 @@ func TestSSEEdgeHeartbeatDeadlineWriteFlushAndCancellation(t *testing.T) {
 	}{
 		{name: "deadline error", setup: func(s *sseTestSink) { s.setDeadlineErr(deadlineFailure) }, wantErr: deadlineFailure, wantFailed: true},
 		{name: "write error", setup: func(s *sseTestSink) { s.setWriteErr(writeFailure) }, wantErr: writeFailure, wantFailed: true},
+		{name: "short write", setup: func(s *sseTestSink) { s.writeN = 1 }, wantErr: io.ErrShortWrite, wantFailed: true, wantBody: string(sseHeartbeat[:1])},
 		{name: "flush error", setup: func(s *sseTestSink) { s.setFlushErr(flushFailure) }, wantErr: flushFailure, wantFailed: true, wantBody: string(sseHeartbeat), wantFlush: 1},
 		{name: "matching cancellation cause", cancel: cancelCause, wantErr: cancelCause},
 	}

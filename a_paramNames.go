@@ -49,13 +49,6 @@ func runningUnderGoTest() bool {
 	return goTestBinary
 }
 
-// isGoTestBinary recognizes only the positive testing-runtime flag. Executable
-// names and argv prefixes are not reliable because production programs can use
-// the same strings.
-func isGoTestBinary(testFlags bool, _ []string) bool {
-	return testFlags
-}
-
 // resolveParamNames uses DWARF in production and permits source recovery only in tests.
 func (e *engine) resolveParamNames(v reflect.Value) ([]string, bool, string, string) {
 	if e.paramNameResolver != nil {

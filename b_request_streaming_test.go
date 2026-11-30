@@ -370,7 +370,7 @@ func TestURLEncodedBodyUsesOwnedBufferWithoutCopy(t *testing.T) {
 	payload := "name=" + value
 	r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader(payload))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
-	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"name"})
+	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, newRequestKeySet([]string{"name"}))
 	if err != nil {
 		t.Fatalf("parse urlencoded body: %v", err)
 	}
@@ -505,7 +505,7 @@ func TestMultipartFailureRestoresBoundedBody(t *testing.T) {
 	r, _ := testNewMultipart(t, "/upload", nil,
 		testUpload{field: "upload", filename: "a.txt", body: []byte("123456789")})
 	r.ContentLength = -1
-	_, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"upload"})
+	_, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, newRequestKeySet([]string{"upload"}))
 	if !errors.Is(err, requestBodyTooLargeError) {
 		t.Fatalf("multipart parse error = %v, want body limit", err)
 	}
