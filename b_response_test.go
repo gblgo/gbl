@@ -158,6 +158,18 @@ func (w *responseTestHijackPushWriter) Push(target string, _ *http.PushOptions) 
 	return nil
 }
 
+type responseTestFlushHijackWriter struct{ *responseTestHijackWriter }
+
+func (*responseTestFlushHijackWriter) Flush() {}
+
+type responseTestFlushPushWriter struct{ *responseTestPushWriter }
+
+func (*responseTestFlushPushWriter) Flush() {}
+
+type responseTestFlushHijackPushWriter struct{ *responseTestHijackPushWriter }
+
+func (*responseTestFlushHijackPushWriter) Flush() {}
+
 type responseTestControllerWriter struct {
 	*responseTestWriter
 	writeDeadline time.Time
@@ -690,6 +702,50 @@ func TestResponsePipelineSerializationFailureAfterRecordedStatusIsLogged(t *test
 	entries := logger.snapshot()
 	if len(entries) != 1 || entries[0].msg != "response serialization failed" {
 		t.Fatalf("serialization failure log = %+v, want one response serialization failed record", entries)
+	}
+}
+
+type responseTestTypedNilError struct{}
+
+func (*responseTestTypedNilError) Error() string { panic("typed nil receiver") }
+
+func TestResponsePipelineTypedNilErrorIsEmpty(t *testing.T) {
+	e := testNewEngine(t)
+	logger := &responseTestLogger{}
+	e.setLogger(logger)
+	e.register(methodGet, "/typed-nil", func() error {
+		var err *responseTestTypedNilError
+		return err
+	})
+	e.generateRoute()
+	rec, escaped := responseTestServe(t, e, http.MethodGet, "/typed-nil", "", "")
+	if escaped != nil {
+		t.Fatalf("pipeline leaked a panic: %v", escaped)
+	}
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("typed-nil error response = (%d, %q), want empty 200", rec.Code, rec.Body.String())
+	}
+	if entries := logger.snapshot(); len(entries) != 0 {
+		t.Fatalf("typed-nil error logs = %+v, want none", entries)
+	}
+}
+
+func TestResponseAbortJSONSerializationFailureIsLogged(t *testing.T) {
+	e := testNewEngine(t)
+	logger := &responseTestLogger{}
+	e.setLogger(logger)
+	e.register(methodGet, "/abort-json", func(c *Context) {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, make(chan int))
+	})
+	e.generateRoute()
+	rec, escaped := responseTestServe(t, e, http.MethodGet, "/abort-json", "", "")
+	if escaped != nil {
+		t.Fatalf("pipeline leaked a panic: %v", escaped)
+	}
+	responseTestCheckResponse(t, rec, http.StatusInternalServerError, responseSerializationFailed, textPlainCharset)
+	entries := logger.snapshot()
+	if len(entries) != 1 || entries[0].msg != "response serialization failed" {
+		t.Fatalf("abort JSON serialization log = %+v, want one failure record", entries)
 	}
 }
 
@@ -1404,19 +1460,35 @@ func TestResponseWriterPublicViewsMatchCapabilities(t *testing.T) {
 	tests := []struct {
 		name       string
 		newSink    func() http.ResponseWriter
+		wantFlush  bool
 		wantHijack bool
 		wantPush   bool
 	}{
 		{name: "neither", newSink: func() http.ResponseWriter { return responseTestNewWriter() }},
+		{name: "flush", newSink: func() http.ResponseWriter {
+			return &responseTestFlushWriter{responseTestWriter: responseTestNewWriter()}
+		}, wantFlush: true},
+		{name: "flush error", newSink: func() http.ResponseWriter {
+			return &responseTestFlushErrorWriter{responseTestWriter: responseTestNewWriter()}
+		}, wantFlush: true},
 		{name: "hijack", newSink: func() http.ResponseWriter {
 			return &responseTestHijackWriter{responseTestWriter: responseTestNewWriter()}
 		}, wantHijack: true},
 		{name: "push", newSink: func() http.ResponseWriter {
 			return &responseTestPushWriter{responseTestWriter: responseTestNewWriter()}
 		}, wantPush: true},
+		{name: "flush hijack", newSink: func() http.ResponseWriter {
+			return &responseTestFlushHijackWriter{responseTestHijackWriter: &responseTestHijackWriter{responseTestWriter: responseTestNewWriter()}}
+		}, wantFlush: true, wantHijack: true},
+		{name: "flush push", newSink: func() http.ResponseWriter {
+			return &responseTestFlushPushWriter{responseTestPushWriter: &responseTestPushWriter{responseTestWriter: responseTestNewWriter()}}
+		}, wantFlush: true, wantPush: true},
 		{name: "both", newSink: func() http.ResponseWriter {
 			return &responseTestHijackPushWriter{responseTestWriter: responseTestNewWriter()}
 		}, wantHijack: true, wantPush: true},
+		{name: "flush both", newSink: func() http.ResponseWriter {
+			return &responseTestFlushHijackPushWriter{responseTestHijackPushWriter: &responseTestHijackPushWriter{responseTestWriter: responseTestNewWriter()}}
+		}, wantFlush: true, wantHijack: true, wantPush: true},
 		{name: "unwrapped hijack", newSink: func() http.ResponseWriter {
 			return &responseTestUnwrapWriter{ResponseWriter: &responseTestHijackWriter{
 				responseTestWriter: responseTestNewWriter(),
@@ -1427,18 +1499,16 @@ func TestResponseWriterPublicViewsMatchCapabilities(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := tt.newSink()
 			writer := &pooledResponseWriter{w: sink}
-			view := writer.acquirePublicResponseWriter()
+			view := writer.acquirePublicResponseWriter(0)
+			_, flush := view.(http.Flusher)
 			_, hijack := view.(http.Hijacker)
 			_, push := view.(http.Pusher)
-			if hijack != tt.wantHijack || push != tt.wantPush {
-				t.Fatalf("public capabilities = (hijack=%t push=%t), want (%t %t)",
-					hijack, push, tt.wantHijack, tt.wantPush)
+			if flush != tt.wantFlush || hijack != tt.wantHijack || push != tt.wantPush {
+				t.Fatalf("public capabilities = (flush=%t hijack=%t push=%t), want (%t %t %t)",
+					flush, hijack, push, tt.wantFlush, tt.wantHijack, tt.wantPush)
 			}
 			if unwrapper, ok := view.(interface{ Unwrap() http.ResponseWriter }); !ok || unwrapper.Unwrap() != writer {
 				t.Fatal("public writer lost ResponseController unwrapping")
-			}
-			if _, ok := view.(http.Flusher); !ok {
-				t.Fatal("public writer lost Flusher compatibility")
 			}
 			if hijack {
 				if _, _, err := view.(http.Hijacker).Hijack(); err != nil {
@@ -1456,6 +1526,10 @@ func TestResponseWriterPublicViewsMatchCapabilities(t *testing.T) {
 	if supportsHijack(nil) || supportsPush(nil) {
 		t.Fatal("nil writer advertised optional capabilities")
 	}
+}
+
+type responseTestPlainResponseWriter interface {
+	http.ResponseWriter
 }
 
 type responseTestHijackResponseWriter interface {
@@ -1500,8 +1574,8 @@ func TestResponseWriterInjectionCapabilities(t *testing.T) {
 		e := testNewEngine(t)
 		logTestStoreLogger(e, testDiscardLogger{})
 		e.register(methodGet, "/writer", func(w responseTestHijackResponseWriter) string {
-			if _, ok := any(w).(*pooledResponseWriter); !ok {
-				return "view"
+			if _, ok := any(w).(*pooledResponseWriter); ok {
+				return "raw"
 			}
 			if _, ok := any(w).(http.Hijacker); !ok {
 				return "unsupported"
@@ -1595,6 +1669,24 @@ func TestResponseWriterInjectionCapabilities(t *testing.T) {
 		e.ServeHTTP(sink, request)
 		if sink.finalStatus != http.StatusOK || sink.body.String() != "false,false" {
 			t.Fatalf("response = (%d, %q), want 200 false,false", sink.finalStatus, sink.body.String())
+		}
+	})
+
+	t.Run("custom plain writer sees absent optional capabilities", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		e.register(methodGet, "/writer", func(w responseTestPlainResponseWriter) string {
+			_, flush := w.(http.Flusher)
+			_, hijack := w.(http.Hijacker)
+			_, push := w.(http.Pusher)
+			return fmt.Sprintf("%t,%t,%t", flush, hijack, push)
+		})
+		e.generateRoute()
+		sink := responseTestNewWriter()
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/writer", nil)
+		e.ServeHTTP(sink, request)
+		if sink.finalStatus != http.StatusOK || sink.body.String() != "false,false,false" {
+			t.Fatalf("response = (%d, %q), want 200 false,false,false", sink.finalStatus, sink.body.String())
 		}
 	})
 
@@ -1818,7 +1910,7 @@ func TestResponseWriteFailureLogging(t *testing.T) {
 func TestResponseWriterPublicViewFlushError(t *testing.T) {
 	sink := &responseTestFlushErrorWriter{responseTestWriter: responseTestNewWriter()}
 	writer := &pooledResponseWriter{w: sink}
-	view := writer.acquirePublicResponseWriter()
+	view := writer.acquirePublicResponseWriter(0)
 	defer releasePublicResponseWriter(view)
 	if n, err := view.(io.StringWriter).WriteString("view"); err != nil || n != len("view") {
 		t.Fatalf("public WriteString = (%d, %v)", n, err)

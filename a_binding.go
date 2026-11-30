@@ -84,6 +84,7 @@ func injectedParameters(
 
 	c.src = nameSources{path: c.pathValues, form: form, files: files}
 	src := &c.src
+	var formState formBindState
 
 	var jsonFields *pooledJSONFields
 	if jsonMedia && len(plan.businessIndexes) > 1 {
@@ -107,11 +108,9 @@ func injectedParameters(
 			params[i] = reflect.ValueOf(c)
 			continue
 		case classWriter:
-			writer := c.publicWriter
-			if t != writerType {
-				writer = c.writer
-			}
-			params[i] = reflect.ValueOf(writer)
+			view := c.writer.(*pooledResponseWriter).acquirePublicResponseWriter(plan.writerNeeds[i])
+			c.writerViews = append(c.writerViews, view)
+			params[i] = reflect.ValueOf(view)
 			continue
 		case classSSE:
 			params[i] = reflect.ValueOf(c.sse)
@@ -199,9 +198,9 @@ func injectedParameters(
 			err error
 		)
 		if fields := plan.structFields[i]; fields != nil && t.Kind() != reflect.Pointer {
-			v, err = bindStructFields(t, fields, src)
+			v, err = bindStructFieldsState(t, fields, src, &formState)
 		} else {
-			v, err = bindFormParameter(t, name, src)
+			v, err = bindFormParameterState(t, name, src, &formState)
 		}
 		if err != nil {
 			return fmt.Errorf("parameter %q: %w", name, err)

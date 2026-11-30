@@ -539,6 +539,31 @@ func TestQueryParameterLimitIsShared(t *testing.T) {
 	}
 }
 
+func TestQueryParameterLimitRejectsBeforeMiddleware(t *testing.T) {
+	e := testNewEngine(t)
+	logTestStoreLogger(e, testDiscardLogger{})
+	middlewareCalled := false
+	handlerCalled := false
+	e.use(func(c *Context) {
+		middlewareCalled = true
+		c.Next()
+	})
+	e.register(methodGet, "/query", func(name string) string {
+		handlerCalled = true
+		return name
+	})
+	e.generateRoute()
+	raw := strings.Repeat("noise=x&", maxQueryParameters) + "name=hidden"
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/query?"+raw, nil))
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != errQueryParameterLimit.Error() {
+		t.Fatalf("over-limit query response = (%d, %q), want 400 limit error", rec.Code, rec.Body.String())
+	}
+	if middlewareCalled || handlerCalled {
+		t.Fatalf("over-limit query reached middleware=%t handler=%t", middlewareCalled, handlerCalled)
+	}
+}
+
 func TestRequestResponseEdgeParseInputErrors(t *testing.T) {
 	testWithLimits(t, 128, 8, 128)
 	readFailure := errors.New("parser read failed")

@@ -401,19 +401,29 @@ func (rw *pooledResponseWriter) Unwrap() http.ResponseWriter {
 	return rw.w
 }
 
-// responseWriterView exposes only capabilities supported by the underlying sink.
-// Flush remains available through ResponseController and the traditional Flusher
-// shape; Hijack and Push use distinct pooled views.
+// writerCapability records optional interfaces exposed by a public writer view.
+type writerCapability uint8
+
+const (
+	writerCapabilityFlush writerCapability = 1 << iota
+	writerCapabilityHijack
+	writerCapabilityPush
+)
+
+// responseWriterView exposes only the base response contract.
 type responseWriterView struct {
 	http.ResponseWriter
 }
 
 func (w *responseWriterView) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *responseWriterView) Flush()                      { _ = w.FlushError() }
 func (w *responseWriterView) WriteString(data string) (int, error) {
 	return io.WriteString(w.ResponseWriter, data)
 }
-func (w *responseWriterView) FlushError() error {
+
+type flushResponseWriterView struct{ *responseWriterView }
+
+func (w *flushResponseWriterView) Flush() { _ = w.FlushError() }
+func (w *flushResponseWriterView) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
@@ -429,6 +439,18 @@ func (w *pushResponseWriterView) Push(target string, opts *http.PushOptions) err
 	return w.ResponseWriter.(http.Pusher).Push(target, opts)
 }
 
+type flushHijackResponseWriterView struct{ *flushResponseWriterView }
+
+func (w *flushHijackResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+type flushPushResponseWriterView struct{ *flushResponseWriterView }
+
+func (w *flushPushResponseWriterView) Push(target string, opts *http.PushOptions) error {
+	return w.ResponseWriter.(http.Pusher).Push(target, opts)
+}
+
 type hijackPushResponseWriterView struct{ *responseWriterView }
 
 func (w *hijackPushResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -439,16 +461,36 @@ func (w *hijackPushResponseWriterView) Push(target string, opts *http.PushOption
 	return w.ResponseWriter.(http.Pusher).Push(target, opts)
 }
 
+type flushHijackPushResponseWriterView struct{ *flushHijackResponseWriterView }
+
+func (w *flushHijackPushResponseWriterView) Push(target string, opts *http.PushOptions) error {
+	return w.ResponseWriter.(http.Pusher).Push(target, opts)
+}
+
 var (
 	responseWriterViewPool = sync.Pool{New: func() any { return new(responseWriterView) }}
-	hijackWriterViewPool   = sync.Pool{New: func() any {
+	flushWriterViewPool    = sync.Pool{New: func() any {
+		return &flushResponseWriterView{responseWriterView: new(responseWriterView)}
+	}}
+	hijackWriterViewPool = sync.Pool{New: func() any {
 		return &hijackResponseWriterView{responseWriterView: new(responseWriterView)}
 	}}
 	pushWriterViewPool = sync.Pool{New: func() any {
 		return &pushResponseWriterView{responseWriterView: new(responseWriterView)}
 	}}
+	flushHijackWriterViewPool = sync.Pool{New: func() any {
+		return &flushHijackResponseWriterView{flushResponseWriterView: &flushResponseWriterView{responseWriterView: new(responseWriterView)}}
+	}}
+	flushPushWriterViewPool = sync.Pool{New: func() any {
+		return &flushPushResponseWriterView{flushResponseWriterView: &flushResponseWriterView{responseWriterView: new(responseWriterView)}}
+	}}
 	hijackPushWriterViewPool = sync.Pool{New: func() any {
 		return &hijackPushResponseWriterView{responseWriterView: new(responseWriterView)}
+	}}
+	flushHijackPushWriterViewPool = sync.Pool{New: func() any {
+		return &flushHijackPushResponseWriterView{flushHijackResponseWriterView: &flushHijackResponseWriterView{
+			flushResponseWriterView: &flushResponseWriterView{responseWriterView: new(responseWriterView)},
+		}}
 	}}
 )
 
@@ -480,19 +522,51 @@ func supportsPush(w http.ResponseWriter) bool {
 	return false
 }
 
-func (rw *pooledResponseWriter) acquirePublicResponseWriter() http.ResponseWriter {
-	hijack := supportsHijack(rw.w)
-	push := supportsPush(rw.w)
-	switch {
-	case hijack && push:
+func writerCapabilitiesOf(w http.ResponseWriter) writerCapability {
+	var capabilities writerCapability
+	if supportsFlush(w) {
+		capabilities |= writerCapabilityFlush
+	}
+	if supportsHijack(w) {
+		capabilities |= writerCapabilityHijack
+	}
+	if supportsPush(w) {
+		capabilities |= writerCapabilityPush
+	}
+	return capabilities
+}
+
+func (rw *pooledResponseWriter) acquirePublicResponseWriter(required writerCapability) http.ResponseWriter {
+	capabilities := writerCapabilitiesOf(rw.w)
+	if required != 0 {
+		capabilities = required
+	}
+	switch capabilities {
+	case writerCapabilityFlush | writerCapabilityHijack | writerCapabilityPush:
+		view := flushHijackPushWriterViewPool.Get().(*flushHijackPushResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	case writerCapabilityFlush | writerCapabilityHijack:
+		view := flushHijackWriterViewPool.Get().(*flushHijackResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	case writerCapabilityFlush | writerCapabilityPush:
+		view := flushPushWriterViewPool.Get().(*flushPushResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	case writerCapabilityHijack | writerCapabilityPush:
 		view := hijackPushWriterViewPool.Get().(*hijackPushResponseWriterView)
 		view.ResponseWriter = rw
 		return view
-	case hijack:
+	case writerCapabilityFlush:
+		view := flushWriterViewPool.Get().(*flushResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	case writerCapabilityHijack:
 		view := hijackWriterViewPool.Get().(*hijackResponseWriterView)
 		view.ResponseWriter = rw
 		return view
-	case push:
+	case writerCapabilityPush:
 		view := pushWriterViewPool.Get().(*pushResponseWriterView)
 		view.ResponseWriter = rw
 		return view
@@ -505,9 +579,21 @@ func (rw *pooledResponseWriter) acquirePublicResponseWriter() http.ResponseWrite
 
 func releasePublicResponseWriter(w http.ResponseWriter) {
 	switch view := w.(type) {
+	case *flushHijackPushResponseWriterView:
+		view.ResponseWriter = nil
+		flushHijackPushWriterViewPool.Put(view)
+	case *flushHijackResponseWriterView:
+		view.ResponseWriter = nil
+		flushHijackWriterViewPool.Put(view)
+	case *flushPushResponseWriterView:
+		view.ResponseWriter = nil
+		flushPushWriterViewPool.Put(view)
 	case *hijackPushResponseWriterView:
 		view.ResponseWriter = nil
 		hijackPushWriterViewPool.Put(view)
+	case *flushResponseWriterView:
+		view.ResponseWriter = nil
+		flushWriterViewPool.Put(view)
 	case *hijackResponseWriterView:
 		view.ResponseWriter = nil
 		hijackWriterViewPool.Put(view)

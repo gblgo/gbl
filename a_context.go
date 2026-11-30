@@ -59,9 +59,8 @@ type Context struct {
 	// handlers own the response by declaring an http.ResponseWriter parameter,
 	// and it must never be stored beyond the request.
 	writer responseWriter
-	// publicWriter is the capability-aware view injected for plain
-	// http.ResponseWriter parameters.
-	publicWriter http.ResponseWriter
+	// writerViews holds capability-aware views acquired for writer parameters.
+	writerViews []http.ResponseWriter
 	// runtime media type chosen after the handler result is serialized
 	contentType string
 	// memoized boxed ret, filled only once Result is called
@@ -122,7 +121,7 @@ func (c *Context) clearReferences() {
 	c.ret = reflect.Value{}
 	c.src = nameSources{}
 	c.writer = nil
-	c.publicWriter = nil
+	c.writerViews = nil
 	c.contentType = empty
 	c.result = nil
 	c.logger = nil
@@ -165,9 +164,6 @@ func newContext(w *pooledResponseWriter,
 	c.method = method
 	c.contentType = rh.contentType
 	c.logger = logger
-	if rh.plan.needsPublicWriter {
-		c.publicWriter = w.acquirePublicResponseWriter()
-	}
 	return c
 }
 
@@ -192,8 +188,8 @@ func (c *Context) recycle() {
 	if c.form != nil {
 		releasePooledForm(c.form)
 	}
-	if c.publicWriter != nil {
-		releasePublicResponseWriter(c.publicWriter)
+	for _, view := range c.writerViews {
+		releasePublicResponseWriter(view)
 	}
 	if c.bodyRecorder != nil {
 		// net/http closes Request.Body after the chain unwinds, so detach the
@@ -478,7 +474,7 @@ func (c *Context) AbortWithStatusJSON(status int, body any) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		c.stopChain()
-		abort(http.StatusInternalServerError, responseSerializationFailed)
+		abortResponseSerialization(c.logger, err)
 		return
 	}
 	c.writer.Header().Set(contentType, applicationJsonCharset)
@@ -627,6 +623,11 @@ func (c *Context) invokeHandler() {
 	}
 }
 
+func abortResponseSerialization(logger Logger, err error) {
+	logger.Error("response serialization failed", "error", err)
+	abort(http.StatusInternalServerError, responseSerializationFailed)
+}
+
 // stageHandlerResult serializes one return value for deferred response writeback.
 func (c *Context) stageHandlerResult(result reflect.Value) {
 	// Retain the raw return; Result boxes it only if a middleware asks.
@@ -643,9 +644,8 @@ func (c *Context) stageHandlerResult(result reflect.Value) {
 	if convertErr != nil {
 		releaseResponseBuffer(buf)
 		c.responseBuf = nil
-		c.logger.Error("response serialization failed", "error", convertErr)
 		// Serialization failures are server side: only the fixed text leaks.
-		abort(http.StatusInternalServerError, responseSerializationFailed)
+		abortResponseSerialization(c.logger, convertErr)
 		return
 	}
 	c.contentType = mediaType

@@ -51,10 +51,11 @@ func BenchmarkResponseScalarSerialization(b *testing.B) {
 	for range b.N {
 		buf.Reset()
 		responseTestBenchMediaType, responseTestBenchErr = convertToBuffer(buf, value)
-		if responseTestBenchErr != nil || responseTestBenchMediaType != textPlainCharset ||
-			buf.String() != "responseTest scalar payload" {
-			b.Fatalf("scalar serialization = (%q, %q, %v)", responseTestBenchMediaType, buf.String(), responseTestBenchErr)
-		}
+	}
+	b.StopTimer()
+	if responseTestBenchErr != nil || responseTestBenchMediaType != textPlainCharset ||
+		buf.String() != "responseTest scalar payload" {
+		b.Fatalf("scalar serialization = (%q, %q, %v)", responseTestBenchMediaType, buf.String(), responseTestBenchErr)
 	}
 }
 
@@ -64,6 +65,10 @@ func BenchmarkResponseWriterStatus(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		responseTestBenchStatus = rw.status()
+	}
+	b.StopTimer()
+	if responseTestBenchStatus != http.StatusCreated {
+		b.Fatalf("status = %d, want %d", responseTestBenchStatus, http.StatusCreated)
 	}
 }
 
@@ -76,9 +81,10 @@ func BenchmarkResponseWriterWriteHeader(b *testing.B) {
 		*rw = pooledResponseWriter{w: sink}
 		sink.status = 0
 		rw.WriteHeader(http.StatusCreated)
-		if rw.status() != http.StatusCreated {
-			b.Fatalf("WriteHeader status = %d, want %d", rw.status(), http.StatusCreated)
-		}
+	}
+	b.StopTimer()
+	if rw.status() != http.StatusCreated {
+		b.Fatalf("WriteHeader status = %d, want %d", rw.status(), http.StatusCreated)
 	}
 }
 
@@ -93,11 +99,12 @@ func BenchmarkResponseWriterWrite(b *testing.B) {
 		*rw = pooledResponseWriter{w: sink}
 		sink.lastWrite = nil
 		responseTestBenchN, responseTestBenchErr = rw.Write(payload)
-		if responseTestBenchErr != nil || responseTestBenchN != len(payload) ||
-			string(sink.lastWrite) != string(payload) {
-			b.Fatalf("Write = (%d, %v, %q), want (%d, nil, %q)",
-				responseTestBenchN, responseTestBenchErr, string(sink.lastWrite), len(payload), payload)
-		}
+	}
+	b.StopTimer()
+	if responseTestBenchErr != nil || responseTestBenchN != len(payload) ||
+		string(sink.lastWrite) != string(payload) {
+		b.Fatalf("Write = (%d, %v, %q), want (%d, nil, %q)",
+			responseTestBenchN, responseTestBenchErr, string(sink.lastWrite), len(payload), payload)
 	}
 }
 
@@ -110,9 +117,10 @@ func BenchmarkResponseWriterFlush(b *testing.B) {
 		*rw = pooledResponseWriter{w: sink, headedStatus: true, statusCode: http.StatusCreated}
 		sink.flushes = 0
 		rw.Flush()
-		if sink.flushes != 1 {
-			b.Fatalf("Flush calls = %d, want 1", sink.flushes)
-		}
+	}
+	b.StopTimer()
+	if sink.flushes != 1 {
+		b.Fatalf("Flush calls = %d, want 1", sink.flushes)
 	}
 }
 
@@ -122,11 +130,12 @@ func BenchmarkResponseWriterPublicView(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		responseTestBenchView = writer.acquirePublicResponseWriter()
-		if responseTestBenchView == nil {
-			b.Fatal("public response writer view is nil")
-		}
+		responseTestBenchView = writer.acquirePublicResponseWriter(0)
 		releasePublicResponseWriter(responseTestBenchView)
+	}
+	b.StopTimer()
+	if responseTestBenchView == nil {
+		b.Fatal("public response writer view is nil")
 	}
 }
 
@@ -138,8 +147,9 @@ func BenchmarkResponseWriterReplaceStatus(b *testing.B) {
 	for range b.N {
 		*rw = pooledResponseWriter{w: sink, headedStatus: true, statusCode: http.StatusCreated}
 		rw.replaceStatus(http.StatusInternalServerError)
-		if rw.status() != http.StatusInternalServerError {
-			b.Fatalf("replaced status = %d, want %d", rw.status(), http.StatusInternalServerError)
-		}
+	}
+	b.StopTimer()
+	if rw.status() != http.StatusInternalServerError {
+		b.Fatalf("replaced status = %d, want %d", rw.status(), http.StatusInternalServerError)
 	}
 }

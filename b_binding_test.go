@@ -472,7 +472,7 @@ func TestBindStructRejectsWrongCaseKeys(t *testing.T) {
 
 func TestValidateFormPointerExpansionBoundsTraversal(t *testing.T) {
 	old := maxFormPointerExpansionSteps
-	maxFormPointerExpansionSteps = 1
+	maxFormPointerExpansionSteps = 0
 	t.Cleanup(func() { maxFormPointerExpansionSteps = old })
 	if err := validateFormPointerExpansion(reflect.TypeFor[bindTestNested]()); err == nil {
 		t.Fatal("pointer expansion traversal exceeded its step budget without an error")
@@ -521,6 +521,218 @@ func TestValidateFormPointerExpansionCountsStructNodes(t *testing.T) {
 	}
 	if err := validateFormPointerExpansion(reflect.StructOf(fields)); err == nil {
 		t.Fatal("wide pointer-to-struct tree was accepted")
+	}
+}
+
+func TestValidateFormPointerExpansionCountsUniqueEmbeddedPointers(t *testing.T) {
+	fields := make([]reflect.StructField, 4096)
+	for i := range fields {
+		fields[i] = reflect.StructField{Name: fmt.Sprintf("F%d", i), Type: reflect.TypeFor[byte]()}
+	}
+	leaf := reflect.StructOf(fields)
+	root := reflect.StructOf([]reflect.StructField{{Name: "Leaf", Type: reflect.PointerTo(leaf), Anonymous: true}})
+	count, err := formPointerExpansion(root)
+	if err != nil || count != 2 {
+		t.Fatalf("embedded pointer expansion = (%d, %v), want (2, nil)", count, err)
+	}
+}
+
+func TestValidateFormPointerExpansionMemoIncludesPointerDepth(t *testing.T) {
+	fields := make([]reflect.StructField, 4095)
+	for i := 0; i < 4094; i++ {
+		fields[i] = reflect.StructField{Name: fmt.Sprintf("F%d", i), Type: reflect.TypeFor[struct{}]()}
+	}
+	fields[4094] = reflect.StructField{Name: "Ptr", Type: reflect.TypeFor[*struct{}]()}
+	if _, err := formPointerExpansion(reflect.StructOf(fields)); err == nil {
+		t.Fatal("pointer-depth memo undercount was accepted")
+	}
+}
+
+func TestBindPlanSumsFormExpansionAcrossParameters(t *testing.T) {
+	type L0 struct{ B byte }
+	type L1 struct {
+		A *L0
+		B *L0
+	}
+	type L2 struct {
+		A *L1
+		B *L1
+	}
+	type L3 struct {
+		A *L2
+		B *L2
+	}
+	type L4 struct {
+		A *L3
+		B *L3
+	}
+	type L5 struct {
+		A *L4
+		B *L4
+	}
+	type L6 struct {
+		A *L5
+		B *L5
+	}
+	type L7 struct {
+		A *L6
+		B *L6
+	}
+	type L8 struct {
+		A *L7
+		B *L7
+	}
+	type L9 struct {
+		A *L8
+		B *L8
+	}
+	type L10 struct {
+		A *L9
+		B *L9
+	}
+
+	if _, err := buildBindPlan(reflect.TypeFor[func(L10) string]()); err != nil {
+		t.Fatalf("single parameter expansion: %v", err)
+	}
+	if _, err := buildBindPlan(reflect.TypeFor[func(L10, L10) string]()); err == nil ||
+		!strings.Contains(err.Error(), "combined form pointer expansion") {
+		t.Fatalf("combined parameter expansion error = %v, want startup rejection", err)
+	}
+}
+
+func TestStructBindCandidateGraphIsBounded(t *testing.T) {
+	type L0 struct{ V int }
+	type R0 struct{ V int }
+	type L1 struct {
+		L0
+		R0
+	}
+	type R1 struct {
+		L0
+		R0
+	}
+	type L2 struct {
+		L1
+		R1
+	}
+	type R2 struct {
+		L1
+		R1
+	}
+	type L3 struct {
+		L2
+		R2
+	}
+	type R3 struct {
+		L2
+		R2
+	}
+	type L4 struct {
+		L3
+		R3
+	}
+	type R4 struct {
+		L3
+		R3
+	}
+	type L5 struct {
+		L4
+		R4
+	}
+	type R5 struct {
+		L4
+		R4
+	}
+	type L6 struct {
+		L5
+		R5
+	}
+	type R6 struct {
+		L5
+		R5
+	}
+	type L7 struct {
+		L6
+		R6
+	}
+	type R7 struct {
+		L6
+		R6
+	}
+	type L8 struct {
+		L7
+		R7
+	}
+	type R8 struct {
+		L7
+		R7
+	}
+	type L9 struct {
+		L8
+		R8
+	}
+	type R9 struct {
+		L8
+		R8
+	}
+	type L10 struct {
+		L9
+		R9
+	}
+	type R10 struct {
+		L9
+		R9
+	}
+	type L11 struct {
+		L10
+		R10
+	}
+	type R11 struct {
+		L10
+		R10
+	}
+	type L12 struct {
+		L11
+		R11
+	}
+	type R12 struct {
+		L11
+		R11
+	}
+	type L13 struct {
+		L12
+		R12
+	}
+	type R13 struct {
+		L12
+		R12
+	}
+	type L14 struct {
+		L13
+		R13
+	}
+
+	candidates, err := collectBindFieldCandidates(reflect.TypeFor[L14]())
+	if err != nil {
+		t.Fatalf("candidate collection: %v", err)
+	}
+	if len(candidates) > 64 {
+		t.Fatalf("candidate count = %d, want bounded result", len(candidates))
+	}
+	_, err = computeStructBindPlan(reflect.TypeFor[L14]())
+	if err == nil || len(err.Error()) > 1000 {
+		t.Fatalf("embedding conflict error = %v, want bounded diagnostic", err)
+	}
+}
+
+func TestStructBindCandidateLimitRejectsWideStruct(t *testing.T) {
+	fields := make([]reflect.StructField, maxStructBindCandidates+1)
+	for i := range fields {
+		fields[i] = reflect.StructField{Name: fmt.Sprintf("F%d", i), Type: reflect.TypeFor[byte]()}
+	}
+	if _, err := collectBindFieldCandidates(reflect.StructOf(fields)); err == nil ||
+		!strings.Contains(err.Error(), "embedded binding candidates") {
+		t.Fatalf("candidate limit error = %v, want startup rejection", err)
 	}
 }
 
@@ -1145,6 +1357,8 @@ func TestBindFileHeaderShapes(t *testing.T) {
 		{name: "value slice preserves order", typ: reflect.TypeFor[[]multipart.FileHeader](), want: []multipart.FileHeader{*headers[0], *headers[1]}},
 		{name: "missing value", typ: reflect.TypeFor[multipart.FileHeader](), want: multipart.FileHeader{}},
 		{name: "missing pointer", typ: reflect.TypeFor[*multipart.FileHeader](), want: (*multipart.FileHeader)(nil)},
+		{name: "missing pointer slice", typ: reflect.TypeFor[[]*multipart.FileHeader](), want: ([]*multipart.FileHeader)(nil)},
+		{name: "missing value slice", typ: reflect.TypeFor[[]multipart.FileHeader](), want: ([]multipart.FileHeader)(nil)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

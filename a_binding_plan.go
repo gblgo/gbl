@@ -70,6 +70,8 @@ type (
 		// parameter type, decided once here so the request path injects without
 		// re-running the reflection package interface-satisfaction probe.
 		writerOK []bool
+		// writerNeeds records optional interfaces required by each writer parameter.
+		writerNeeds []writerCapability
 		// validatableTargets records business parameters that implement Validatable
 		// and whether the addressable value must be used to avoid boxing.
 		validatableTargets []validatableTarget
@@ -86,10 +88,6 @@ type (
 		needsParse bool
 		// hasSSE is true when any parameter declares gbl.SSEWriter.
 		hasSSE bool
-		// needsPublicWriter is true when a parameter is exactly http.ResponseWriter,
-		// which receives the capability-aware view. Other writer interfaces receive
-		// the pooled writer directly.
-		needsPublicWriter bool
 		// needsNames is true when at least one business or file parameter must be
 		// matched against the request by its handler parameter name. A lone struct
 		// or pointer-to-struct is self-describing: its fields come from reflection,
@@ -122,7 +120,11 @@ var (
 	// parameter type recognized as the injected context
 	contextType = reflect.TypeFor[*Context]()
 	// interface a handler declares to own the response
-	writerType = reflect.TypeFor[http.ResponseWriter]()
+	writerType     = reflect.TypeFor[http.ResponseWriter]()
+	flusherType    = reflect.TypeFor[http.Flusher]()
+	flushErrorType = reflect.TypeFor[interface{ FlushError() error }]()
+	hijackerType   = reflect.TypeFor[http.Hijacker]()
+	pusherType     = reflect.TypeFor[http.Pusher]()
 	// interface a handler declares to stream server-sent events
 	sseWriterType = reflect.TypeFor[SSEWriter]()
 	// concrete writer handed to owning handlers, checked for assignability
@@ -153,10 +155,18 @@ var maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
 // allocation would grow exponentially. Recursive back-edges contribute no eager
 // nodes, while non-recursive branches inside a recursive root still count.
 func validateFormPointerExpansion(t reflect.Type) error {
+	_, err := formPointerExpansion(t)
+	return err
+}
+
+// formPointerExpansion returns the eager node count for an empty form request.
+func formPointerExpansion(t reflect.Type) (int, error) {
 	memo := make(map[reflect.Type]int)
 	active := make(map[reflect.Type]bool)
 	steps := 0
 	var expansion func(reflect.Type) (int, bool)
+	var base func(reflect.Type) (int, bool)
+
 	expansion = func(current reflect.Type) (int, bool) {
 		steps++
 		if steps > maxFormPointerExpansionSteps {
@@ -173,6 +183,15 @@ func validateFormPointerExpansion(t reflect.Type) error {
 		if current.Kind() != reflect.Struct {
 			return 0, false
 		}
+		count, cyclic := base(current)
+		return pointers + count, cyclic
+	}
+
+	base = func(current reflect.Type) (int, bool) {
+		steps++
+		if steps > maxFormPointerExpansionSteps {
+			return maxFormPointerExpansion + 1, true
+		}
 		if active[current] {
 			return 0, true
 		}
@@ -180,12 +199,12 @@ func validateFormPointerExpansion(t reflect.Type) error {
 			return count, false
 		}
 		active[current] = true
-		total := pointers + 1
+		fields := structFieldsOf(current)
+		total := 1 + uniqueFormEmbeddedPointerAllocations(current, fields)
 		cyclic := false
-		for _, field := range structFieldsOf(current) {
+		for _, field := range fields {
 			count, childCyclic := expansion(field.typ)
 			cyclic = cyclic || childCyclic
-			total += formEmbeddedPointerAllocations(current, field.index)
 			if count > maxFormPointerExpansion || total > maxFormPointerExpansion-count {
 				total = maxFormPointerExpansion + 1
 				break
@@ -198,27 +217,45 @@ func validateFormPointerExpansion(t reflect.Type) error {
 		}
 		return total, cyclic
 	}
-	if count, _ := expansion(t); count > maxFormPointerExpansion {
-		return fmt.Errorf("form pointer expansion for %s exceeds %d nodes", t, maxFormPointerExpansion)
+
+	count, _ := expansion(t)
+	if count > maxFormPointerExpansion {
+		return 0, fmt.Errorf("form pointer expansion for %s exceeds %d nodes", t, maxFormPointerExpansion)
 	}
-	return nil
+	return count, nil
 }
 
-// formEmbeddedPointerAllocations counts nil anonymous pointers that fieldByIndex
-// may allocate before binding a promoted leaf.
-func formEmbeddedPointerAllocations(root reflect.Type, index []int) int {
+// formEmbeddedPointerKeys identifies each nil anonymous pointer that fieldByIndex
+// may allocate on one promoted-field path.
+func formEmbeddedPointerKeys(root reflect.Type, index []int) []string {
+	var keys []string
 	current := root
-	allocations := 0
-	for _, position := range index[:len(index)-1] {
+	for i, position := range index[:len(index)-1] {
 		field := current.Field(position)
 		if field.Type.Kind() == reflect.Pointer {
-			allocations++
+			keys = append(keys, fmt.Sprint(index[:i+1]))
 			current = field.Type.Elem()
 		} else {
 			current = field.Type
 		}
 	}
-	return allocations
+	return keys
+}
+
+// formEmbeddedPointerAllocations counts nil anonymous pointers on one field path.
+func formEmbeddedPointerAllocations(root reflect.Type, index []int) int {
+	return len(formEmbeddedPointerKeys(root, index))
+}
+
+// uniqueFormEmbeddedPointerAllocations counts shared anonymous pointers once.
+func uniqueFormEmbeddedPointerAllocations(root reflect.Type, fields []structField) int {
+	seen := make(map[string]struct{})
+	for _, field := range fields {
+		for _, key := range formEmbeddedPointerKeys(root, field.index) {
+			seen[key] = struct{}{}
+		}
+	}
+	return len(seen)
 }
 
 // derefType strips pointer chains and rejects chains deeper than the binding
@@ -291,6 +328,20 @@ func classifyParam(t reflect.Type) paramClass {
 	}
 }
 
+func requiredWriterCapabilities(t reflect.Type) writerCapability {
+	var capabilities writerCapability
+	if t.Implements(flusherType) || t.Implements(flushErrorType) {
+		capabilities |= writerCapabilityFlush
+	}
+	if t.Implements(hijackerType) {
+		capabilities |= writerCapabilityHijack
+	}
+	if t.Implements(pusherType) {
+		capabilities |= writerCapabilityPush
+	}
+	return capabilities
+}
+
 // buildBindPlan turns a handler signature into its immutable binding blueprint.
 // It records each parameter type and class, collects the business-parameter
 // indexes, rejects ambiguous struct fields in every reachable business type,
@@ -305,6 +356,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		structFields: make([][]structField, n),
 	}
 	visited := make(map[reflect.Type]bool)
+	totalFormExpansion := 0
 	for i := range n {
 		t := rt.In(i)
 		plan.types[i] = t
@@ -324,9 +376,14 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			plan.pathBindable[i] = !selfDescribing(t)
 			plan.jsonExact[i] = jsonTypeNeedsExactFilter(t)
 			plan.needsParse = true
-			if err := validateFormPointerExpansion(t); err != nil {
+			expansion, err := formPointerExpansion(t)
+			if err != nil {
 				return plan, err
 			}
+			if expansion > maxFormPointerExpansion-totalFormExpansion {
+				return plan, fmt.Errorf("combined form pointer expansion for %s exceeds %d nodes", rt, maxFormPointerExpansion)
+			}
+			totalFormExpansion += expansion
 			if err := prewarmNestedStructs(t, visited); err != nil {
 				return plan, err
 			}
@@ -347,11 +404,10 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		case classWriter:
 			if plan.writerOK == nil {
 				plan.writerOK = make([]bool, n)
+				plan.writerNeeds = make([]writerCapability, n)
 			}
 			plan.writerOK[i] = pooledWriterType.AssignableTo(t)
-			if t == writerType {
-				plan.needsPublicWriter = true
-			}
+			plan.writerNeeds[i] = requiredWriterCapabilities(t)
 		case classSSE:
 			plan.hasSSE = true
 		default:

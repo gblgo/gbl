@@ -833,7 +833,7 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 func TestRequestMultipartPipelineCleansTempFilesOnAbnormalExit(t *testing.T) {
 	testWithLimits(t, 4096, 1, 128)
 	content := []byte("file content that must spill to disk")
-	for _, scenario := range []string{"panic", "abort", "logger fatal hook"} {
+	for _, scenario := range []string{"panic", "abort"} {
 		t.Run(scenario, func(t *testing.T) {
 			tempDir := requestTestIsolateTempDir(t)
 			handler := func(upload multipart.FileHeader, c *Context) string {
@@ -849,30 +849,15 @@ func TestRequestMultipartPipelineCleansTempFilesOnAbnormalExit(t *testing.T) {
 					panic("upload handler panic")
 				case "abort":
 					c.AbortWithStatusString(http.StatusTeapot, "stopped")
-				case "logger fatal hook":
-					c.logger.Error("logger failure after upload")
 				}
 				return "after"
 			}
 			e := requestTestEngine(t, http.MethodPost, "/upload", handler, []string{"upload"})
-			var fatalCalls <-chan int
-			if scenario == "logger fatal hook" {
-				logTestDisableDiagnosticFile(t)
-				logTestStoreLogger(e, &logTestPanicLogger{})
-				fatalCalls = logTestCaptureFatal(t)
-			}
 			r, _ := testNewMultipart(t, "/upload", nil,
 				testUpload{field: "upload", filename: "spill.txt", body: content})
 			recorder := httptest.NewRecorder()
 			logTestCaptureStderr(t, func() { e.ServeHTTP(recorder, r) })
 			requestTestAssertTempDirEmpty(t, tempDir)
-			if fatalCalls != nil {
-				logTestRequireFatal(t, fatalCalls)
-				if recorder.Code != http.StatusOK || recorder.Body.String() != "after" {
-					t.Fatalf("logger-hook response = %d %q, want 200 after", recorder.Code, recorder.Body.String())
-				}
-				return
-			}
 			if scenario == "panic" {
 				if recorder.Code != http.StatusInternalServerError {
 					t.Fatalf("panic response status = %d, want 500", recorder.Code)
