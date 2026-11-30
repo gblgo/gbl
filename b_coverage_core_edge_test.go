@@ -288,7 +288,17 @@ func TestCoreEdgeBindFormParameterDepthAndMissingScalarPointer(t *testing.T) {
 		t.Fatalf("missing scalar pointer = %v, want a valid nil *int", got)
 	}
 
-	fileSrc := &nameSources{files: filesMap{"upload": nil}}
+	fileSrc := &nameSources{files: filesMap{"missing": nil}}
+	got, err = bindFormParameterDepth(reflect.TypeFor[*int](), "missing", fileSrc,
+		0, &formBindState{})
+	if err != nil {
+		t.Fatalf("bindFormParameterDepth(file-only scalar) error = %v", err)
+	}
+	if !got.IsValid() || got.Type() != reflect.TypeFor[*int]() || !got.IsNil() {
+		t.Fatalf("file-only scalar pointer = %v, want a valid nil *int", got)
+	}
+
+	fileSrc = &nameSources{files: filesMap{"upload": nil}}
 	fileValue, err := bindFormParameterDepth(fileHeaderPtr, "upload", fileSrc,
 		0, &formBindState{})
 	if err != nil {

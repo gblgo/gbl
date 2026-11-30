@@ -493,6 +493,9 @@ func TestFlatExactJSONDecoderMatchesSlowPath(t *testing.T) {
 		{name: "trailing data", body: `{}x`, wantErr: true},
 		{name: "invalid UTF-8 key", body: "{\"\xff\":1}"},
 		{name: "invalid JSON", body: `{"id":`, wantErr: true},
+		{name: "truncated unknown value", body: `{"unknown":`, wantErr: true},
+		{name: "truncated unknown array", body: `{"unknown":[`, wantErr: true},
+		{name: "truncated unknown object", body: `{"unknown":{"x":`, wantErr: true},
 		{name: "shape mismatch", body: `[]`, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -526,6 +529,12 @@ func TestFlatExactJSONDecoderMatchesSlowPath(t *testing.T) {
 	}
 	if (&jsonExactParser{data: []byte("[1]")}).decodeFlatScalar(reflect.TypeFor[[]int](), reflect.Value{}) {
 		t.Fatal("flat scalar decoder accepted an unsupported kind")
+	}
+	if (&jsonExactParser{data: []byte("{}"), index: 2}).validRawValue() {
+		t.Fatal("raw JSON value decoder accepted EOF")
+	}
+	if (&jsonExactParser{}).decodeFlatScalar(reflect.TypeFor[int](), reflect.New(reflect.TypeFor[int]()).Elem()) {
+		t.Fatal("flat scalar decoder accepted EOF")
 	}
 
 	for _, unsupported := range []reflect.Type{

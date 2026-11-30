@@ -398,6 +398,9 @@ func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.V
 			return false
 		}
 		p.index = skipJSONSpace(p.data, p.index+1)
+		if p.index == len(p.data) {
+			return false
+		}
 
 		var fieldIndex int
 		var exists bool
@@ -594,6 +597,9 @@ func (p *jsonExactParser) validValue(t reflect.Type) bool {
 }
 
 func (p *jsonExactParser) validRawValue() bool {
+	if p.index >= len(p.data) {
+		return false
+	}
 	switch p.data[p.index] {
 	case '"':
 		valid, _ := p.validString()

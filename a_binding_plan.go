@@ -180,11 +180,12 @@ func validateFormPointerExpansion(t reflect.Type) error {
 			return count, false
 		}
 		active[current] = true
-		total := pointers
+		total := pointers + 1
 		cyclic := false
 		for _, field := range structFieldsOf(current) {
 			count, childCyclic := expansion(field.typ)
 			cyclic = cyclic || childCyclic
+			total += formEmbeddedPointerAllocations(current, field.index)
 			if count > maxFormPointerExpansion || total > maxFormPointerExpansion-count {
 				total = maxFormPointerExpansion + 1
 				break
@@ -201,6 +202,23 @@ func validateFormPointerExpansion(t reflect.Type) error {
 		return fmt.Errorf("form pointer expansion for %s exceeds %d nodes", t, maxFormPointerExpansion)
 	}
 	return nil
+}
+
+// formEmbeddedPointerAllocations counts nil anonymous pointers that fieldByIndex
+// may allocate before binding a promoted leaf.
+func formEmbeddedPointerAllocations(root reflect.Type, index []int) int {
+	current := root
+	allocations := 0
+	for _, position := range index[:len(index)-1] {
+		field := current.Field(position)
+		if field.Type.Kind() == reflect.Pointer {
+			allocations++
+			current = field.Type.Elem()
+		} else {
+			current = field.Type
+		}
+	}
+	return allocations
 }
 
 // derefType strips pointer chains and rejects chains deeper than the binding
