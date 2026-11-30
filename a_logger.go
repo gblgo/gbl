@@ -57,12 +57,30 @@ func (l *loggerDecorator) recoverPanic(stage string, panicked *bool) {
 		return
 	}
 	recovered := recover()
-	if !loggerFailureReporting.CompareAndSwap(false, true) {
+	loggerFailureStateMu.Lock()
+	if loggerFailureReporting {
+		done := loggerFailureDone
+		loggerFailureStateMu.Unlock()
+		<-done
 		loggerFatal(1)
 		return
 	}
-	defer loggerFailureReporting.Store(false)
-	reportLoggerFailure(newLoggerFailure(stage, recovered))
+	done := make(chan struct{})
+	loggerFailureDone = done
+	loggerFailureReporting = true
+	loggerFailureStateMu.Unlock()
+
+	// Concurrent failures wait for the first diagnostic before any of them exits.
+	defer func() {
+		loggerFailureStateMu.Lock()
+		loggerFailureReporting = false
+		loggerFailureDone = nil
+		loggerFailureStateMu.Unlock()
+	}()
+	func() {
+		defer close(done)
+		reportLoggerFailure(newLoggerFailure(stage, recovered))
+	}()
 	loggerFatal(1)
 }
 
