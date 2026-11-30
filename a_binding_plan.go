@@ -86,6 +86,8 @@ type (
 		needsParse bool
 		// hasSSE is true when any parameter declares gbl.SSEWriter.
 		hasSSE bool
+		// hasWriter is true when any parameter declares an http.ResponseWriter shape.
+		hasWriter bool
 		// needsNames is true when at least one business or file parameter must be
 		// matched against the request by its handler parameter name. A lone struct
 		// or pointer-to-struct is self-describing: its fields come from reflection,
@@ -325,6 +327,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			plan.needsParse = true
 			plan.needsNames = true
 		case classWriter:
+			plan.hasWriter = true
 			if plan.writerOK == nil {
 				plan.writerOK = make([]bool, n)
 			}

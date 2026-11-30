@@ -160,12 +160,16 @@ func errorMediaTypeDepth(err any, depth int) string {
 // safeErrorMessage keeps user-defined Error methods from escaping a panic during
 // response rendering. The fallback is fixed and contains no recovered detail.
 func safeErrorMessage(err error) (message string) {
+	panicked := true
 	defer func() {
-		if recover() != nil {
+		if panicked {
+			_ = recover()
 			message = string(typeRecognitionError)
 		}
 	}()
-	return err.Error()
+	message = err.Error()
+	panicked = false
+	return message
 }
 
 // writeResponseAbort renders a framework-controlled halt during request-level
@@ -178,7 +182,7 @@ func (e *engine) writeResponseAbort(rw responseWriter, halt responseAbort) {
 		rw.writeHeader()
 		return
 	}
-	resetRepresentationHeaders(rw.Header())
+	resetRepresentationHeadersForStatus(rw.Header(), halt.status)
 	rw.Header().Set(contentType, textPlainCharset)
 	rw.WriteHeader(halt.status)
 	rw.writeHeader()
@@ -214,7 +218,7 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 		if code < http.StatusOK || code > 999 {
 			code = http.StatusInternalServerError
 		}
-		resetRepresentationHeaders(rw.Header())
+		resetRepresentationHeadersForStatus(rw.Header(), code)
 		if !bodyAllowedForStatus(code) {
 			rw.Header().Set(contentType, errorMediaType(payload))
 			rw.replaceStatus(code)
@@ -267,14 +271,17 @@ func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 		return
 	}
 
+	panicked := true
 	defer func() {
-		if renderPanic := recover(); renderPanic != nil {
+		if panicked {
+			renderPanic := recover()
 			e.logger.Error("panic rendering panicked", "original", err,
 				"render_error", renderPanic, "stack", string(debug.Stack()))
 			writeGeneric500(rw)
 		}
 	}()
 	e.renderPanic(rw, err)
+	panicked = false
 }
 
 // logRecoveredPanic records an unexpected panic without exposing it.

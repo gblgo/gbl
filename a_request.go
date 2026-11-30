@@ -85,10 +85,10 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 		return form, nil, nil, false, nil
 	}
 
-	originalBody := r.Body
 	if err := prepareRequestBody(w, r); err != nil {
 		return nil, nil, nil, false, err
 	}
+	replayRecordedRequestBody(r)
 
 	var (
 		form      *pooledForm
@@ -171,7 +171,7 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 				err: errors.New("multipart parsing rejected pre-populated Request.MultipartForm"),
 			}
 		}
-		if err := parseMultipartBody(r, boundary, maxUpload, memory, originalBody); err != nil {
+		if err := parseMultipartBody(r, boundary, maxUpload, memory); err != nil {
 			return nil, nil, nil, false, err
 		}
 		// Multipart ParseForm keeps query values before body values. PostForm
@@ -257,9 +257,9 @@ func (*multipartReplayBody) Close() error { return nil }
 // no larger than one file cannot contain an oversized file and skip the extra
 // multipart scan; larger bodies are validated before the standard parser can
 // spill file content to disk.
-func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64,
-	restoreBody io.ReadCloser) error {
-	body := r.Body
+func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64) error {
+	restoreBody := r.Body
+	body := restoreBody
 	if body == nil {
 		body = http.NoBody
 	}

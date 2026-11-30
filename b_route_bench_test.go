@@ -4,7 +4,11 @@
 
 package gbl
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 var (
 	routeTestMethodSink   httpMethod
@@ -14,6 +18,7 @@ var (
 	routeTestHandlerSink  *routeHandler
 	routeTestParamsSink   map[string]string
 	routeTestNamesSink    []string
+	routeTestRouteErrSink error
 )
 
 func BenchmarkRouteMethodOf(b *testing.B) {
@@ -76,6 +81,26 @@ func BenchmarkRouteDynamicMatch(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		routeTestHandlerSink, routeTestParamsSink = e.matchNode(methodGet, "/api/users/42/posts/7", params)
+	}
+}
+
+func BenchmarkRouteMixedStaticDynamicMatch(b *testing.B) {
+	e := newEngine()
+	logTestStoreLogger(e, testDiscardLogger{})
+	b.Cleanup(e.cancelStreams)
+	e.register(methodGet, "/api/users/me", routeTestNoArgHandler)
+	e.register(methodGet, "/api/users/:id/posts/:postID", routeTestNoArgHandler)
+	e.generateRoute()
+	request := httptest.NewRequest(http.MethodGet, "http://example.test/api/users/42/posts/7", nil)
+	params := make(map[string]string, 2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		routeTestHandlerSink, routeTestParamsSink, routeTestRouteErrSink = e.matchRequestNode(methodGet, request, params)
+	}
+	b.StopTimer()
+	if routeTestRouteErrSink != nil || routeTestHandlerSink == nil || routeTestParamsSink["id"] != "42" {
+		b.Fatal("mixed static/dynamic route did not match")
 	}
 }
 

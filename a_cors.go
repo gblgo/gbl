@@ -176,6 +176,7 @@ type corsResponseWriter struct {
 	allowCredentials bool
 	exposeHeaders    string
 	policySet        bool
+	clearPolicy      bool
 	ensured          bool
 }
 
@@ -198,12 +199,28 @@ func releaseCorsResponseWriter(w *corsResponseWriter) {
 	corsResponseWriterPool.Put(w)
 }
 
+func clearCorsPolicyHeaders(header http.Header) {
+	for _, field := range [...]string{
+		accessControlAllowOrigin,
+		accessControlAllowCredentials,
+		accessControlExposeHeaders,
+		accessControlAllowMethods,
+		accessControlAllowHeaders,
+		accessControlMaxAge,
+	} {
+		header.Del(field)
+	}
+}
+
 func (w *corsResponseWriter) ensurePolicy() {
 	if w.ensured {
 		return
 	}
 	for _, field := range w.varyFields {
 		ensureVaryHeader(w.Header(), field)
+	}
+	if w.clearPolicy {
+		clearCorsPolicyHeaders(w.Header())
 	}
 	if w.policySet {
 		header := w.Header()
@@ -237,6 +254,10 @@ func (w *corsResponseWriter) Write(data []byte) (int, error) {
 func (w *corsResponseWriter) WriteString(data string) (int, error) {
 	w.ensurePolicy()
 	return io.WriteString(w.ResponseWriter, data)
+}
+
+func (w *corsResponseWriter) supportsFlush() bool {
+	return supportsFlush(w.ResponseWriter)
 }
 
 func (w *corsResponseWriter) FlushError() error {
@@ -426,8 +447,9 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServeHTTP applies the CORS policy to a request: non-cross-origin requests and
-// disallowed-but-safe ones pass through to the engine unchanged, allowed
-// requests gain the CORS response headers, and a preflight is answered directly.
+// disallowed-but-safe ones pass through to the engine, with rejected responses
+// stripping application-supplied CORS policy headers. Allowed requests gain the
+// configured CORS response headers, and a preflight is answered directly.
 func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin := strings.TrimSpace(r.Header.Get(headerOrigin))
 	header := w.Header()
@@ -456,11 +478,18 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if corsWriter == nil {
+		corsWriter = acquireCorsResponseWriter(w)
+		defer releaseCorsResponseWriter(corsWriter)
+		w = corsWriter
+	}
+
 	// Match Origin
 	allowOrigin, allowed := ch.matchOrigin(origin)
 
 	// Not allowed origin
 	if !allowed {
+		corsWriter.clearPolicy = true
 		if preflight {
 			http.Error(w, corsOriginNotAllowed, http.StatusForbidden)
 			return
@@ -471,6 +500,7 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Simple cross-origin requests do not preflight, so enforce methods here too.
 	if !preflight && !ch.allowsMethod(r.Method) {
+		corsWriter.clearPolicy = true
 		ch.engine.serveHTTP(w, r)
 		return
 	}
@@ -486,11 +516,6 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		header.Set(accessControlExposeHeaders, ch.exposeHeaders)
 	}
 
-	if corsWriter == nil {
-		corsWriter = acquireCorsResponseWriter(w)
-		defer releaseCorsResponseWriter(corsWriter)
-		w = corsWriter
-	}
 	corsWriter.policySet = true
 	corsWriter.allowOrigin = allowOrigin
 	corsWriter.allowCredentials = ch.config.AllowCredentials

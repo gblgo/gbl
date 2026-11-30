@@ -234,6 +234,20 @@ func resetRepresentationHeaders(header http.Header) {
 	clearBodyMetadata(header)
 }
 
+// resetRepresentationHeadersForStatus preserves validators and range metadata
+// that remain meaningful when an abort replaces the response body.
+func resetRepresentationHeadersForStatus(header http.Header, status int) {
+	etag := header.Get("Etag")
+	contentRange := header.Get("Content-Range")
+	resetRepresentationHeaders(header)
+	if status == http.StatusNotModified && etag != empty {
+		header.Set("Etag", etag)
+	}
+	if status == http.StatusRequestedRangeNotSatisfiable && contentRange != empty {
+		header.Set("Content-Range", contentRange)
+	}
+}
+
 // size reports how many body bytes have been written so far.
 func (rw *pooledResponseWriter) size() int { return rw.bytesWritten }
 
@@ -306,6 +320,9 @@ func (rw *pooledResponseWriter) FlushError() error {
 // supportsFlush reports whether the Unwrap chain exposes FlushError or Flusher.
 func supportsFlush(w http.ResponseWriter) bool {
 	for w != nil {
+		if supporter, ok := w.(interface{ supportsFlush() bool }); ok {
+			return supporter.supportsFlush()
+		}
 		if _, ok := w.(interface{ FlushError() error }); ok {
 			return true
 		}
@@ -365,4 +382,123 @@ func (rw *pooledResponseWriter) Push(target string, opts *http.PushOptions) erro
 // capabilities this wrapper does not forward, such as SetWriteDeadline.
 func (rw *pooledResponseWriter) Unwrap() http.ResponseWriter {
 	return rw.w
+}
+
+// responseWriterView exposes only capabilities supported by the underlying sink.
+// Flush remains available through ResponseController and the traditional Flusher
+// shape; Hijack and Push use distinct pooled views.
+type responseWriterView struct {
+	http.ResponseWriter
+}
+
+func (w *responseWriterView) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *responseWriterView) Flush()                      { _ = w.FlushError() }
+func (w *responseWriterView) WriteString(data string) (int, error) {
+	return io.WriteString(w.ResponseWriter, data)
+}
+func (w *responseWriterView) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+type hijackResponseWriterView struct{ *responseWriterView }
+
+func (w *hijackResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+type pushResponseWriterView struct{ *responseWriterView }
+
+func (w *pushResponseWriterView) Push(target string, opts *http.PushOptions) error {
+	return w.ResponseWriter.(http.Pusher).Push(target, opts)
+}
+
+type hijackPushResponseWriterView struct{ *responseWriterView }
+
+func (w *hijackPushResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *hijackPushResponseWriterView) Push(target string, opts *http.PushOptions) error {
+	return w.ResponseWriter.(http.Pusher).Push(target, opts)
+}
+
+var (
+	responseWriterViewPool = sync.Pool{New: func() any { return new(responseWriterView) }}
+	hijackWriterViewPool   = sync.Pool{New: func() any {
+		return &hijackResponseWriterView{responseWriterView: new(responseWriterView)}
+	}}
+	pushWriterViewPool = sync.Pool{New: func() any {
+		return &pushResponseWriterView{responseWriterView: new(responseWriterView)}
+	}}
+	hijackPushWriterViewPool = sync.Pool{New: func() any {
+		return &hijackPushResponseWriterView{responseWriterView: new(responseWriterView)}
+	}}
+)
+
+func supportsHijack(w http.ResponseWriter) bool {
+	for w != nil {
+		if _, ok := w.(http.Hijacker); ok {
+			return true
+		}
+		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = unwrapper.Unwrap()
+	}
+	return false
+}
+
+func supportsPush(w http.ResponseWriter) bool {
+	for w != nil {
+		if _, ok := w.(http.Pusher); ok {
+			return true
+		}
+		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = unwrapper.Unwrap()
+	}
+	return false
+}
+
+func (rw *pooledResponseWriter) acquirePublicResponseWriter() http.ResponseWriter {
+	hijack := supportsHijack(rw.w)
+	push := supportsPush(rw.w)
+	switch {
+	case hijack && push:
+		view := hijackPushWriterViewPool.Get().(*hijackPushResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	case hijack:
+		view := hijackWriterViewPool.Get().(*hijackResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	case push:
+		view := pushWriterViewPool.Get().(*pushResponseWriterView)
+		view.ResponseWriter = rw
+		return view
+	default:
+		view := responseWriterViewPool.Get().(*responseWriterView)
+		view.ResponseWriter = rw
+		return view
+	}
+}
+
+func releasePublicResponseWriter(w http.ResponseWriter) {
+	switch view := w.(type) {
+	case *hijackPushResponseWriterView:
+		view.ResponseWriter = nil
+		hijackPushWriterViewPool.Put(view)
+	case *hijackResponseWriterView:
+		view.ResponseWriter = nil
+		hijackWriterViewPool.Put(view)
+	case *pushResponseWriterView:
+		view.ResponseWriter = nil
+		pushWriterViewPool.Put(view)
+	case *responseWriterView:
+		view.ResponseWriter = nil
+		responseWriterViewPool.Put(view)
+	}
 }

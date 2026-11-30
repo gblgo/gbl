@@ -7,6 +7,7 @@ package gbl
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -125,6 +128,22 @@ func (w *responseTestPushWriter) Push(target string, opts *http.PushOptions) err
 	w.targets = append(w.targets, target)
 	w.options = append(w.options, opts)
 	return w.err
+}
+
+type responseTestHijackPushWriter struct {
+	*responseTestWriter
+	conn     net.Conn
+	buffered *bufio.ReadWriter
+	targets  []string
+}
+
+func (w *responseTestHijackPushWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, w.buffered, nil
+}
+
+func (w *responseTestHijackPushWriter) Push(target string, _ *http.PushOptions) error {
+	w.targets = append(w.targets, target)
+	return nil
 }
 
 type responseTestControllerWriter struct {
@@ -278,6 +297,14 @@ func (responseTestBadJSON) MarshalJSON() ([]byte, error) {
 type responseTestPanicJSON struct{}
 
 func (responseTestPanicJSON) MarshalJSON() ([]byte, error) { panic("payload marshal boom") }
+
+type responseTestNilPanicError struct{}
+
+func (responseTestNilPanicError) Error() string { panic(nil) }
+
+type responseTestNilPanicJSON struct{}
+
+func (responseTestNilPanicJSON) MarshalJSON() ([]byte, error) { panic(nil) }
 
 type responseTestStructError struct {
 	Message string
@@ -699,6 +726,141 @@ func TestResponsePipelineNoReturnPreservesContentType(t *testing.T) {
 		t.Fatalf("pipeline leaked a panic: %v", escaped)
 	}
 	responseTestCheckResponse(t, rec, http.StatusCreated, "", "application/x-responseTest")
+}
+
+func TestResponsePipelineReturnPreservesExplicitContentType(t *testing.T) {
+	tests := []struct {
+		name      string
+		handler   any
+		body      string
+		mediaType string
+	}{
+		{name: "string", handler: func(w http.ResponseWriter) string {
+			w.Header().Set(contentType, "image/svg+xml")
+			return "<svg/>"
+		}, body: "<svg/>", mediaType: "image/svg+xml"},
+		{name: "bytes", handler: func(w http.ResponseWriter) []byte {
+			w.Header().Set(contentType, "application/octet-stream")
+			return []byte{0, 1, 2}
+		}, body: string([]byte{0, 1, 2}), mediaType: "application/octet-stream"},
+		{name: "struct", handler: func(w http.ResponseWriter) responseTestPayload {
+			w.Header().Set(contentType, "application/vnd.responseTest+json")
+			return responseTestPayload{Name: "alpha", Count: 2}
+		}, body: `{"name":"alpha","count":2}`, mediaType: "application/vnd.responseTest+json"},
+		{name: "deleted provisional", handler: func(w http.ResponseWriter) string {
+			w.Header().Del(contentType)
+			return "plain"
+		}, body: "plain", mediaType: textPlainCharset},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := testNewEngine(t)
+			e.register(methodGet, "/responseTest", tt.handler)
+			e.generateRoute()
+			rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+			if escaped != nil {
+				t.Fatalf("pipeline leaked a panic: %v", escaped)
+			}
+			responseTestCheckResponse(t, rec, http.StatusOK, tt.body, tt.mediaType)
+		})
+	}
+
+	t.Run("middleware explicit type", func(t *testing.T) {
+		e := testNewEngine(t)
+		e.use(func(c *Context) {
+			c.writer.Header().Set(contentType, "image/svg+xml")
+			c.Next()
+		})
+		e.register(methodGet, "/responseTest", func() string { return "<svg/>" })
+		e.generateRoute()
+		rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+		if escaped != nil {
+			t.Fatalf("pipeline leaked a panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, rec, http.StatusOK, "<svg/>", "image/svg+xml")
+	})
+}
+
+func TestResponsePipelineErrorsOverrideExplicitContentType(t *testing.T) {
+	t.Run("panic", func(t *testing.T) {
+		e := testNewEngine(t)
+		e.setLogger(&responseTestLogger{})
+		e.register(methodGet, "/responseTest", func(w http.ResponseWriter) string {
+			w.Header().Set(contentType, "image/png")
+			panic("responseTest secret")
+		})
+		e.generateRoute()
+		rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+		if escaped != nil {
+			t.Fatalf("pipeline leaked a panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, rec, http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError), textPlainCharset)
+	})
+
+	t.Run("serialization failure", func(t *testing.T) {
+		e := testNewEngine(t)
+		e.setLogger(&responseTestLogger{})
+		e.register(methodGet, "/responseTest", func(w http.ResponseWriter) responseTestBadJSON {
+			w.Header().Set(contentType, "image/png")
+			return responseTestBadJSON{}
+		})
+		e.generateRoute()
+		rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+		if escaped != nil {
+			t.Fatalf("pipeline leaked a panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, rec, http.StatusInternalServerError, responseSerializationFailed, textPlainCharset)
+	})
+
+	t.Run("string abort", func(t *testing.T) {
+		e := testNewEngine(t)
+		e.setLogger(&responseTestLogger{})
+		e.register(methodGet, "/responseTest", func(w http.ResponseWriter, c *Context) string {
+			w.Header().Set(contentType, "image/png")
+			c.AbortWithStatusString(http.StatusConflict, "conflict")
+			return "unreachable"
+		})
+		e.generateRoute()
+		rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+		if escaped != nil {
+			t.Fatalf("pipeline leaked a panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, rec, http.StatusConflict, "conflict", textPlainCharset)
+	})
+
+	t.Run("json abort", func(t *testing.T) {
+		e := testNewEngine(t)
+		e.setLogger(&responseTestLogger{})
+		e.register(methodGet, "/responseTest", func(w http.ResponseWriter, c *Context) string {
+			w.Header().Set(contentType, "image/png")
+			c.AbortWithStatusJSON(http.StatusConflict, map[string]string{"error": "conflict"})
+			return "unreachable"
+		})
+		e.generateRoute()
+		rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+		if escaped != nil {
+			t.Fatalf("pipeline leaked a panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, rec, http.StatusConflict, `{"error":"conflict"}`, applicationJsonCharset)
+	})
+
+	t.Run("panic processor", func(t *testing.T) {
+		e := testNewEngine(t)
+		e.setLogger(&responseTestLogger{})
+		e.setPanicProcessor(func(any) (any, HttpStatus) {
+			return map[string]string{"error": "handled"}, HttpStatus(http.StatusConflict)
+		})
+		e.register(methodGet, "/responseTest", func(w http.ResponseWriter) string {
+			w.Header().Set(contentType, "image/png")
+			panic("responseTest secret")
+		})
+		e.generateRoute()
+		rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+		if escaped != nil {
+			t.Fatalf("pipeline leaked a panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, rec, http.StatusConflict, `{"error":"handled"}`, applicationJsonCharset)
+	})
 }
 
 func TestResponsePipelineNoReturnUsesDefaultContentType(t *testing.T) {
@@ -1187,6 +1349,133 @@ func TestResponseWriterHijack(t *testing.T) {
 	})
 }
 
+func TestResponseWriterPublicViewsMatchCapabilities(t *testing.T) {
+	tests := []struct {
+		name       string
+		newSink    func() http.ResponseWriter
+		wantHijack bool
+		wantPush   bool
+	}{
+		{name: "neither", newSink: func() http.ResponseWriter { return responseTestNewWriter() }},
+		{name: "hijack", newSink: func() http.ResponseWriter {
+			return &responseTestHijackWriter{responseTestWriter: responseTestNewWriter()}
+		}, wantHijack: true},
+		{name: "push", newSink: func() http.ResponseWriter {
+			return &responseTestPushWriter{responseTestWriter: responseTestNewWriter()}
+		}, wantPush: true},
+		{name: "both", newSink: func() http.ResponseWriter {
+			return &responseTestHijackPushWriter{responseTestWriter: responseTestNewWriter()}
+		}, wantHijack: true, wantPush: true},
+		{name: "unwrapped hijack", newSink: func() http.ResponseWriter {
+			return &responseTestUnwrapWriter{ResponseWriter: &responseTestHijackWriter{
+				responseTestWriter: responseTestNewWriter(),
+			}}
+		}, wantHijack: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sink := tt.newSink()
+			writer := &pooledResponseWriter{w: sink}
+			view := writer.acquirePublicResponseWriter()
+			_, hijack := view.(http.Hijacker)
+			_, push := view.(http.Pusher)
+			if hijack != tt.wantHijack || push != tt.wantPush {
+				t.Fatalf("public capabilities = (hijack=%t push=%t), want (%t %t)",
+					hijack, push, tt.wantHijack, tt.wantPush)
+			}
+			if unwrapper, ok := view.(interface{ Unwrap() http.ResponseWriter }); !ok || unwrapper.Unwrap() != writer {
+				t.Fatal("public writer lost ResponseController unwrapping")
+			}
+			if _, ok := view.(http.Flusher); !ok {
+				t.Fatal("public writer lost Flusher compatibility")
+			}
+			if hijack {
+				if _, _, err := view.(http.Hijacker).Hijack(); err != nil {
+					t.Fatalf("public Hijack: %v", err)
+				}
+			}
+			if push {
+				if err := view.(http.Pusher).Push("/asset", nil); err != nil {
+					t.Fatalf("public Push: %v", err)
+				}
+			}
+			releasePublicResponseWriter(view)
+		})
+	}
+	if supportsHijack(nil) || supportsPush(nil) {
+		t.Fatal("nil writer advertised optional capabilities")
+	}
+}
+
+type responseTestHijackResponseWriter interface {
+	http.ResponseWriter
+	http.Hijacker
+}
+
+func TestResponseWriterInjectedViewMatchesCapabilities(t *testing.T) {
+	t.Run("unsupported optional capability is rejected", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		e.register(methodGet, "/writer", func(responseTestHijackResponseWriter) string { return "unreachable" })
+		e.generateRoute()
+		recorder, escaped := responseTestServe(t, e, http.MethodGet, "/writer", empty, empty)
+		if escaped != nil || recorder.Code != http.StatusBadRequest {
+			t.Fatalf("response = (%d, %v), want binding rejection", recorder.Code, escaped)
+		}
+	})
+
+	t.Run("supported optional capability is injected", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		e.register(methodGet, "/writer", func(w responseTestHijackResponseWriter) string {
+			if _, ok := any(w).(http.Hijacker); !ok {
+				return "unsupported"
+			}
+			return "supported"
+		})
+		e.generateRoute()
+		sink := &responseTestHijackWriter{responseTestWriter: responseTestNewWriter()}
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/writer", nil)
+		e.ServeHTTP(sink, request)
+		if sink.finalStatus != http.StatusOK || sink.body.String() != "supported" {
+			t.Fatalf("response = (%d, %q), want 200 supported", sink.finalStatus, sink.body.String())
+		}
+	})
+
+	t.Run("ordinary writer sees actual optional capabilities", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		e.register(methodGet, "/writer", func(w http.ResponseWriter) string {
+			_, hijack := w.(http.Hijacker)
+			_, push := w.(http.Pusher)
+			return fmt.Sprintf("%t,%t", hijack, push)
+		})
+		e.generateRoute()
+		sink := responseTestNewWriter()
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/writer", nil)
+		e.ServeHTTP(sink, request)
+		if sink.finalStatus != http.StatusOK || sink.body.String() != "false,false" {
+			t.Fatalf("response = (%d, %q), want 200 false,false", sink.finalStatus, sink.body.String())
+		}
+	})
+}
+
+func TestResponseWriterPublicViewFlushError(t *testing.T) {
+	sink := &responseTestFlushErrorWriter{responseTestWriter: responseTestNewWriter()}
+	writer := &pooledResponseWriter{w: sink}
+	view := writer.acquirePublicResponseWriter()
+	defer releasePublicResponseWriter(view)
+	if n, err := view.(io.StringWriter).WriteString("view"); err != nil || n != len("view") {
+		t.Fatalf("public WriteString = (%d, %v)", n, err)
+	}
+	if err := view.(interface{ FlushError() error }).FlushError(); err != nil {
+		t.Fatalf("public FlushError: %v", err)
+	}
+	if sink.flushCalls != 1 {
+		t.Fatalf("underlying flush calls = %d, want 1", sink.flushCalls)
+	}
+}
+
 func TestResponseWriterPush(t *testing.T) {
 	t.Run("forwards target and options through unwrap", func(t *testing.T) {
 		sink := responseTestNewWriter()
@@ -1654,6 +1943,67 @@ func TestResponsePanicProcessorPayloadPanicIsContained(t *testing.T) {
 	}
 }
 
+func TestResponsePanicNilSecondaryUnderPanicNilMode(t *testing.T) {
+	const childEnv = "GBL_TEST_RESPONSE_PANICNIL_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		t.Run("safe error message", func(t *testing.T) {
+			if got := safeErrorMessage(responseTestNilPanicError{}); got != string(typeRecognitionError) {
+				t.Fatalf("safeErrorMessage = %q, want fallback", got)
+			}
+		})
+		t.Run("processor", func(t *testing.T) {
+			e := testNewEngine(t)
+			e.setLogger(&responseTestLogger{})
+			e.setPanicProcessor(func(any) (any, HttpStatus) { panic(nil) })
+			sink := responseTestNewWriter()
+			rw := &pooledResponseWriter{w: sink}
+			escaped := responseTestCatchPanic(e, rw, func() { panic("original") })
+			if escaped != nil || rw.status() != http.StatusInternalServerError ||
+				sink.body.String() != http.StatusText(http.StatusInternalServerError) {
+				t.Fatalf("processor nil panic = (%v, %d, %q)", escaped, rw.status(), sink.body.String())
+			}
+		})
+		t.Run("payload error", func(t *testing.T) {
+			e := testNewEngine(t)
+			e.setLogger(&responseTestLogger{})
+			e.setPanicProcessor(func(any) (any, HttpStatus) {
+				return responseTestNilPanicError{}, HttpStatus(http.StatusBadRequest)
+			})
+			sink := responseTestNewWriter()
+			rw := &pooledResponseWriter{w: sink}
+			escaped := responseTestCatchPanic(e, rw, func() { panic("original") })
+			if escaped != nil || rw.status() != http.StatusBadRequest ||
+				sink.body.String() != string(typeRecognitionError) {
+				t.Fatalf("payload error nil panic = (%v, %d, %q)", escaped, rw.status(), sink.body.String())
+			}
+		})
+		t.Run("payload json", func(t *testing.T) {
+			e := testNewEngine(t)
+			e.setLogger(&responseTestLogger{})
+			e.setPanicProcessor(func(any) (any, HttpStatus) {
+				return responseTestNilPanicJSON{}, HttpStatus(http.StatusBadRequest)
+			})
+			sink := responseTestNewWriter()
+			rw := &pooledResponseWriter{w: sink}
+			escaped := responseTestCatchPanic(e, rw, func() { panic("original") })
+			if escaped != nil || rw.status() != http.StatusInternalServerError ||
+				sink.body.String() != http.StatusText(http.StatusInternalServerError) {
+				t.Fatalf("payload JSON nil panic = (%v, %d, %q)", escaped, rw.status(), sink.body.String())
+			}
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestResponsePanicNilSecondaryUnderPanicNilMode$")
+	cmd.Env = append(os.Environ(), childEnv+"=1", "GODEBUG=panicnil=1")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("panic(nil) child failed: %v; output: %s", err, output)
+	}
+}
+
 func TestWriteGeneric500DoesNotRewriteCommittedResponse(t *testing.T) {
 	for _, state := range []string{"written", "flushed", "hijacked"} {
 		t.Run(state, func(t *testing.T) {
@@ -1684,7 +2034,7 @@ func TestResponsePipelineAbortAfterNextSuppressesStagedResult(t *testing.T) {
 	e.use(func(c *Context) {
 		c.Next()
 		result = c.Result()
-		c.Abort()
+		c.AbortWithStatusString(http.StatusOK, "")
 	})
 	e.register(methodGet, "/responseTest", func() string { return "staged" })
 	e.generateRoute()
@@ -1705,7 +2055,7 @@ func TestResponsePipelineAbortAfterNextCommitsStagedStatus(t *testing.T) {
 	e.use(func(c *Context) {
 		c.Next()
 		c.writer.WriteHeader(http.StatusCreated)
-		c.Abort()
+		c.AbortWithStatusString(http.StatusConflict, "replacement")
 	})
 	e.register(methodGet, "/responseTest", func() string { return "suppressed" })
 	e.generateRoute()
@@ -1924,6 +2274,28 @@ func TestResponsePanicProcessorSkippedAfterCommit(t *testing.T) {
 				t.Fatalf("committed panic log entries = %+v, want one", entries)
 			}
 		})
+	}
+}
+
+func TestResponseExplicitAbortSkipsPanicProcessor(t *testing.T) {
+	e := testNewEngine(t)
+	calls := 0
+	e.setPanicProcessor(func(any) (any, HttpStatus) {
+		calls++
+		return "replacement", HttpStatus(http.StatusTeapot)
+	})
+	e.register(methodGet, "/responseTest", func(c *Context) {
+		c.AbortWithStatusString(http.StatusConflict, "explicit")
+	})
+	e.generateRoute()
+
+	rec, escaped := responseTestServe(t, e, http.MethodGet, "/responseTest", "", "")
+	if escaped != nil {
+		t.Fatalf("pipeline leaked a panic: %v", escaped)
+	}
+	responseTestCheckResponse(t, rec, http.StatusConflict, "explicit", textPlainCharset)
+	if calls != 0 {
+		t.Fatalf("PanicProcessor calls = %d, want 0 for committed explicit abort", calls)
 	}
 }
 

@@ -69,6 +69,16 @@ func ctxTestNewContext(handlers ...HandlerFunc) (*Context, *responseTestWriter) 
 	return c, sink
 }
 
+func ctxTestRequireTermination(t *testing.T, fn func()) responseAbort {
+	t.Helper()
+	recovered := responseTestCapturePanic(fn)
+	halt, ok := recovered.(responseAbort)
+	if !ok {
+		t.Fatalf("termination panic = %#v, want responseAbort", recovered)
+	}
+	return halt
+}
+
 func TestContextNextRunsOnionChainOnce(t *testing.T) {
 	var order []string
 	endpoint := func(c *Context) {
@@ -101,50 +111,57 @@ func TestContextNextRunsOnionChainOnce(t *testing.T) {
 	}
 }
 
-func TestContextAbortSkipsRemainingChain(t *testing.T) {
+func TestContextAbortWithStatusStringStopsChainAndUnwind(t *testing.T) {
 	var order []string
-	c, _ := ctxTestNewContext(
+	deferred := false
+	c, sink := ctxTestNewContext(
 		func(c *Context) {
+			defer func() { deferred = true }()
 			order = append(order, "outer:before")
 			c.Next()
 			order = append(order, "outer:after")
 		},
 		func(c *Context) {
 			order = append(order, "aborter")
-			c.Abort()
+			c.AbortWithStatusString(http.StatusForbidden, "denied")
 			order = append(order, "aborter:after")
 		},
 		func(c *Context) { order = append(order, "skipped") },
 	)
 
-	if c.Aborted() {
-		t.Fatal("fresh context is aborted")
+	halt := ctxTestRequireTermination(t, c.Next)
+	if halt.status != http.StatusForbidden {
+		t.Fatalf("termination status = %d, want %d", halt.status, http.StatusForbidden)
 	}
-	c.Next()
-	c.Next()
-
-	want := []string{"outer:before", "aborter", "aborter:after", "outer:after"}
+	want := []string{"outer:before", "aborter"}
 	if !reflect.DeepEqual(order, want) {
 		t.Fatalf("abort order = %v, want %v", order, want)
 	}
-	if !c.Aborted() {
-		t.Fatal("Aborted = false after Abort")
+	if !c.chainStopped() {
+		t.Fatal("AbortWithStatusString did not stop the chain")
+	}
+	if !deferred {
+		t.Fatal("AbortWithStatusString skipped deferred cleanup")
+	}
+	if sink.finalStatus != http.StatusForbidden || sink.body.String() != "denied" {
+		t.Fatalf("response = (%d, %q), want (403, denied)", sink.finalStatus, sink.body.String())
 	}
 }
 
-func TestContextAbortBeforeNextIsTerminal(t *testing.T) {
+func TestContextAbortWithStatusStringBeforeNextIsTerminal(t *testing.T) {
 	called := false
 	c, _ := ctxTestNewContext(func(*Context) { called = true })
-	c.Abort()
+	ctxTestRequireTermination(t, func() {
+		c.AbortWithStatusString(http.StatusNoContent, "")
+	})
 	c.Next()
-	c.Abort()
 	c.Next()
 
 	if called {
-		t.Fatal("handler ran after Abort")
+		t.Fatal("handler ran after AbortWithStatusString")
 	}
-	if !c.Aborted() {
-		t.Fatal("repeated Abort cleared the stopped state")
+	if !c.chainStopped() {
+		t.Fatal("repeated Next cleared the stopped state")
 	}
 }
 
@@ -452,12 +469,12 @@ func TestContextAbortWithStatusString(t *testing.T) {
 				func(c *Context) { c.AbortWithStatusString(tc.status, tc.body) },
 				func(*Context) { called = true },
 			)
-			c.Next()
+			ctxTestRequireTermination(t, c.Next)
 			if called {
 				t.Fatal("handler ran after AbortWithStatusString")
 			}
-			if !c.Aborted() {
-				t.Fatal("AbortWithStatusString did not abort the chain")
+			if !c.chainStopped() {
+				t.Fatal("AbortWithStatusString did not stop the chain")
 			}
 			if got := c.StatusCode(); got != tc.status {
 				t.Fatalf("StatusCode = %d, want %d", got, tc.status)
@@ -477,9 +494,9 @@ func TestContextAbortWithStatusJSON(t *testing.T) {
 		c, sink := ctxTestNewContext(func(c *Context) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, map[string]string{"reason": "bad"})
 		})
-		c.Next()
-		if !c.Aborted() || c.StatusCode() != http.StatusBadRequest {
-			t.Fatalf("aborted/status = (%v, %d), want (true, 400)", c.Aborted(), c.StatusCode())
+		ctxTestRequireTermination(t, c.Next)
+		if !c.chainStopped() || c.StatusCode() != http.StatusBadRequest {
+			t.Fatalf("stopped/status = (%v, %d), want (true, 400)", c.chainStopped(), c.StatusCode())
 		}
 		if got, want := sink.body.String(), `{"reason":"bad"}`; got != want {
 			t.Fatalf("body = %q, want %q", got, want)
@@ -493,7 +510,7 @@ func TestContextAbortWithStatusJSON(t *testing.T) {
 		c, sink := ctxTestNewContext(func(c *Context) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, nil)
 		})
-		c.Next()
+		ctxTestRequireTermination(t, c.Next)
 		if got := sink.body.String(); got != "null" {
 			t.Fatalf("body = %q, want null", got)
 		}
@@ -504,12 +521,45 @@ func TestContextAbortWithStatusJSON(t *testing.T) {
 			c, sink := ctxTestNewContext(func(c *Context) {
 				c.AbortWithStatusJSON(status, map[string]bool{"hidden": true})
 			})
-			c.Next()
-			if sink.body.Len() != 0 || c.StatusCode() != status || !c.Aborted() {
-				t.Fatalf("status %d: body=%q status=%d aborted=%v", status, sink.body.String(), c.StatusCode(), c.Aborted())
+			ctxTestRequireTermination(t, c.Next)
+			if sink.body.Len() != 0 || c.StatusCode() != status || !c.chainStopped() {
+				t.Fatalf("status %d: body=%q status=%d stopped=%v", status, sink.body.String(), c.StatusCode(), c.chainStopped())
 			}
 		}
 	})
+}
+
+func TestContextAbortPreservesStatusMetadata(t *testing.T) {
+	for _, method := range []string{"string", "json"} {
+		t.Run(method+"/not modified", func(t *testing.T) {
+			c, sink := ctxTestNewContext(func(c *Context) {
+				c.writer.Header().Set("Etag", `"v1"`)
+				if method == "string" {
+					c.AbortWithStatusString(http.StatusNotModified, "")
+				} else {
+					c.AbortWithStatusJSON(http.StatusNotModified, map[string]bool{"hidden": true})
+				}
+			})
+			ctxTestRequireTermination(t, c.Next)
+			if got := sink.header.Get("Etag"); got != `"v1"` {
+				t.Fatalf("ETag = %q, want preserved validator", got)
+			}
+		})
+		t.Run(method+"/range not satisfiable", func(t *testing.T) {
+			c, sink := ctxTestNewContext(func(c *Context) {
+				c.writer.Header().Set("Content-Range", "bytes */10")
+				if method == "string" {
+					c.AbortWithStatusString(http.StatusRequestedRangeNotSatisfiable, "range")
+				} else {
+					c.AbortWithStatusJSON(http.StatusRequestedRangeNotSatisfiable, map[string]string{"error": "range"})
+				}
+			})
+			ctxTestRequireTermination(t, c.Next)
+			if got := sink.header.Get("Content-Range"); got != "bytes */10" {
+				t.Fatalf("Content-Range = %q, want preserved range", got)
+			}
+		})
+	}
 }
 
 func TestContextAbortWithStatusJSONSerializationFailure(t *testing.T) {
@@ -517,7 +567,7 @@ func TestContextAbortWithStatusJSONSerializationFailure(t *testing.T) {
 	aborted := false
 	handlerCalled := false
 	e.use(func(c *Context) {
-		defer func() { aborted = c.Aborted() }()
+		defer func() { aborted = c.chainStopped() }()
 		c.AbortWithStatusJSON(http.StatusBadRequest, make(chan int))
 	})
 	e.register(methodGet, "/ctxTest", func() { handlerCalled = true })
@@ -540,12 +590,13 @@ func TestContextAbortForbiddenStatusSkipsJSONSerialization(t *testing.T) {
 	c, sink := ctxTestNewContext(func(c *Context) {
 		c.AbortWithStatusJSON(http.StatusNoContent, make(chan int))
 	})
-	if recovered := responseTestCapturePanic(c.Next); recovered != nil {
-		t.Fatalf("AbortWithStatusJSON escaped panic for forbidden body: %v", recovered)
+	halt := ctxTestRequireTermination(t, c.Next)
+	if halt.status != http.StatusNoContent {
+		t.Fatalf("termination status = %d, want 204", halt.status)
 	}
 
-	if !c.Aborted() {
-		t.Fatal("AbortWithStatusJSON did not abort the chain")
+	if !c.chainStopped() {
+		t.Fatal("AbortWithStatusJSON did not stop the chain")
 	}
 	if got := c.StatusCode(); got != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", got)
@@ -592,8 +643,8 @@ func TestContextAbortMethodsPreservePriorState(t *testing.T) {
 						c.AbortWithStatusJSON(http.StatusConflict, make(chan int))
 					}
 				})
-				c.Next()
-				if !c.Aborted() {
+				ctxTestRequireTermination(t, c.Next)
+				if !c.chainStopped() {
 					t.Fatal("abort did not stop the chain")
 				}
 

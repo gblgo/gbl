@@ -110,7 +110,7 @@ func TestMiddlewareEdgeCompressSkipsAbortedResult(t *testing.T) {
 	e := mwTestNewEngine(t, func() string { return strings.Repeat("compressible", 200) },
 		Compress(DefaultCompression), func(c *Context) {
 			c.Next()
-			c.Abort()
+			c.stopChain()
 		})
 	rec := mwTestGzipResponse(e, encodingGzip)
 	if calls != 0 {

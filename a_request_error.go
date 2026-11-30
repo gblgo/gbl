@@ -52,6 +52,23 @@ func requestErrorResponse(err error) (status int, body string) {
 	return http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError)
 }
 
+func isRequestBodyTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.Is(err, requestBodyTooLargeError) || errors.As(err, &maxBytesErr)
+}
+
+// closeBodyLimitConnection prevents HTTP/1 connection reuse when the request
+// body exceeded its cap. HTTP/2 stream cancellation does not use Connection.
+func closeBodyLimitConnection(r *http.Request, w http.ResponseWriter) {
+	if r == nil || r.ProtoMajor != 1 {
+		return
+	}
+	r.Close = true
+	if w != nil {
+		w.Header().Set("Connection", "close")
+	}
+}
+
 // classifyBodyReadError separates client truncation and size violations from
 // internal body I/O failures across every request parser.
 func classifyBodyReadError(err error) error {

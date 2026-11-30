@@ -1176,6 +1176,101 @@ func TestSSEErrorCallbackWaitsForInflightSend(t *testing.T) {
 	writer.complete()
 }
 
+func TestSSECallbacksRegisteredDuringFailureDrain(t *testing.T) {
+	writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
+	sseTestStart(t, writer, sink)
+	marshalEntered := make(chan struct{}, 1)
+	marshalRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(marshalRelease) }) }
+	t.Cleanup(release)
+	queuedResult := make(chan error, 1)
+	go func() {
+		queuedResult <- writer.Send(sseTestBlockingJSON{entered: marshalEntered, release: marshalRelease})
+	}()
+	testWait(t, marshalEntered, "queued Send to enter MarshalJSON")
+
+	failure := errors.New("stream failed while draining")
+	sink.setWriteErr(failure)
+	if err := writer.Send("fail"); !errors.Is(err, failure) {
+		t.Fatalf("failing Send error = %v, want %v", err, failure)
+	}
+	errorResult := make(chan error, 1)
+	completeResult := make(chan struct{}, 1)
+	writer.OnError(func(err error) { errorResult <- err })
+	writer.OnComplete(func() { completeResult <- struct{}{} })
+	_, errorNotified, completeNotified, drained := sseTestCallbackState(writer)
+	if errorNotified || completeNotified || drained {
+		t.Fatalf("callbacks ran during drain: error=%t complete=%t drained=%t",
+			errorNotified, completeNotified, drained)
+	}
+	sseTestRequireNoValue(t, errorResult, "error callback during drain")
+	sseTestRequireNoValue(t, completeResult, "completion callback during drain")
+
+	release()
+	if err := testWait(t, queuedResult, "queued Send to finish"); !errors.Is(err, failure) {
+		t.Fatalf("queued Send error = %v, want %v", err, failure)
+	}
+	if got := testWait(t, errorResult, "error callback after drain"); !errors.Is(got, failure) {
+		t.Fatalf("OnError = %v, want %v", got, failure)
+	}
+	sseTestRequireNoValue(t, completeResult, "completion before handler exit")
+	writer.complete()
+	testWait(t, completeResult, "completion after handler exit")
+}
+
+func TestSSEFailAndCompleteRaceNotifiesOnce(t *testing.T) {
+	for range 32 {
+		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
+		sseTestStart(t, writer, sink)
+		failure := errors.New("racing stream failure")
+		errorResult := make(chan error, 2)
+		completeResult := make(chan struct{}, 2)
+		writer.OnError(func(err error) {
+			select {
+			case errorResult <- err:
+			default:
+				t.Error("duplicate OnError callback")
+			}
+		})
+		writer.OnComplete(func() {
+			select {
+			case completeResult <- struct{}{}:
+			default:
+				t.Error("duplicate OnComplete callback")
+			}
+		})
+		gate := make(chan struct{})
+		done := make(chan struct{}, 2)
+		go func() {
+			<-gate
+			_ = writer.fail(failure)
+			done <- struct{}{}
+		}()
+		go func() {
+			<-gate
+			writer.complete()
+			done <- struct{}{}
+		}()
+		close(gate)
+		testWait(t, done, "fail to return")
+		testWait(t, done, "complete to return")
+		if got := testWait(t, errorResult, "racing OnError"); !errors.Is(got, failure) {
+			t.Fatalf("racing OnError = %v, want %v", got, failure)
+		}
+		testWait(t, completeResult, "racing OnComplete")
+		sseTestRequireNoValue(t, errorResult, "duplicate racing OnError")
+		sseTestRequireNoValue(t, completeResult, "duplicate racing OnComplete")
+		if cause := context.Cause(writer.ctx); cause != failure && !errors.Is(cause, context.Canceled) {
+			t.Fatalf("racing stream cause = %v, want failure or normal cancellation", cause)
+		}
+		terminalErr, _, _, _ := sseTestCallbackState(writer)
+		if terminalErr != failure {
+			t.Fatalf("racing terminal error = %v, want %v", terminalErr, failure)
+		}
+	}
+}
+
 func TestSSEConcurrentSendDuringNormalClose(t *testing.T) {
 	const queued = 8
 	logger := newSSETestLogger()

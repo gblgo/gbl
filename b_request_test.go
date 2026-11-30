@@ -835,6 +835,60 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 	})
 }
 
+func TestRequestMultipartPipelineCleansTempFilesOnAbnormalExit(t *testing.T) {
+	testWithLimits(t, 4096, 1, 128)
+	content := []byte("file content that must spill to disk")
+	for _, scenario := range []string{"panic", "abort", "logger fatal hook"} {
+		t.Run(scenario, func(t *testing.T) {
+			tempDir := requestTestIsolateTempDir(t)
+			handler := func(upload multipart.FileHeader, c *Context) string {
+				if upload.Size != int64(len(content)) {
+					t.Errorf("upload size = %d, want %d", upload.Size, len(content))
+				}
+				entries, err := os.ReadDir(tempDir)
+				if err != nil || len(entries) == 0 {
+					t.Fatalf("expected spilled file before handler exit: entries=%v err=%v", entries, err)
+				}
+				switch scenario {
+				case "panic":
+					panic("upload handler panic")
+				case "abort":
+					c.AbortWithStatusString(http.StatusTeapot, "stopped")
+				case "logger fatal hook":
+					c.logger.Error("logger failure after upload")
+				}
+				return "after"
+			}
+			e := requestTestEngine(t, http.MethodPost, "/upload", handler, []string{"upload"})
+			var fatalCalls <-chan int
+			if scenario == "logger fatal hook" {
+				logTestDisableDiagnosticFile(t)
+				logTestStoreLogger(e, &logTestPanicLogger{})
+				fatalCalls = logTestCaptureFatal(t)
+			}
+			r, _ := testNewMultipart(t, "/upload", nil,
+				testUpload{field: "upload", filename: "spill.txt", body: content})
+			recorder := httptest.NewRecorder()
+			logTestCaptureStderr(t, func() { e.ServeHTTP(recorder, r) })
+			requestTestAssertTempDirEmpty(t, tempDir)
+			if fatalCalls != nil {
+				logTestRequireFatal(t, fatalCalls)
+				if recorder.Code != http.StatusOK || recorder.Body.String() != "after" {
+					t.Fatalf("logger-hook response = %d %q, want 200 after", recorder.Code, recorder.Body.String())
+				}
+				return
+			}
+			if scenario == "panic" {
+				if recorder.Code != http.StatusInternalServerError {
+					t.Fatalf("panic response status = %d, want 500", recorder.Code)
+				}
+			} else if recorder.Code != http.StatusTeapot || recorder.Body.String() != "stopped" {
+				t.Fatalf("abort response = %d %q, want 418 stopped", recorder.Code, recorder.Body.String())
+			}
+		})
+	}
+}
+
 func TestRequestMultipartProbeDoesNotTrustContentLength(t *testing.T) {
 	testWithLimits(t, 4096, 128, 8)
 	r, _ := testNewMultipart(t, "/upload", nil, testUpload{
@@ -1024,18 +1078,17 @@ func TestRequestPooledQueryEmptyAndUnsupportedBranches(t *testing.T) {
 	}
 }
 
-func TestMultipartReadTrackerRestoresOriginalBody(t *testing.T) {
+func TestMultipartReadTrackerRestoresPreparedBody(t *testing.T) {
 	r, _ := testNewMultipart(t, "/upload", url.Values{"name": {"alice"}}, testUpload{
 		field: "file", filename: "a.txt", body: []byte("content"),
 	})
-	original := r.Body
 	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r,
 		methodPost, []string{"name", "file"})
 	if err != nil {
 		t.Fatalf("parse multipart: %v", err)
 	}
-	if r.Body != original {
-		t.Fatalf("Request.Body was not restored after multipart parsing")
+	if _, ok := r.Body.(*preparedRequestBody); !ok {
+		t.Fatalf("Request.Body = %T, want the bounded prepared body after multipart parsing", r.Body)
 	}
 	if form == nil || form.values.Get("name") != "alice" {
 		t.Fatalf("multipart form = %#v", form)

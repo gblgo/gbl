@@ -37,6 +37,8 @@ var (
 	// sseHeartbeat is an SSE comment, so browsers keep the connection without
 	// delivering a business message.
 	sseHeartbeat = []byte(": ping\n\n")
+	// errSSESerializationPanic marks user serialization panics that terminate the stream.
+	errSSESerializationPanic = errors.New("SSE value serialization panicked")
 )
 
 // SSEWriter sends server-sent events on the current HTTP response. Declaring it
@@ -47,7 +49,8 @@ var (
 type SSEWriter interface {
 	// Send encodes v as event data, writes it and flushes immediately. Strings and
 	// byte slices are sent verbatim; other values follow the normal gbl response
-	// serialization, including JSON for composite values.
+	// serialization, including JSON for composite values. A serialization panic
+	// terminates the stream and reports OnError after in-flight sends drain.
 	Send(v any) error
 	// Done closes when the client disconnects, a write fails or the handler exits.
 	Done() <-chan struct{}
@@ -154,6 +157,9 @@ func (s *sseWriter) Send(v any) error {
 	buf.Reset()
 	defer releaseResponseBuffer(buf)
 	if err := serializeSSEValue(buf, v); err != nil {
+		if errors.Is(err, errSSESerializationPanic) {
+			return s.fail(err)
+		}
 		return err
 	}
 	return s.writeData(buf.Bytes())
@@ -166,7 +172,7 @@ func serializeSSEValue(buf *bytes.Buffer, value any) (err error) {
 	defer func() {
 		if panicked {
 			_ = recover()
-			err = errors.New("SSE value serialization panicked")
+			err = errSSESerializationPanic
 		}
 	}()
 	_, err = convertToBuffer(buf, reflect.ValueOf(value))
@@ -366,8 +372,9 @@ func (s *sseWriter) writeFailure(err error) error {
 }
 
 // fail records the first non-cancellation stream error as the cancellation cause
-// and invokes terminal callbacks once. Callers must return cancellation directly
-// rather than reporting it as a stream failure.
+// and invokes terminal callbacks once. A failure racing after normal completion
+// still retains terminalErr and notifies a registered OnError. Callers must return
+// cancellation directly rather than reporting it as a stream failure.
 func (s *sseWriter) fail(err error) error {
 	s.beginClosing()
 	if s.stopShutdown != nil {
@@ -375,19 +382,29 @@ func (s *sseWriter) fail(err error) error {
 	}
 	s.cancel(err)
 	s.callbackMu.Lock()
-	if s.completed {
+	alreadyCompleted := s.completed
+	if alreadyCompleted && s.terminalErr != nil {
 		s.callbackMu.Unlock()
 		return err
 	}
 	s.completed = true
 	s.terminalErr = err
 	started := s.started
+	var callback func(error)
+	if alreadyCompleted && s.drained && s.onError != nil && !s.errorNotified {
+		s.errorNotified = true
+		callback = s.onError
+	}
 	s.callbackMu.Unlock()
 
 	if started && s.logger != nil {
 		s.logger.Error("SSE stream failed", "error", err)
 	}
-	go s.notifyErrorAfterDrain()
+	if callback != nil {
+		go s.runCallback("error", func() { callback(err) })
+	} else if !alreadyCompleted {
+		go s.notifyErrorAfterDrain()
+	}
 	return err
 }
 

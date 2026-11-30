@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://lutme.github.io/gblWeb/#/docs/introduction"><b>Official Docs</b></a> ·
+  <a href="https://gblgo.pages.dev"><b>Official Docs</b></a> ·
   <a href="README.md">English</a> ·
   <a href="README_zh-CN.md">简体中文</a>
 </p>
@@ -23,7 +23,7 @@
 
 > **Looking for details?** This README is a quick overview. Complete bilingual
 > guides, edge cases and examples live in the
-> [official documentation](https://lutme.github.io/gblWeb/#/docs/introduction).
+> [official documentation](https://gblgo.pages.dev).
 > Start with [Getting Started](https://lutme.github.io/gblWeb/#/docs/getting-started)
 > or browse the [API Reference](https://lutme.github.io/gblWeb/#/docs/api-reference).
 

@@ -32,8 +32,9 @@ import (
 // that writes there. Logger methods must not call back into gbl.Info, gbl.Warn,
 // gbl.Error or gbl.Print. Print writes preformatted text without a timestamp or
 // level. Run probes a custom Logger's Warn and Error methods after the banner and
-// before startup Info logging. A panic from a custom Logger is recorded in an
-// independent diagnostic file and then terminates the process with exit status 1.
+// before startup Info logging. A panic from a custom Logger is recorded with its
+// stage, safe panic value/type and stack, then terminates the process with exit
+// status 1.
 type Logger interface {
 	Info(msg string, keysAndValues ...any)
 	Warn(msg string, keysAndValues ...any)
@@ -51,39 +52,44 @@ func decorateLogger(logger Logger) Logger {
 
 // recoverPanic uses the completion marker to distinguish panic(nil) under
 // GODEBUG=panicnil=1; recover must stay directly inside this deferred method.
-func (l *loggerDecorator) recoverPanic(stage, msg string, kv []any, panicked *bool) {
+func (l *loggerDecorator) recoverPanic(stage string, panicked *bool) {
 	if !*panicked {
 		return
 	}
 	recovered := recover()
-	reportLoggerFailure(newLoggerFailure(stage, msg, kv, recovered))
+	if !loggerFailureReporting.CompareAndSwap(false, true) {
+		loggerFatal(1)
+		return
+	}
+	defer loggerFailureReporting.Store(false)
+	reportLoggerFailure(newLoggerFailure(stage, recovered))
 	loggerFatal(1)
 }
 
 func (l *loggerDecorator) Info(msg string, keysAndValues ...any) {
 	panicked := true
-	defer l.recoverPanic("info", msg, keysAndValues, &panicked)
+	defer l.recoverPanic("info", &panicked)
 	l.logger.Info(msg, keysAndValues...)
 	panicked = false
 }
 
 func (l *loggerDecorator) Warn(msg string, keysAndValues ...any) {
 	panicked := true
-	defer l.recoverPanic("warn", msg, keysAndValues, &panicked)
+	defer l.recoverPanic("warn", &panicked)
 	l.logger.Warn(msg, keysAndValues...)
 	panicked = false
 }
 
 func (l *loggerDecorator) Error(msg string, keysAndValues ...any) {
 	panicked := true
-	defer l.recoverPanic("error", msg, keysAndValues, &panicked)
+	defer l.recoverPanic("error", &panicked)
 	l.logger.Error(msg, keysAndValues...)
 	panicked = false
 }
 
 func (l *loggerDecorator) Print(msg string, keysAndValues ...any) {
 	panicked := true
-	defer l.recoverPanic("print", msg, keysAndValues, &panicked)
+	defer l.recoverPanic("print", &panicked)
 	l.logger.Print(msg, keysAndValues...)
 	panicked = false
 }

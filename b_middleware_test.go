@@ -7,6 +7,7 @@ package gbl
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -139,11 +140,60 @@ func TestAcceptsGzip(t *testing.T) {
 		{name: "legacy refusal beats wildcard", header: "x-gzip;q=0, *;q=1", want: false},
 		{name: "explicit acceptance beats wildcard refusal", header: "*;q=0, gzip;q=0.5", want: true},
 		{name: "explicit refusal with other codings", header: "gzip;q=0, br;q=1", want: false},
+		{name: "invalid quality text", header: "gzip;q=foo", want: false},
+		{name: "NaN quality", header: "gzip;q=NaN", want: false},
+		{name: "infinite quality", header: "gzip;q=Inf", want: false},
+		{name: "quality above one", header: "gzip;q=2", want: false},
+		{name: "negative quality", header: "gzip;q=-1", want: false},
+		{name: "too many decimals", header: "gzip;q=0.1234", want: false},
+		{name: "one with nonzero decimals", header: "gzip;q=1.001", want: false},
+		{name: "missing integer", header: "gzip;q=.5", want: false},
+		{name: "missing quality value", header: "gzip;q", want: false},
+		{name: "duplicate quality", header: "gzip;q=0;q=1", want: false},
+		{name: "invalid explicit beats wildcard", header: "*;q=1, gzip;q=foo", want: false},
+		{name: "conflicting explicit entries", header: "gzip;q=0, gzip;q=1", want: false},
+		{name: "invalid wildcard", header: "*;q=NaN", want: false},
+		{name: "zero without fraction digits", header: "gzip;q=0.", want: false},
+		{name: "one without fraction digits", header: "gzip;q=1.", want: true},
+		{name: "one with zero decimals", header: "gzip;q=1.000", want: true},
+		{name: "unknown parameter", header: "gzip;version=1", want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := acceptsGzip(tt.header); got != tt.want {
 				t.Fatalf("acceptsGzip(%q) = %v, want %v", tt.header, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseEncodingQuality(t *testing.T) {
+	tests := []struct {
+		params string
+		want   float64
+		ok     bool
+	}{
+		{params: empty, want: 1, ok: true},
+		{params: ";version=1", want: 1, ok: true},
+		{params: ";q=0.5", want: 0.5, ok: true},
+		{params: ";q=1.000", want: 1, ok: true},
+		{params: ";q=0.", want: 0, ok: true},
+		{params: ";q=", ok: false},
+		{params: ";q", ok: false},
+		{params: ";q=0;q=1", ok: false},
+		{params: ";q=0.0000", ok: false},
+		{params: ";q=0.a", ok: false},
+		{params: ";q=1.0a", ok: false},
+		{params: ";q=1.001", ok: false},
+		{params: ";q=+1", ok: false},
+		{params: ";q=1e-1", ok: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.params, func(t *testing.T) {
+			got, ok := parseEncodingQuality(tt.params)
+			if got != tt.want || ok != tt.ok {
+				t.Fatalf("parseEncodingQuality(%q) = (%v, %t), want (%v, %t)",
+					tt.params, got, ok, tt.want, tt.ok)
 			}
 		})
 	}
@@ -450,7 +500,7 @@ func TestCompressSkipsIneligibleResponses(t *testing.T) {
 	})
 
 	t.Run("aborted handler", func(t *testing.T) {
-		e := mwTestNewEngine(t, func(c *Context) { c.Abort() }, Compress(DefaultCompression))
+		e := mwTestNewEngine(t, func(c *Context) { c.AbortWithStatusString(http.StatusNoContent, "") }, Compress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		if got := rec.Header().Get(contentEncoding); got != empty {
 			t.Errorf("Content-Encoding = %q, want no encoding", got)
@@ -681,6 +731,163 @@ func TestCORSActualRequests(t *testing.T) {
 	})
 }
 
+func TestCORSRejectedRequestsStripApplicationPolicyHeaders(t *testing.T) {
+	policyHeaders := []string{
+		accessControlAllowOrigin,
+		accessControlAllowCredentials,
+		accessControlExposeHeaders,
+		accessControlAllowMethods,
+		accessControlAllowHeaders,
+		accessControlMaxAge,
+	}
+	newHandler := func(t *testing.T, config *CorsConfig) http.Handler {
+		t.Helper()
+		e := newEngine()
+		t.Cleanup(e.cancelStreams)
+		e.use(func(c *Context) {
+			for _, field := range policyHeaders {
+				c.writer.Header().Set(field, "forged")
+			}
+			c.Next()
+		})
+		e.register(methodGet, "/test", func() string { return "ok" })
+		e.register(methodPost, "/test", func() string { return "ok" })
+		e.useCors(config)
+		e.generateRoute()
+		return e.buildHandler()
+	}
+	assertAbsent := func(t *testing.T, header http.Header) {
+		t.Helper()
+		for _, field := range policyHeaders {
+			if got := header.Get(field); got != empty {
+				t.Errorf("%s = %q on rejected CORS response, want absent", field, got)
+			}
+		}
+	}
+
+	t.Run("origin denied", func(t *testing.T) {
+		rec := mwTestCORSRequest(newHandler(t, mwTestCORSConfig()), http.MethodGet, "https://other.example", nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+			t.Fatalf("response = %d %q, want 200 ok", rec.Code, rec.Body.String())
+		}
+		assertAbsent(t, rec.Header())
+		mwTestRequireVary(t, rec.Header(), headerOrigin)
+	})
+
+	t.Run("stopped chain still commits through policy writer", func(t *testing.T) {
+		e := newEngine()
+		t.Cleanup(e.cancelStreams)
+		e.use(func(c *Context) {
+			for _, field := range policyHeaders {
+				c.writer.Header().Set(field, "forged")
+			}
+			c.Next()
+			c.stopChain()
+		})
+		e.register(methodGet, "/test", func() {})
+		e.useCors(mwTestCORSConfig())
+		e.generateRoute()
+
+		rec := mwTestCORSRequest(e.buildHandler(), http.MethodGet, "https://other.example", nil)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("response = %d %q, want empty 200", rec.Code, rec.Body.String())
+		}
+		assertAbsent(t, rec.Header())
+		mwTestRequireVary(t, rec.Header(), headerOrigin)
+	})
+
+	t.Run("method denied", func(t *testing.T) {
+		config := mwTestCORSConfig()
+		config.AllowedMethods = []string{http.MethodGet}
+		rec := mwTestCORSRequest(newHandler(t, config), http.MethodPost, "https://app.example.test", nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+			t.Fatalf("response = %d %q, want 200 ok", rec.Code, rec.Body.String())
+		}
+		assertAbsent(t, rec.Header())
+		mwTestRequireVary(t, rec.Header(), headerOrigin)
+	})
+
+	t.Run("wildcard method denied without vary writer", func(t *testing.T) {
+		config := mwTestCORSConfig()
+		config.AllowedOrigins = []string{asterisk}
+		config.AllowCredentials = false
+		config.AllowedMethods = []string{http.MethodGet}
+		rec := mwTestCORSRequest(newHandler(t, config), http.MethodPost, "https://any.example", nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+			t.Fatalf("response = %d %q, want 200 ok", rec.Code, rec.Body.String())
+		}
+		assertAbsent(t, rec.Header())
+	})
+
+	t.Run("prefilled preflight rejection", func(t *testing.T) {
+		handler := newHandler(t, mwTestCORSConfig())
+		req := httptest.NewRequest(http.MethodOptions, "http://example.test/test", nil)
+		req.Header.Set(headerOrigin, "https://other.example")
+		req.Header.Set(accessControlRequestMethod, http.MethodPost)
+		rec := httptest.NewRecorder()
+		for _, field := range policyHeaders {
+			rec.Header().Set(field, "forged")
+		}
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("preflight status = %d, want 403", rec.Code)
+		}
+		assertAbsent(t, rec.Header())
+		mwTestRequireVary(t, rec.Header(), headerOrigin, accessControlRequestMethod, accessControlRequestHeaders)
+	})
+
+	t.Run("allowed origin remains configuration owned", func(t *testing.T) {
+		rec := mwTestCORSRequest(newHandler(t, mwTestCORSConfig()), http.MethodGet, "https://app.example.test", nil)
+		if got := rec.Header().Get(accessControlAllowOrigin); got != "https://app.example.test" {
+			t.Errorf("Allow-Origin = %q, want configured origin", got)
+		}
+		if got := rec.Header().Get(accessControlAllowCredentials); got != headerTrue {
+			t.Errorf("Allow-Credentials = %q, want true", got)
+		}
+		if got := rec.Header().Get(accessControlExposeHeaders); got != "X-Response-Id, X-Rate-Limit" {
+			t.Errorf("Expose-Headers = %q, want configured value", got)
+		}
+	})
+}
+
+func TestCORSDoesNotMaskUnsupportedFlush(t *testing.T) {
+	sink := responseTestNewWriter()
+	corsWriter := &corsResponseWriter{ResponseWriter: sink}
+	writer := &pooledResponseWriter{w: corsWriter}
+	if supportsFlush(writer.w) {
+		t.Fatal("CORS wrapper masked an unsupported Flush capability")
+	}
+	if err := writer.FlushError(); !errors.Is(err, http.ErrNotSupported) {
+		t.Fatalf("FlushError = %v, want ErrNotSupported", err)
+	}
+	if writer.flushed() || len(sink.statuses) != 0 {
+		t.Fatalf("unsupported Flush committed a response: flushed=%t statuses=%v", writer.flushed(), sink.statuses)
+	}
+}
+
+func TestCORSUnsupportedFlushPanicReturns500(t *testing.T) {
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	e.setLogger(&responseTestLogger{})
+	e.register(methodGet, "/flush", func(w http.ResponseWriter) {
+		_ = http.NewResponseController(w).Flush()
+		panic("flush failed")
+	})
+	e.useCors(&CorsConfig{
+		AllowedOrigins: []string{"https://app.example.test"},
+		AllowedMethods: []string{http.MethodGet},
+	})
+	e.generateRoute()
+	sink := responseTestNewWriter()
+	request := httptest.NewRequest(http.MethodGet, "http://example.test/flush", nil)
+	request.Header.Set(headerOrigin, "https://app.example.test")
+	e.ServeHTTP(sink, request)
+	if sink.finalStatus != http.StatusInternalServerError ||
+		sink.body.String() != http.StatusText(http.StatusInternalServerError) {
+		t.Fatalf("response = (%d, %q), want generic 500", sink.finalStatus, sink.body.String())
+	}
+}
+
 func TestCORSResponseWriterUnwrap(t *testing.T) {
 	sink := httptest.NewRecorder()
 	writer := &corsResponseWriter{ResponseWriter: sink}
@@ -697,6 +904,7 @@ func TestCORSResponseWriterReset(t *testing.T) {
 		allowCredentials: true,
 		exposeHeaders:    "X-Response-Id, X-Rate-Limit",
 		policySet:        true,
+		clearPolicy:      true,
 		ensured:          true,
 	}
 	writer.reset()
@@ -717,6 +925,9 @@ func TestCORSResponseWriterReset(t *testing.T) {
 	}
 	if writer.policySet {
 		t.Error("reset retained policySet")
+	}
+	if writer.clearPolicy {
+		t.Error("reset retained clearPolicy")
 	}
 	if writer.ensured {
 		t.Error("reset retained ensured")
@@ -849,16 +1060,16 @@ func TestCORSPolicyHeadersCannotBeOverriddenAtCommit(t *testing.T) {
 				switch mode {
 				case "write":
 					_, _ = c.writer.Write([]byte("direct"))
-					c.Abort()
+					c.AbortWithStatusString(http.StatusAccepted, "")
 				case "write-string":
 					_, _ = io.WriteString(c.writer, "direct")
-					c.Abort()
+					c.AbortWithStatusString(http.StatusAccepted, "")
 				case "flush":
 					_ = http.NewResponseController(c.writer).Flush()
-					c.Abort()
+					c.AbortWithStatusString(http.StatusAccepted, "")
 				case "status":
 					c.writer.WriteHeader(http.StatusAccepted)
-					c.Abort()
+					c.AbortWithStatusString(http.StatusAccepted, "")
 				}
 			})
 			e.register(methodGet, "/test", func() string { return "ok" })
@@ -886,7 +1097,7 @@ func TestCORSPolicyHeadersCannotBeOverriddenAtCommit(t *testing.T) {
 			c.writer.Header().Set(accessControlAllowCredentials, headerTrue)
 			c.writer.Header().Set(accessControlExposeHeaders, "X-Attacker")
 			_, _ = io.WriteString(c.writer, "direct")
-			c.Abort()
+			c.AbortWithStatusString(http.StatusAccepted, "")
 		})
 		e.register(methodGet, "/test", func() string { return "ok" })
 		config := mwTestCORSConfig()
