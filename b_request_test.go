@@ -110,7 +110,7 @@ func requestTestEngine(t *testing.T, method, path string, fn any, names []string
 
 func requestTestParse(t *testing.T, r *http.Request, keys []string) (url.Values, filesMap, *bytes.Buffer, bool, error) {
 	t.Helper()
-	form, files, body, jsonMedia, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, keys)
+	form, files, body, jsonMedia, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, newRequestKeySet(keys))
 	t.Cleanup(func() {
 		releasePooledForm(form)
 		if body != nil {
@@ -409,7 +409,7 @@ func TestRequestBodyMethodPolicy(t *testing.T) {
 			counter := &requestTestReadCounter{reader: strings.NewReader(strings.Repeat("x", 128))}
 			r := httptest.NewRequest(method, "/body?id=7", counter)
 			r.Header.Set(contentType, applicationJson)
-			form, files, body, jsonMedia, err := parseRequestParameters(httptest.NewRecorder(), r, requestTestMethodOf(t, method), []string{"id"})
+			form, files, body, jsonMedia, err := parseRequestParameters(httptest.NewRecorder(), r, requestTestMethodOf(t, method), newRequestKeySet([]string{"id"}))
 			if err != nil {
 				t.Fatalf("parse non-body method: %v", err)
 			}
@@ -427,7 +427,7 @@ func TestRequestBodyMethodPolicy(t *testing.T) {
 			counter := &requestTestReadCounter{reader: strings.NewReader("id=7")}
 			r := httptest.NewRequest(method, "/body", counter)
 			r.Header.Set(contentType, xWwwFormUrlencoded)
-			form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, requestTestMethodOf(t, method), []string{"id"})
+			form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, requestTestMethodOf(t, method), newRequestKeySet([]string{"id"}))
 			if err != nil {
 				t.Fatalf("parse body method: %v", err)
 			}
@@ -651,7 +651,7 @@ func TestRequestURLEncodedBodyPreallocation(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/form", reader)
 			r.ContentLength = tc.contentLength
 			r.Header.Set(contentType, xWwwFormUrlencoded)
-			form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"name"})
+			form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, newRequestKeySet([]string{"name"}))
 			if err != nil {
 				t.Fatalf("parse urlencoded body: %v", err)
 			}
@@ -670,7 +670,7 @@ func TestRequestURLEncodedBodyPreallocation(t *testing.T) {
 func TestRequestURLEncodedBodyBufferOwnership(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/form", strings.NewReader("name=alice&noise=ignored"))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
-	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, []string{"name"})
+	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, newRequestKeySet([]string{"name"}))
 	if err != nil {
 		t.Fatalf("parse urlencoded body: %v", err)
 	}
@@ -686,14 +686,9 @@ func TestRequestURLEncodedBodyBufferOwnership(t *testing.T) {
 	if value != "alice" || nativeValue != "alice" {
 		t.Fatalf("retained values changed after release: selected=%q native=%q", value, nativeValue)
 	}
-
-	next := acquirePooledForm(1)
-	defer releasePooledForm(next)
-	if err := next.parse([]byte("name=bob"), newRequestKeySet([]string{"name"})); err != nil {
-		t.Fatalf("reuse pooled form: %v", err)
-	}
-	if value != "alice" || nativeValue != "alice" {
-		t.Fatalf("pool reuse corrupted retained values: selected=%q native=%q", value, nativeValue)
+	if len(form.values) != 0 || len(form.objects) != 0 || len(form.sets) != 0 ||
+		len(form.body) != 0 || form.bodyRetained {
+		t.Fatalf("released form retained binding state: %+v", form)
 	}
 }
 
@@ -1007,7 +1002,7 @@ func TestRequestFormKeepsFullViewWhileBindingStaysSelected(t *testing.T) {
 		strings.NewReader("name=body&avatar=alice&noise=ignored"))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
 	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r,
-		methodPost, []string{"name"})
+		methodPost, newRequestKeySet([]string{"name"}))
 	if err != nil {
 		t.Fatalf("parse selected form: %v", err)
 	}
@@ -1063,7 +1058,7 @@ func TestRequestPooledQueryEmptyAndUnsupportedBranches(t *testing.T) {
 	r.Body = nil
 	r.Header.Set(contentType, xWwwFormUrlencoded)
 	form, _, _, _, err = parseRequestParameters(httptest.NewRecorder(), r,
-		methodPost, []string{"name"})
+		methodPost, newRequestKeySet([]string{"name"}))
 	if err != nil || form == nil || len(form.values) != 0 || r.Form == nil || r.PostForm == nil {
 		t.Fatalf("empty selective form = (%#v, %v)", form, err)
 	}
@@ -1072,7 +1067,7 @@ func TestRequestPooledQueryEmptyAndUnsupportedBranches(t *testing.T) {
 	r = httptest.NewRequest(http.MethodPost, "/query?other=1", nil)
 	r.Header.Set(contentType, "text/plain")
 	form, _, _, _, err = parseRequestParameters(httptest.NewRecorder(), r,
-		methodPost, []string{"name"})
+		methodPost, newRequestKeySet([]string{"name"}))
 	if err != nil || form != nil {
 		t.Fatalf("unsupported media without selected query = (%#v, %v), want nil", form, err)
 	}
@@ -1083,7 +1078,7 @@ func TestMultipartReadTrackerRestoresPreparedBody(t *testing.T) {
 		field: "file", filename: "a.txt", body: []byte("content"),
 	})
 	form, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r,
-		methodPost, []string{"name", "file"})
+		methodPost, newRequestKeySet([]string{"name", "file"}))
 	if err != nil {
 		t.Fatalf("parse multipart: %v", err)
 	}

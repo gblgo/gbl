@@ -22,8 +22,8 @@ import (
 // field names are pre-lowercased at registration so clients can send lowercase
 // keys without tags; the request data itself is never transformed.
 type nameSources struct {
-	// path holds matched path parameters
-	path map[string]string
+	// path holds matched path parameters in compiled order.
+	path *pathValueSource
 	// form holds query and body form values
 	form url.Values
 	// files holds multipart file headers by field name
@@ -32,8 +32,15 @@ type nameSources struct {
 
 // pathGet looks up an exact path-parameter name.
 func (s *nameSources) pathGet(name string) (string, bool) {
-	v, ok := s.path[name]
-	return v, ok
+	if s.path == nil {
+		return empty, false
+	}
+	for i, param := range s.path.params {
+		if param.name == name {
+			return s.path.values[i], true
+		}
+	}
+	return empty, false
 }
 
 // formGet looks up an exact query or form key.
@@ -46,7 +53,7 @@ func (s *nameSources) formGet(name string) ([]string, bool) {
 // pointer allocation probes individual leaf fields rather than inferring data
 // from the outer struct parameter name.
 func (s *nameSources) has(name string) bool {
-	if _, ok := s.path[name]; ok {
+	if _, ok := s.pathGet(name); ok {
 		return true
 	}
 	if _, ok := s.form[name]; ok {
@@ -195,10 +202,8 @@ func bindFormParameterDepth(t reflect.Type, name string, src *nameSources, depth
 		// A missing non-struct pointer stays nil; a pointer chain leading to a
 		// non-recursive struct is allocated so its fields can be bound individually.
 		if _, ok := src.pathGet(name); !ok {
-			if _, ok = src.formGet(name); !ok {
-				if _, ok = src.filesGet(name); !ok && !selfDescribing(t) {
-					return reflect.Zero(t), nil
-				}
+			if _, ok = src.formGet(name); !ok && !selfDescribing(t) {
+				return reflect.Zero(t), nil
 			}
 		}
 		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct {
@@ -244,6 +249,9 @@ func bindFormParameterDepth(t reflect.Type, name string, src *nameSources, depth
 			}
 			result = reflect.New(t).Elem()
 		} else {
+			if len(values) == 0 {
+				return reflect.Zero(t), nil
+			}
 			result = reflect.New(t).Elem()
 			result.Set(reflect.MakeSlice(t, len(values), len(values)))
 		}
@@ -292,11 +300,9 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 			}
 		}
 		if _, ok := src.pathGet(name); !ok {
-			if _, ok = src.formGet(name); !ok {
-				if _, ok = src.filesGet(name); !ok && !selfDescribing(t) {
-					dst.SetZero()
-					return nil
-				}
+			if _, ok = src.formGet(name); !ok && !selfDescribing(t) {
+				dst.SetZero()
+				return nil
 			}
 		}
 		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct {
@@ -348,14 +354,6 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 	return setTextValue(dst, values)
 }
 
-// bindStruct fills an exported-field struct from form and path values, matching
-// each field's exact bind name (JSON tag, or the field name with its first letter
-// lowercased). The field list is cached per type, so nested structs cost no
-// per-request reflection introspection either.
-func bindStruct(t reflect.Type, src *nameSources) (reflect.Value, error) {
-	return bindStructFields(t, structFieldsOf(t), src)
-}
-
 // bindStructFields populates a fresh struct of type t from a precomputed field
 // list, so the request path skips reflection-based field introspection entirely.
 func bindStructFields(t reflect.Type, fields []structField,
@@ -365,19 +363,22 @@ func bindStructFields(t reflect.Type, fields []structField,
 }
 
 // fieldByIndex resolves a promoted field path and allocates nil embedded pointers.
-func fieldByIndex(root reflect.Value, index []int) reflect.Value {
+func fieldByIndex(root reflect.Value, index []int, state *formBindState) (reflect.Value, error) {
 	current := root
 	for _, position := range index[:len(index)-1] {
 		next := current.Field(position)
 		if next.Kind() == reflect.Pointer {
 			if next.IsNil() {
+				if err := state.allocate(); err != nil {
+					return reflect.Value{}, err
+				}
 				next.Set(reflect.New(next.Type().Elem()))
 			}
 			next = next.Elem()
 		}
 		current = next
 	}
-	return current.Field(index[len(index)-1])
+	return current.Field(index[len(index)-1]), nil
 }
 
 // bindStructFieldsState allocates one root value and binds fields directly into it.
@@ -407,7 +408,10 @@ func bindStructFieldsInto(result reflect.Value, fields []structField, src *nameS
 	}
 
 	for _, field := range fields {
-		dst := fieldByIndex(result, field.index)
+		dst, err := fieldByIndex(result, field.index, state)
+		if err != nil {
+			return err
+		}
 		terminal, ok := derefType(field.typ)
 		pathLeaf := !ok || terminal.Kind() != reflect.Struct
 		if pathValue, ok := src.pathGet(field.name); ok && pathLeaf && !isFileHeaderType(dst.Type()) {

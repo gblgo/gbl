@@ -317,15 +317,20 @@ func FuzzSplitPathIntoNoPanic(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, path string) {
 		for _, dst := range [][]string{nil, {}, {"prefix/"}, {"prefix/", ""}, {path}} {
-			got := splitPathInto(append([]string(nil), dst...), path)
-			want := append([]string(nil), dst...)
+			got, gotOK := splitPathIntoLimited(append([]string(nil), dst...), path)
+			segments := append([]string(nil), dst...)
 			for _, segment := range strings.Split(path, "/") {
 				if segment != "" {
-					want = append(want, segment)
+					segments = append(segments, segment)
 				}
 			}
-			if !slices.Equal(got, want) {
-				t.Fatalf("splitPathInto(%q, %q) = %q, want %q", dst, path, got, want)
+			wantOK := len(segments) <= maxRoutePathSegments
+			if !wantOK {
+				segments = segments[:maxRoutePathSegments]
+			}
+			if !slices.Equal(got, segments) || gotOK != wantOK {
+				t.Fatalf("splitPathIntoLimited(%q, %q) = (%q, %t), want (%q, %t)",
+					dst, path, got, gotOK, segments, wantOK)
 			}
 		}
 	})

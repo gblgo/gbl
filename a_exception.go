@@ -187,13 +187,13 @@ func (e *engine) writeResponseAbort(rw responseWriter, halt responseAbort) {
 	rw.WriteHeader(halt.status)
 	rw.writeHeader()
 	if bodyAllowedForStatus(halt.status) {
-		_, _ = rw.Write([]byte(halt.body))
+		writeResponseBody(e.logger, rw, []byte(halt.body))
 	}
 }
 
 // writeGeneric500 emits the fixed fallback response unless rendering already
 // committed the response or transferred connection ownership.
-func writeGeneric500(rw responseWriter) {
+func (e *engine) writeGeneric500(rw responseWriter) {
 	if rw.hijacked() || rw.flushed() || rw.written() {
 		return
 	}
@@ -201,7 +201,7 @@ func writeGeneric500(rw responseWriter) {
 	rw.Header().Set(contentType, textPlainCharset)
 	rw.replaceStatus(http.StatusInternalServerError)
 	rw.writeHeader()
-	_, _ = rw.Write([]byte(http.StatusText(http.StatusInternalServerError)))
+	writeResponseBody(e.logger, rw, []byte(http.StatusText(http.StatusInternalServerError)))
 }
 
 // renderPanic owns all user-visible panic rendering. Its caller provides one
@@ -230,7 +230,7 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 		rw.replaceStatus(code)
 		rw.writeHeader()
 		if bodyAllowedForStatus(code) {
-			_, _ = rw.Write(body)
+			writeResponseBody(e.logger, rw, body)
 		}
 		return
 	}
@@ -244,7 +244,7 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 	// Everything else is unexpected: log the full detail, hide it from the
 	// client behind a generic 500.
 	e.logRecoveredPanic(err)
-	writeGeneric500(rw)
+	e.writeGeneric500(rw)
 }
 
 // catchRuntimePanic renders a panic value recovered by the outer request
@@ -277,7 +277,7 @@ func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 			renderPanic := recover()
 			e.logger.Error("panic rendering panicked", "original", err,
 				"render_error", renderPanic, "stack", string(debug.Stack()))
-			writeGeneric500(rw)
+			e.writeGeneric500(rw)
 		}
 	}()
 	e.renderPanic(rw, err)

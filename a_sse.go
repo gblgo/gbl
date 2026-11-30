@@ -9,12 +9,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -156,6 +159,10 @@ func (s *sseWriter) Send(v any) error {
 	buf := responseBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer releaseResponseBuffer(buf)
+	if data, ok := sseDirectFrame(v); ok {
+		frameSSEData(buf, data)
+		return s.writeFrame(buf.Bytes())
+	}
 	if err := serializeSSEValue(buf, v); err != nil {
 		if errors.Is(err, errSSESerializationPanic) {
 			return s.fail(err)
@@ -163,6 +170,21 @@ func (s *sseWriter) Send(v any) error {
 		return err
 	}
 	return s.writeData(buf.Bytes())
+}
+
+// sseDirectFrame returns a read-only payload for the single-line text fast path.
+func sseDirectFrame(value any) ([]byte, bool) {
+	switch value := value.(type) {
+	case string:
+		if utf8.ValidString(value) && !strings.ContainsAny(value, "\r\n") {
+			return unsafe.Slice(unsafe.StringData(value), len(value)), true
+		}
+	case []byte:
+		if utf8.Valid(value) && !bytes.ContainsAny(value, "\r\n") {
+			return value, true
+		}
+	}
+	return nil, false
 }
 
 // serializeSSEValue contains panics, including panic(nil), from user Error and
@@ -314,7 +336,11 @@ func (s *sseWriter) writeHeartbeat() error {
 		}
 		return s.fail(err)
 	}
-	if _, err := s.w.Write(sseHeartbeat); err != nil {
+	n, err := s.w.Write(sseHeartbeat)
+	if err == nil && n != len(sseHeartbeat) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		return s.writeFailure(err)
 	}
 	if err := http.NewResponseController(s.w).Flush(); err != nil {
@@ -325,6 +351,16 @@ func (s *sseWriter) writeHeartbeat() error {
 
 // writeData writes one event while holding the same lock used by heartbeats.
 func (s *sseWriter) writeData(data []byte) error {
+	buf := responseBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	frameSSEData(buf, data)
+	err := s.writeFrame(buf.Bytes())
+	releaseResponseBuffer(buf)
+	return err
+}
+
+// writeFrame writes one already-framed event while holding the heartbeat lock.
+func (s *sseWriter) writeFrame(frame []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.beforeWrite(); err != nil {
@@ -334,11 +370,10 @@ func (s *sseWriter) writeData(data []byte) error {
 		}
 		return s.fail(err)
 	}
-	buf := responseBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	frameSSEData(buf, data)
-	_, writeErr := s.w.Write(buf.Bytes())
-	releaseResponseBuffer(buf)
+	n, writeErr := s.w.Write(frame)
+	if writeErr == nil && n != len(frame) {
+		writeErr = io.ErrShortWrite
+	}
 	if writeErr != nil {
 		return s.writeFailure(writeErr)
 	}
@@ -501,12 +536,4 @@ func frameSSEData(dst *bytes.Buffer, data []byte) {
 		start = end + 1
 	}
 	dst.Write(sseNewline)
-}
-
-// writeSSEData is the direct-call variant used by tests and fuzzing.
-func writeSSEData(w http.ResponseWriter, data []byte) error {
-	var buf bytes.Buffer
-	frameSSEData(&buf, data)
-	_, err := w.Write(buf.Bytes())
-	return err
 }

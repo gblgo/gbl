@@ -473,8 +473,18 @@ func TestLoggerFailureDoesNotCallBlockingStringer(t *testing.T) {
 func TestLoggerFailureReentryGuardSkipsDiagnostic(t *testing.T) {
 	logTestDisableDiagnosticFile(t)
 	fatalCalls := logTestCaptureFatal(t)
-	loggerFailureReporting.Store(true)
-	t.Cleanup(func() { loggerFailureReporting.Store(false) })
+	done := make(chan struct{})
+	close(done)
+	loggerFailureStateMu.Lock()
+	loggerFailureReporting = true
+	loggerFailureDone = done
+	loggerFailureStateMu.Unlock()
+	t.Cleanup(func() {
+		loggerFailureStateMu.Lock()
+		loggerFailureReporting = false
+		loggerFailureDone = nil
+		loggerFailureStateMu.Unlock()
+	})
 	wrapped := decorateLogger(&logTestPanicLogger{})
 	output := logTestCaptureStderr(t, func() {
 		if recovered := logTestPanicValue(func() { wrapped.Info("boom") }); recovered != nil {
@@ -484,6 +494,50 @@ func TestLoggerFailureReentryGuardSkipsDiagnostic(t *testing.T) {
 	logTestRequireFatal(t, fatalCalls)
 	if output != empty {
 		t.Fatalf("reentrant logger diagnostic = %q, want no nested report", output)
+	}
+}
+
+func TestLoggerFailureConcurrentPanicsWriteDiagnostic(t *testing.T) {
+	const (
+		childEnv = "GBL_TEST_LOGGER_CONCURRENT_CHILD"
+		dirEnv   = "GBL_TEST_LOGGER_CONCURRENT_DIR"
+	)
+	if os.Getenv(childEnv) == "1" {
+		dir := os.Getenv(dirEnv)
+		osExecutable = func() (string, error) { return filepath.Join(dir, "gbl.test"), nil }
+		SetLogger(&logTestPanicLogger{})
+		var wg sync.WaitGroup
+		for range 64 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				Info("concurrent boom")
+			}()
+		}
+		wg.Wait()
+		os.Exit(2)
+	}
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerFailureConcurrentPanicsWriteDiagnostic$")
+	cmd.Env = append(os.Environ(), childEnv+"=1", dirEnv+"="+dir)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("concurrent logger child returned instead of terminating")
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("concurrent logger child error = %v, want exit status 1; output: %s", err, output)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, loggerFailureFileName))
+	if err != nil {
+		t.Fatalf("read concurrent logger diagnostic: %v; output: %s", err, output)
+	}
+	text := string(data)
+	if !strings.Contains(text, "stage=info") || !strings.Contains(text, "stack:") {
+		t.Fatalf("concurrent logger diagnostic = %q", text)
 	}
 }
 

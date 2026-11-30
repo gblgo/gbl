@@ -82,7 +82,7 @@ func injectedParameters(
 	plan := &rh.plan
 	names := rh.paramNames
 
-	c.src = nameSources{path: c.params, form: form, files: files}
+	c.src = nameSources{path: c.pathValues, form: form, files: files}
 	src := &c.src
 
 	var jsonFields *pooledJSONFields
@@ -107,12 +107,9 @@ func injectedParameters(
 			params[i] = reflect.ValueOf(c)
 			continue
 		case classWriter:
-			if !plan.writerOK[i] {
-				return fmt.Errorf(injectParameterErrFormat, name, responseMismatch)
-			}
 			writer := c.publicWriter
-			if writer == nil || (t != writerType && !reflect.TypeOf(writer).AssignableTo(t)) {
-				return fmt.Errorf(injectParameterErrFormat, name, responseMismatch)
+			if t != writerType {
+				writer = c.writer
 			}
 			params[i] = reflect.ValueOf(writer)
 			continue
@@ -221,7 +218,7 @@ func injectedParameters(
 // scalar and scalar-pointer conversion identical to path/form binding.
 func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
 	fields []structField, src *nameSources) error {
-	if len(src.path) == 0 || len(fields) == 0 {
+	if src.path == nil || len(src.path.params) == 0 || len(fields) == 0 {
 		return nil
 	}
 	terminal, ok := derefType(t)
@@ -324,7 +321,10 @@ func applyJSONPathFields(value reflect.Value, fields []structField,
 			if !needed {
 				continue
 			}
-			dst := fieldByIndex(value, field.index)
+			dst, err := fieldByIndex(value, field.index, state)
+			if err != nil {
+				return err
+			}
 			child, err := jsonPathStructValue(dst)
 			if err != nil {
 				return err
@@ -337,7 +337,10 @@ func applyJSONPathFields(value reflect.Value, fields []structField,
 		if !matched {
 			continue
 		}
-		dst := fieldByIndex(value, field.index)
+		dst, err := fieldByIndex(value, field.index, state)
+		if err != nil {
+			return err
+		}
 		if err := setTextValue(dst, []string{pathValue}); err != nil {
 			return fmt.Errorf("path field %q: %w", field.name, err)
 		}

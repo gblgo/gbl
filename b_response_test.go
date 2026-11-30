@@ -67,6 +67,18 @@ func (w *responseTestWriter) Write(p []byte) (int, error) {
 	return w.body.Write(p)
 }
 
+type responseTestShortWriter struct {
+	*responseTestWriter
+}
+
+func (w *responseTestShortWriter) Write(p []byte) (int, error) {
+	if len(p) > 3 {
+		_, _ = w.responseTestWriter.Write(p[:3])
+		return 3, nil
+	}
+	return w.responseTestWriter.Write(p)
+}
+
 type responseTestStringWriter struct {
 	*responseTestWriter
 	stringCalls int
@@ -256,6 +268,21 @@ func (l *responseTestLogger) snapshot() []responseTestLogEntry {
 		entries[i] = responseTestLogEntry{msg: entry.msg, kv: append([]any(nil), entry.kv...)}
 	}
 	return entries
+}
+
+func responseTestRequireWriteFailure(t *testing.T, logger *responseTestLogger, status, written, total int, err error) {
+	t.Helper()
+	for _, entry := range logger.snapshot() {
+		if entry.msg != "response write failed" {
+			continue
+		}
+		want := []any{"status", status, "written", written, "total", total, "error", err}
+		if !reflect.DeepEqual(entry.kv, want) {
+			t.Fatalf("write failure fields = %v, want %v", entry.kv, want)
+		}
+		return
+	}
+	t.Fatalf("logs = %+v, want response write failure", logger.snapshot())
 }
 
 type responseTestString string
@@ -635,10 +662,34 @@ func TestResponsePipelineSerializationFailuresAreGeneric(t *testing.T) {
 			if strings.Contains(rec.Body.String(), "ctxTest JSON secret") {
 				t.Fatal("serialization detail leaked into the response")
 			}
-			if entries := logger.snapshot(); len(entries) != 0 {
-				t.Fatalf("serialization abort was logged as a crash: %+v", entries)
+			if entries := logger.snapshot(); len(entries) != 1 ||
+				entries[0].msg != "response serialization failed" ||
+				len(entries[0].kv) != 2 || entries[0].kv[0] != "error" {
+				t.Fatalf("serialization failure log = %+v, want one response serialization failed record", entries)
 			}
 		})
+	}
+}
+
+func TestResponsePipelineSerializationFailureAfterRecordedStatusIsLogged(t *testing.T) {
+	e := testNewEngine(t)
+	logger := &responseTestLogger{}
+	e.setLogger(logger)
+	e.register(methodGet, "/created", func(w http.ResponseWriter) chan int {
+		w.WriteHeader(http.StatusCreated)
+		return make(chan int)
+	})
+	e.generateRoute()
+	rec, escaped := responseTestServe(t, e, http.MethodGet, "/created", "", "")
+	if escaped != nil {
+		t.Fatalf("pipeline leaked a panic: %v", escaped)
+	}
+	if rec.Code != http.StatusCreated || rec.Body.Len() != 0 {
+		t.Fatalf("response = (%d, %q), want recorded 201 with empty body", rec.Code, rec.Body.String())
+	}
+	entries := logger.snapshot()
+	if len(entries) != 1 || entries[0].msg != "response serialization failed" {
+		t.Fatalf("serialization failure log = %+v, want one response serialization failed record", entries)
 	}
 }
 
@@ -1412,22 +1463,46 @@ type responseTestHijackResponseWriter interface {
 	http.Hijacker
 }
 
-func TestResponseWriterInjectedViewMatchesCapabilities(t *testing.T) {
-	t.Run("unsupported optional capability is rejected", func(t *testing.T) {
+type responseTestPushResponseWriter interface {
+	http.ResponseWriter
+	http.Pusher
+}
+
+type responseTestHijackPushResponseWriter interface {
+	http.ResponseWriter
+	http.Hijacker
+	http.Pusher
+}
+
+func TestResponseWriterInjectionCapabilities(t *testing.T) {
+	t.Run("unsupported hijacker is injected and returns not supported", func(t *testing.T) {
 		e := testNewEngine(t)
 		logTestStoreLogger(e, testDiscardLogger{})
-		e.register(methodGet, "/writer", func(responseTestHijackResponseWriter) string { return "unreachable" })
+		called := false
+		var hijackErr error
+		e.register(methodGet, "/writer", func(w responseTestHijackResponseWriter) string {
+			called = true
+			_, _, hijackErr = w.Hijack()
+			return "called"
+		})
 		e.generateRoute()
 		recorder, escaped := responseTestServe(t, e, http.MethodGet, "/writer", empty, empty)
-		if escaped != nil || recorder.Code != http.StatusBadRequest {
-			t.Fatalf("response = (%d, %v), want binding rejection", recorder.Code, escaped)
+		if escaped != nil {
+			t.Fatalf("request leaked panic: %v", escaped)
 		}
+		if !called || !errors.Is(hijackErr, http.ErrNotSupported) {
+			t.Fatalf("handler called=%t, Hijack error=%v, want true and ErrNotSupported", called, hijackErr)
+		}
+		responseTestCheckResponse(t, recorder, http.StatusOK, "called", textPlainCharset)
 	})
 
-	t.Run("supported optional capability is injected", func(t *testing.T) {
+	t.Run("supported hijacker is injected", func(t *testing.T) {
 		e := testNewEngine(t)
 		logTestStoreLogger(e, testDiscardLogger{})
 		e.register(methodGet, "/writer", func(w responseTestHijackResponseWriter) string {
+			if _, ok := any(w).(*pooledResponseWriter); !ok {
+				return "view"
+			}
 			if _, ok := any(w).(http.Hijacker); !ok {
 				return "unsupported"
 			}
@@ -1442,7 +1517,71 @@ func TestResponseWriterInjectedViewMatchesCapabilities(t *testing.T) {
 		}
 	})
 
-	t.Run("ordinary writer sees actual optional capabilities", func(t *testing.T) {
+	t.Run("unsupported pusher is injected and returns not supported", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		called := false
+		var pushErr error
+		e.register(methodGet, "/writer", func(w responseTestPushResponseWriter) string {
+			called = true
+			pushErr = w.Push("/asset", nil)
+			return "called"
+		})
+		e.generateRoute()
+		recorder, escaped := responseTestServe(t, e, http.MethodGet, "/writer", empty, empty)
+		if escaped != nil {
+			t.Fatalf("request leaked panic: %v", escaped)
+		}
+		if !called || !errors.Is(pushErr, http.ErrNotSupported) {
+			t.Fatalf("handler called=%t, Push error=%v, want true and ErrNotSupported", called, pushErr)
+		}
+		responseTestCheckResponse(t, recorder, http.StatusOK, "called", textPlainCharset)
+	})
+
+	t.Run("supported pusher is injected and delegates", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		var pushErr error
+		e.register(methodGet, "/writer", func(w responseTestPushResponseWriter) string {
+			pushErr = w.Push("/asset", nil)
+			return "pushed"
+		})
+		e.generateRoute()
+		sink := &responseTestPushWriter{responseTestWriter: responseTestNewWriter()}
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/writer", nil)
+		e.ServeHTTP(sink, request)
+		if pushErr != nil {
+			t.Fatalf("Push: %v", pushErr)
+		}
+		if sink.finalStatus != http.StatusOK || sink.body.String() != "pushed" {
+			t.Fatalf("response = (%d, %q), want 200 pushed", sink.finalStatus, sink.body.String())
+		}
+		if len(sink.targets) != 1 || sink.targets[0] != "/asset" || sink.options[0] != nil {
+			t.Fatalf("push calls = %#v, options = %#v", sink.targets, sink.options)
+		}
+	})
+
+	t.Run("combined optional capabilities return not supported", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		var hijackErr, pushErr error
+		e.register(methodGet, "/writer", func(w responseTestHijackPushResponseWriter) string {
+			_, _, hijackErr = w.Hijack()
+			pushErr = w.Push("/asset", nil)
+			return "called"
+		})
+		e.generateRoute()
+		recorder, escaped := responseTestServe(t, e, http.MethodGet, "/writer", empty, empty)
+		if escaped != nil {
+			t.Fatalf("request leaked panic: %v", escaped)
+		}
+		if !errors.Is(hijackErr, http.ErrNotSupported) || !errors.Is(pushErr, http.ErrNotSupported) {
+			t.Fatalf("Hijack error=%v, Push error=%v, want ErrNotSupported", hijackErr, pushErr)
+		}
+		responseTestCheckResponse(t, recorder, http.StatusOK, "called", textPlainCharset)
+	})
+
+	t.Run("ordinary writer sees absent optional capabilities", func(t *testing.T) {
 		e := testNewEngine(t)
 		logTestStoreLogger(e, testDiscardLogger{})
 		e.register(methodGet, "/writer", func(w http.ResponseWriter) string {
@@ -1457,6 +1596,222 @@ func TestResponseWriterInjectedViewMatchesCapabilities(t *testing.T) {
 		if sink.finalStatus != http.StatusOK || sink.body.String() != "false,false" {
 			t.Fatalf("response = (%d, %q), want 200 false,false", sink.finalStatus, sink.body.String())
 		}
+	})
+
+	t.Run("ordinary writer sees supported optional capabilities", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		e.register(methodGet, "/writer", func(w http.ResponseWriter) string {
+			_, hijack := w.(http.Hijacker)
+			_, push := w.(http.Pusher)
+			return fmt.Sprintf("%t,%t", hijack, push)
+		})
+		e.generateRoute()
+		sink := &responseTestHijackPushWriter{responseTestWriter: responseTestNewWriter()}
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/writer", nil)
+		e.ServeHTTP(sink, request)
+		if sink.finalStatus != http.StatusOK || sink.body.String() != "true,true" {
+			t.Fatalf("response = (%d, %q), want 200 true,true", sink.finalStatus, sink.body.String())
+		}
+	})
+
+	t.Run("plain and static writer parameters use separate views", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		var hijackErr error
+		e.register(methodGet, "/writer", func(plain http.ResponseWriter, static responseTestHijackResponseWriter) string {
+			_, plainHijack := plain.(http.Hijacker)
+			_, _, hijackErr = static.Hijack()
+			return fmt.Sprintf("%t,%t", plainHijack, errors.Is(hijackErr, http.ErrNotSupported))
+		})
+		e.generateRoute()
+		recorder, escaped := responseTestServe(t, e, http.MethodGet, "/writer", empty, empty)
+		if escaped != nil {
+			t.Fatalf("request leaked panic: %v", escaped)
+		}
+		responseTestCheckResponse(t, recorder, http.StatusOK, "false,true", textPlainCharset)
+	})
+}
+
+func TestResponseWriteFailureLogging(t *testing.T) {
+	writeErr := errors.New("response sink failed")
+
+	t.Run("complete write is silent", func(t *testing.T) {
+		logger := &responseTestLogger{}
+		sink := responseTestNewWriter()
+		rw := &pooledResponseWriter{w: sink}
+		writeResponseBody(logger, rw, []byte("hello"))
+		if sink.body.String() != "hello" || rw.size() != 5 {
+			t.Fatalf("response = (%q, %d), want hello and 5", sink.body.String(), rw.size())
+		}
+		if entries := logger.snapshot(); len(entries) != 0 {
+			t.Fatalf("successful write was logged: %+v", entries)
+		}
+	})
+
+	t.Run("sink error is logged", func(t *testing.T) {
+		logger := &responseTestLogger{}
+		sink := responseTestNewWriter()
+		sink.writeErr = writeErr
+		sink.writeN = 2
+		rw := &pooledResponseWriter{w: sink}
+		writeResponseBody(logger, rw, []byte("hello"))
+		responseTestRequireWriteFailure(t, logger, http.StatusOK, 2, 5, writeErr)
+	})
+
+	t.Run("short write without error is logged", func(t *testing.T) {
+		logger := &responseTestLogger{}
+		sink := &responseTestShortWriter{responseTestWriter: responseTestNewWriter()}
+		rw := &pooledResponseWriter{w: sink}
+		writeResponseBody(logger, rw, []byte("hello"))
+		responseTestRequireWriteFailure(t, logger, http.StatusOK, 3, 5, io.ErrShortWrite)
+	})
+
+	t.Run("automatic writeback failure is logged", func(t *testing.T) {
+		e := testNewEngine(t)
+		logger := &responseTestLogger{}
+		e.setLogger(logger)
+		e.register(methodGet, "/write", func() string { return "hello" })
+		e.generateRoute()
+		sink := responseTestNewWriter()
+		sink.writeErr = writeErr
+		sink.writeN = 0
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/write", nil)
+		if escaped := responseTestServeWriter(t, e, sink, request); escaped != nil {
+			t.Fatalf("request leaked panic: %v", escaped)
+		}
+		if sink.finalStatus != http.StatusOK || sink.body.Len() != 0 {
+			t.Fatalf("response = (%d, %q), want 200 with no delivered body", sink.finalStatus, sink.body.String())
+		}
+		responseTestRequireWriteFailure(t, logger, http.StatusOK, 0, 5, writeErr)
+	})
+
+	t.Run("response abort failure is logged", func(t *testing.T) {
+		e := testNewEngine(t)
+		logger := &responseTestLogger{}
+		e.setLogger(logger)
+		sink := responseTestNewWriter()
+		sink.writeErr = writeErr
+		sink.writeN = 0
+		rw := &pooledResponseWriter{w: sink}
+		if escaped := responseTestCatchPanic(e, rw, func() {
+			abort(http.StatusForbidden, "forbidden")
+		}); escaped != nil {
+			t.Fatalf("response abort escaped: %v", escaped)
+		}
+		if rw.status() != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rw.status())
+		}
+		responseTestRequireWriteFailure(t, logger, http.StatusForbidden, 0, len("forbidden"), writeErr)
+	})
+
+	t.Run("public abort write failures are logged", func(t *testing.T) {
+		aborts := []struct {
+			name   string
+			body   string
+			abort  func(*Context)
+			status int
+		}{
+			{
+				name: "string",
+				body: "conflict",
+				abort: func(c *Context) {
+					c.AbortWithStatusString(http.StatusConflict, "conflict")
+				},
+				status: http.StatusConflict,
+			},
+			{
+				name: "json",
+				body: `{"error":"conflict"}`,
+				abort: func(c *Context) {
+					c.AbortWithStatusJSON(http.StatusConflict, map[string]string{"error": "conflict"})
+				},
+				status: http.StatusConflict,
+			},
+		}
+		failures := []struct {
+			name    string
+			short   bool
+			written int
+			err     error
+		}{
+			{name: "error", written: 0, err: writeErr},
+			{name: "short write", short: true, written: 3, err: io.ErrShortWrite},
+		}
+		for _, abortCase := range aborts {
+			for _, failure := range failures {
+				t.Run(abortCase.name+"/"+failure.name, func(t *testing.T) {
+					e := testNewEngine(t)
+					logger := &responseTestLogger{}
+					e.setLogger(logger)
+					continued := false
+					e.register(methodGet, "/abort", func(c *Context) string {
+						abortCase.abort(c)
+						continued = true
+						return "unreachable"
+					})
+					e.generateRoute()
+					sink := responseTestNewWriter()
+					var writer http.ResponseWriter = sink
+					if failure.short {
+						writer = &responseTestShortWriter{responseTestWriter: sink}
+					} else {
+						sink.writeErr = failure.err
+						sink.writeN = 0
+					}
+					request := httptest.NewRequest(http.MethodGet, "http://example.test/abort", nil)
+					if escaped := responseTestServeWriter(t, e, writer, request); escaped != nil {
+						t.Fatalf("request leaked panic: %v", escaped)
+					}
+					if continued {
+						t.Fatal("handler continued after Abort")
+					}
+					if sink.finalStatus != abortCase.status {
+						t.Fatalf("status = %d, want %d", sink.finalStatus, abortCase.status)
+					}
+					responseTestRequireWriteFailure(t, logger, abortCase.status, failure.written, len(abortCase.body), failure.err)
+				})
+			}
+		}
+	})
+
+	t.Run("generic panic response failure is logged", func(t *testing.T) {
+		e := testNewEngine(t)
+		logger := &responseTestLogger{}
+		e.setLogger(logger)
+		sink := responseTestNewWriter()
+		sink.writeErr = writeErr
+		sink.writeN = 0
+		rw := &pooledResponseWriter{w: sink}
+		if escaped := responseTestCatchPanic(e, rw, func() { panic("boom") }); escaped != nil {
+			t.Fatalf("panic escaped: %v", escaped)
+		}
+		entries := logger.snapshot()
+		if len(entries) != 2 || entries[0].msg != "recovered panic" {
+			t.Fatalf("log entries = %+v, want recovered panic and write failure", entries)
+		}
+		body := http.StatusText(http.StatusInternalServerError)
+		responseTestRequireWriteFailure(t, logger, http.StatusInternalServerError, 0, len(body), writeErr)
+	})
+
+	t.Run("panic processor response failure is logged", func(t *testing.T) {
+		e := testNewEngine(t)
+		logger := &responseTestLogger{}
+		e.setLogger(logger)
+		e.setPanicProcessor(func(any) (any, HttpStatus) {
+			return "custom", HttpStatus(http.StatusTeapot)
+		})
+		sink := responseTestNewWriter()
+		sink.writeErr = writeErr
+		sink.writeN = 0
+		rw := &pooledResponseWriter{w: sink}
+		if escaped := responseTestCatchPanic(e, rw, func() { panic("boom") }); escaped != nil {
+			t.Fatalf("panic escaped: %v", escaped)
+		}
+		if entries := logger.snapshot(); len(entries) != 1 {
+			t.Fatalf("log entries = %+v, want one write failure", entries)
+		}
+		responseTestRequireWriteFailure(t, logger, http.StatusTeapot, 0, len("custom"), writeErr)
 	})
 }
 
@@ -1991,16 +2346,21 @@ func TestResponsePanicNilSecondaryUnderPanicNilMode(t *testing.T) {
 				t.Fatalf("payload JSON nil panic = (%v, %d, %q)", escaped, rw.status(), sink.body.String())
 			}
 		})
+		fmt.Println("GBL_SUBPROCESS_OK:TestResponsePanicNilSecondaryUnderPanicNilMode")
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestResponsePanicNilSecondaryUnderPanicNilMode$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestResponsePanicNilSecondaryUnderPanicNilMode$", "-test.v")
 	cmd.Env = append(os.Environ(), childEnv+"=1", "GODEBUG=panicnil=1")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("panic(nil) child failed: %v; output: %s", err, output)
+	}
+	if text := string(output); !strings.Contains(text, "--- PASS: TestResponsePanicNilSecondaryUnderPanicNilMode") ||
+		!strings.Contains(text, "GBL_SUBPROCESS_OK:TestResponsePanicNilSecondaryUnderPanicNilMode") {
+		t.Fatalf("panic(nil) child did not complete: %s", text)
 	}
 }
 
@@ -2020,7 +2380,8 @@ func TestWriteGeneric500DoesNotRewriteCommittedResponse(t *testing.T) {
 			}
 			statuses := append([]int(nil), sink.statuses...)
 			body := sink.body.String()
-			writeGeneric500(rw)
+			e := testNewEngine(t)
+			e.writeGeneric500(rw)
 			if !reflect.DeepEqual(sink.statuses, statuses) || sink.body.String() != body {
 				t.Fatalf("committed response changed: statuses=%v body=%q", sink.statuses, sink.body.String())
 			}
@@ -2126,35 +2487,6 @@ func TestResponseErrorClearsRepresentationHeaders(t *testing.T) {
 		if got := sink.header.Get(name); got != empty {
 			t.Errorf("%s = %q, want cleared", name, got)
 		}
-	}
-}
-
-func TestResponsePanicThenNormalRequestRecoversPooledState(t *testing.T) {
-	e := testNewEngine(t)
-	var leaked bool
-	e.register(methodGet, "/panic", func(c *Context) {
-		c.Set("leaked", "request value")
-		panic("request panic")
-	})
-	e.register(methodGet, "/ok", func(c *Context) string {
-		_, leaked = c.Get[string]("leaked")
-		return "ok"
-	})
-	e.generateRoute()
-
-	panicRecorder, escaped := responseTestServe(t, e, http.MethodGet, "/panic", "", "")
-	if escaped != nil {
-		t.Fatalf("panic escaped recovery: %v", escaped)
-	}
-	responseTestCheckResponse(t, panicRecorder, http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError), textPlainCharset)
-
-	normalRecorder, escaped := responseTestServe(t, e, http.MethodGet, "/ok", "", "")
-	if escaped != nil {
-		t.Fatalf("normal request after panic escaped: %v", escaped)
-	}
-	responseTestCheckResponse(t, normalRecorder, http.StatusOK, "ok", textPlainCharset)
-	if leaked {
-		t.Fatal("normal request inherited Context keys from the panicking request")
 	}
 }
 

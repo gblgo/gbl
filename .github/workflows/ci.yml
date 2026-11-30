@@ -53,6 +53,37 @@ jobs:
       - name: Build all packages
         run: go build ./...
 
+      - name: Build and run external smoke binaries
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          go build -o "$RUNNER_TEMP/gbl-smoke$ext" ./testdata/smoke
+          "$RUNNER_TEMP/gbl-smoke$ext"
+          go build -trimpath -o "$RUNNER_TEMP/gbl-smoke-trimpath$ext" ./testdata/smoke
+          "$RUNNER_TEMP/gbl-smoke-trimpath$ext"
+
+      - name: Run race external smoke
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go build -race -trimpath -o "$RUNNER_TEMP/gbl-smoke-race" ./testdata/smoke
+          "$RUNNER_TEMP/gbl-smoke-race"
+
+      - name: Run external smoke signal shutdown
+        if: matrix.os != 'windows-latest'
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/gbl-smoke-signal" ./testdata/smoke
+          ready="$RUNNER_TEMP/gbl-smoke-ready"
+          rm -f "$ready"
+          "$RUNNER_TEMP/gbl-smoke-signal" -signal -ready-file "$ready" &
+          pid=$!
+          for i in $(seq 1 100); do
+            [ -s "$ready" ] && break
+            sleep 0.1
+          done
+          test -s "$ready"
+          kill -TERM "$pid"
+          wait "$pid"
+
       - name: Run shuffled repeated tests
         run: go test ./... -shuffle=on -count=2 -timeout=10m
 

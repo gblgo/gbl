@@ -88,6 +88,26 @@ func BenchmarkFrameworkQuerySelection(b *testing.B) {
 	}
 }
 
+// BenchmarkFrameworkQueryEscapedNoise measures selective query parsing when
+// unrelated values require percent decoding.
+func BenchmarkFrameworkQueryEscapedNoise(b *testing.B) {
+	raw := "id=42&name=alice&" + strings.Repeat("noise=%2Ftmp%2Fcache%2Fobject&", 64)
+	r := &http.Request{URL: &url.URL{RawQuery: raw}}
+	keys := newRequestKeySet([]string{"id", "name"})
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for range b.N {
+		form := acquirePooledForm(len(keys))
+		form.parseQuery(r, keys)
+		if form.values.Get("id") != "42" || len(form.values) != len(keys) {
+			releasePooledForm(form)
+			b.Fatalf("unexpected selected query: %#v", form.values)
+		}
+		releasePooledForm(form)
+	}
+}
+
 // BenchmarkFrameworkURLEncodedRequest measures complete native form views plus
 // the independent pooled binding selection, with body-buffer ownership unchanged.
 func BenchmarkFrameworkURLEncodedRequest(b *testing.B) {
@@ -102,7 +122,7 @@ func BenchmarkFrameworkURLEncodedRequest(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		requestTestBenchResetBody(r, payload, body)
-		form, files, bodyBuf, jsonMedia, err := parseRequestParameters(recorder, r, methodPost, keys)
+		form, files, bodyBuf, jsonMedia, err := parseRequestParameters(recorder, r, methodPost, newRequestKeySet(keys))
 		if err != nil {
 			b.Fatalf("parse urlencoded request: %v", err)
 		}
@@ -130,7 +150,7 @@ func BenchmarkFrameworkURLEncodedLargeQuery(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		requestTestBenchResetBody(r, payload, body)
-		form, _, _, _, err := parseRequestParameters(recorder, r, methodPost, keys)
+		form, _, _, _, err := parseRequestParameters(recorder, r, methodPost, newRequestKeySet(keys))
 		if err != nil {
 			b.Fatalf("parse urlencoded request: %v", err)
 		}

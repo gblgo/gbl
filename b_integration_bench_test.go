@@ -2,6 +2,7 @@ package gbl
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -39,9 +40,10 @@ func (b *frameworkBenchBody) Close() error { return nil }
 
 // frameworkBenchWriter excludes net/http transport and response parsing from measurements.
 type frameworkBenchWriter struct {
-	header http.Header
-	status int
-	size   int
+	header    http.Header
+	status    int
+	size      int
+	lastWrite []byte
 }
 
 // Header returns the reusable response header map.
@@ -60,6 +62,7 @@ func (w *frameworkBenchWriter) Write(p []byte) (int, error) {
 		w.status = http.StatusOK
 	}
 	w.size += len(p)
+	w.lastWrite = p
 	return len(p), nil
 }
 
@@ -73,6 +76,9 @@ func benchmarkFrameworkJSONPipeline(b *testing.B, e *engine, compressible bool) 
 	request := httptest.NewRequest(http.MethodPost, "/json", body)
 	request.ContentLength = int64(len(payload))
 	request.Header.Set(contentType, applicationJson)
+	if compressible {
+		request.Header.Set(acceptEncoding, encodingGzip)
+	}
 	writer := &frameworkBenchWriter{header: make(http.Header, 8)}
 
 	b.ReportAllocs()
@@ -84,10 +90,37 @@ func benchmarkFrameworkJSONPipeline(b *testing.B, e *engine, compressible bool) 
 		clear(writer.header)
 		writer.status = 0
 		writer.size = 0
+		writer.lastWrite = nil
 		e.ServeHTTP(writer, request)
 		if writer.status != http.StatusOK || writer.size == 0 {
 			b.Fatalf("framework response = %d, %d bytes", writer.status, writer.size)
 		}
+	}
+	b.StopTimer()
+	got := writer.lastWrite
+	if compressible {
+		if writer.header.Get(contentEncoding) != encodingGzip {
+			b.Fatalf("Content-Encoding = %q, want gzip", writer.header.Get(contentEncoding))
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(got))
+		if err != nil {
+			b.Fatalf("open gzip response: %v", err)
+		}
+		got, err = io.ReadAll(reader)
+		if err != nil {
+			b.Fatalf("read gzip response: %v", err)
+		}
+		if err := reader.Close(); err != nil {
+			b.Fatalf("close gzip response: %v", err)
+		}
+	}
+	name := "alice"
+	if compressible {
+		name = strings.Repeat("compressible-", 128)
+	}
+	want := `{"id":1,"name":"` + name + `","payload":"","request_id":"benchmark"}`
+	if string(got) != want {
+		b.Fatalf("framework body = %q, want %q", got, want)
 	}
 }
 
@@ -121,17 +154,23 @@ func BenchmarkFrameworkBodyReplay(b *testing.B) {
 				e.use(func(c *Context) { c.Next() })
 			case "PartialRead":
 				e.use(func(c *Context) {
-					_, _ = io.ReadFull(c.Body(), prefix)
+					if _, err := io.ReadFull(c.Body(), prefix); err != nil {
+						b.Fatalf("partial body read: %v", err)
+					}
 					c.Next()
 				})
 			case "FullRead":
 				e.use(func(c *Context) {
-					_, _ = io.Copy(io.Discard, c.Body())
+					if _, err := io.Copy(io.Discard, c.Body()); err != nil {
+						b.Fatalf("full body read: %v", err)
+					}
 					c.Next()
 				})
 			}
 			e.register(methodPost, "/body", func(name string, c *Context) string {
-				_, _ = io.Copy(io.Discard, c.Body())
+				if _, err := io.Copy(io.Discard, c.Body()); err != nil {
+					b.Fatalf("handler body read: %v", err)
+				}
 				return name
 			})
 			e.generateRoute()
@@ -154,9 +193,11 @@ func BenchmarkFrameworkBodyReplay(b *testing.B) {
 				clear(writer.header)
 				writer.status = 0
 				writer.size = 0
+				writer.lastWrite = nil
 				e.ServeHTTP(writer, request)
-				if writer.status != http.StatusOK || writer.size != len("query") {
-					b.Fatalf("framework response = %d, %d bytes", writer.status, writer.size)
+				if writer.status != http.StatusOK || writer.size != len("query") ||
+					string(writer.lastWrite) != "query" {
+					b.Fatalf("framework response = %d, %d bytes, %q", writer.status, writer.size, string(writer.lastWrite))
 				}
 			}
 		})
@@ -178,7 +219,9 @@ func BenchmarkFrameworkBodyReplayParsedMedia(b *testing.B) {
 				e := testNewEngine(b)
 				if mode == "FullRead" {
 					e.use(func(c *Context) {
-						_, _ = io.Copy(io.Discard, c.Body())
+						if _, err := io.Copy(io.Discard, c.Body()); err != nil {
+							b.Fatalf("parsed media body read: %v", err)
+						}
 						c.Next()
 					})
 				}
@@ -221,9 +264,11 @@ func BenchmarkFrameworkBodyReplayParsedMedia(b *testing.B) {
 					clear(writer.header)
 					writer.status = 0
 					writer.size = 0
+					writer.lastWrite = nil
 					e.ServeHTTP(writer, request)
-					if writer.status != http.StatusOK || writer.size != len(want) {
-						b.Fatalf("framework response = %d, %d bytes", writer.status, writer.size)
+					if writer.status != http.StatusOK || writer.size != len(want) ||
+						string(writer.lastWrite) != want {
+						b.Fatalf("framework response = %d, %d bytes, %q", writer.status, writer.size, string(writer.lastWrite))
 					}
 				}
 			})

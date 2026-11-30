@@ -107,13 +107,6 @@ func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, k
 	}
 }
 
-// queryValuesFor parses only the exact keys a handler can bind. It preserves
-// percent decoding, repeated values and the standard treatment of malformed
-// pairs while avoiding a map entry for every unrelated query key.
-func queryValuesFor(r *http.Request, keys []string) url.Values {
-	return queryValuesForSet(r, newRequestKeySet(keys))
-}
-
 // queryIterator shares ampersand splitting and selected-pair decoding between
 // direct query selection, pooled query parsing and query merging.
 type queryIterator struct {
@@ -161,39 +154,34 @@ func (it *queryIterator) nextDecoded() (string, string, bool) {
 	}
 }
 
-// nextSelected returns only decoded pairs present in keys.
+// nextSelected returns only decoded pairs present in keys. The key is decoded
+// before lookup, but unrelated values are never decoded.
 func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool) {
 	for {
-		key, value, ok := it.nextDecoded()
+		part, ok := it.next()
 		if !ok {
 			return empty, empty, false
 		}
-		if _, ok := keys[key]; ok {
-			return key, value, true
+		if part == empty {
+			continue
 		}
-	}
-}
-
-// queryValuesForSet is the request-path variant. Route handlers pass the lookup
-// built by bindPlan.prepareKeys, avoiding both a key slice and a linear scan of
-// that slice for every query pair.
-func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
-	if len(keys) == 0 || r.URL.RawQuery == empty || !queryWithinParameterLimit(r.URL.RawQuery) {
-		return nil
-	}
-	var values url.Values
-	iterator := queryIterator{raw: r.URL.RawQuery}
-	for {
-		key, value, ok := iterator.nextSelected(keys)
-		if !ok {
-			break
+		rawKey, rawValue, _ := strings.Cut(part, "=")
+		if strings.Contains(part, ";") {
+			continue
 		}
-		if values == nil {
-			values = make(url.Values)
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			continue
 		}
-		values[key] = append(values[key], value)
+		if _, wanted := keys[key]; !wanted {
+			continue
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			continue
+		}
+		return key, value, true
 	}
-	return values
 }
 
 // maxPooledFormKeys bounds retained map capacity for request-scoped form values.
@@ -445,31 +433,5 @@ func (form *pooledForm) parseNativeAndSelected(keys requestKeySet, selective boo
 				form.appendValue(key, value)
 			}
 		}
-	}
-}
-
-// formValuesForSet is the direct-call variant; callers must release the returned form.
-func formValuesForSet(data []byte, keys requestKeySet) (*pooledForm, error) {
-	form := acquirePooledForm(len(keys))
-	if err := form.parse(data, keys); err != nil {
-		releasePooledForm(form)
-		return nil, err
-	}
-	return form, nil
-}
-
-// requestKeySource accepts the startup-prepared set used by route handlers and
-// a plain slice used by direct parser callers.
-func requestKeySource(source any) (int, requestKeySet, bool) {
-	switch keys := source.(type) {
-	case requestKeySet:
-		return len(keys), keys, true
-	case []string:
-		if keys == nil {
-			return 0, nil, false
-		}
-		return len(keys), newRequestKeySet(keys), true
-	default:
-		return 0, nil, false
 	}
 }

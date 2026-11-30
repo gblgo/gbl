@@ -110,6 +110,7 @@ type sseTestSink struct {
 	deadlines      int
 	lastDeadline   time.Time
 	writeErr       error
+	writeN         int
 	flushErr       error
 	deadlineErr    error
 	failWriteAt    int
@@ -122,6 +123,7 @@ type sseTestSink struct {
 func newSSETestSink() *sseTestSink {
 	return &sseTestSink{
 		header:       make(http.Header),
+		writeN:       -1,
 		writeStarted: make(chan struct{}),
 		flushed:      make(chan struct{}, 64),
 	}
@@ -151,7 +153,14 @@ func (s *sseTestSink) Write(data []byte) (int, error) {
 	if s.writeErr != nil {
 		return 0, s.writeErr
 	}
-	return s.body.Write(data)
+	n := len(data)
+	if s.writeN >= 0 && s.writeN < n {
+		n = s.writeN
+	}
+	if n > 0 {
+		_, _ = s.body.Write(data[:n])
+	}
+	return n, nil
 }
 
 func (s *sseTestSink) SetWriteDeadline(deadline time.Time) error {
@@ -519,7 +528,12 @@ func TestSSESendSerialization(t *testing.T) {
 		want  string
 	}{
 		{name: "string", value: "hello", want: "data: hello\n\n"},
+		{name: "single-line bytes", value: []byte("hello"), want: "data: hello\n\n"},
+		{name: "empty string", value: "", want: "data: \n\n"},
+		{name: "empty bytes", value: []byte{}, want: "data: \n\n"},
 		{name: "bytes", value: []byte("a\nb"), want: "data: a\ndata: b\n\n"},
+		{name: "multiline string", value: "a\r\nb", want: "data: a\ndata: b\n\n"},
+		{name: "invalid UTF-8 bytes", value: []byte{'a', 0xff, 'b'}, want: "data: a\xef\xbf\xbdb\n\n"},
 		{name: "JSON object", value: map[string]int{"answer": 42}, want: "data: {\"answer\":42}\n\n"},
 		{name: "scalar", value: 42, want: "data: 42\n\n"},
 		{name: "invalid UTF-8 string", value: string([]byte{0xff}), want: "data: \xef\xbf\xbd\n\n"},

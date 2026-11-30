@@ -16,7 +16,8 @@ var (
 	routeTestPathSink     string
 	routeTestMetaSink     []segmentMeta
 	routeTestHandlerSink  *routeHandler
-	routeTestParamsSink   map[string]string
+	routeTestParamsSink   *pathValueSource
+	routeTestValueSink    string
 	routeTestNamesSink    []string
 	routeTestRouteErrSink error
 )
@@ -48,7 +49,7 @@ func BenchmarkRouteStaticMatch(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		routeTestHandlerSink, routeTestParamsSink = e.matchNode(methodGet, "/api/users/me", nil)
+		routeTestHandlerSink = e.matchNode(methodGet, "/api/users/me")
 	}
 }
 
@@ -62,10 +63,10 @@ func BenchmarkRouteStaticNormalizeMatch(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		routeTestHandlerSink, routeTestParamsSink = e.matchNode(methodGet, "/api//users/me/", nil)
+		routeTestHandlerSink = e.matchNode(methodGet, "/api//users/me/")
 	}
 	b.StopTimer()
-	if routeTestHandlerSink == nil || routeTestParamsSink != nil {
+	if routeTestHandlerSink == nil {
 		b.Fatal("normalized static route did not match")
 	}
 }
@@ -76,11 +77,15 @@ func BenchmarkRouteDynamicMatch(b *testing.B) {
 	b.Cleanup(e.cancelStreams)
 	e.register(methodGet, "/api/users/:id/posts/:postID", routeTestNoArgHandler)
 	e.generateRoute()
-	params := make(map[string]string, 2)
+	request := httptest.NewRequest(http.MethodGet, "http://example.test/api/users/42/posts/7", nil)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		routeTestHandlerSink, routeTestParamsSink = e.matchNode(methodGet, "/api/users/42/posts/7", params)
+		routeTestHandlerSink, routeTestParamsSink, routeTestRouteErrSink = e.matchRequestNode(methodGet, request)
+		if routeTestParamsSink != nil {
+			routeTestValueSink = routeTestParamsSink.values[0]
+			releasePathSource(routeTestParamsSink)
+		}
 	}
 }
 
@@ -92,14 +97,17 @@ func BenchmarkRouteMixedStaticDynamicMatch(b *testing.B) {
 	e.register(methodGet, "/api/users/:id/posts/:postID", routeTestNoArgHandler)
 	e.generateRoute()
 	request := httptest.NewRequest(http.MethodGet, "http://example.test/api/users/42/posts/7", nil)
-	params := make(map[string]string, 2)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		routeTestHandlerSink, routeTestParamsSink, routeTestRouteErrSink = e.matchRequestNode(methodGet, request, params)
+		routeTestHandlerSink, routeTestParamsSink, routeTestRouteErrSink = e.matchRequestNode(methodGet, request)
+		if routeTestParamsSink != nil {
+			routeTestValueSink = routeTestParamsSink.values[0]
+			releasePathSource(routeTestParamsSink)
+		}
 	}
 	b.StopTimer()
-	if routeTestRouteErrSink != nil || routeTestHandlerSink == nil || routeTestParamsSink["id"] != "42" {
+	if routeTestRouteErrSink != nil || routeTestHandlerSink == nil || routeTestValueSink != "42" {
 		b.Fatal("mixed static/dynamic route did not match")
 	}
 }

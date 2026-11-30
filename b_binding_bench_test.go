@@ -5,6 +5,7 @@
 package gbl
 
 import (
+	"encoding/json"
 	"mime/multipart"
 	"net/url"
 	"reflect"
@@ -145,11 +146,39 @@ func BenchmarkBindJSONExactStruct(b *testing.B) {
 	}
 }
 
+func BenchmarkBindJSONFlatExactStruct(b *testing.B) {
+	body := []byte(`{"id":42,"name":"alice","active":true,"score":1.5,"count":7}`)
+	typ := reflect.TypeFor[correctnessFlatExact]()
+	b.Run("fast", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(body)))
+		b.ResetTimer()
+		for range b.N {
+			value, err := decodeJSONExactStruct(typ, body)
+			if err != nil || value.Interface().(correctnessFlatExact).ID != 42 {
+				b.Fatalf("decode flat exact JSON struct: (%v, %v)", value, err)
+			}
+		}
+	})
+	b.Run("slow", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(body)))
+		b.ResetTimer()
+		for range b.N {
+			filtered := filterJSONExactForType(typ, body)
+			value := reflect.New(typ)
+			if err := json.Unmarshal(filtered, value.Interface()); err != nil || value.Elem().Interface().(correctnessFlatExact).ID != 42 {
+				b.Fatalf("decode slow exact JSON struct: (%v, %v)", value, err)
+			}
+		}
+	})
+}
+
 func BenchmarkBindMultipart(b *testing.B) {
 	b.StopTimer()
 	r, _ := testNewMultipart(b, "/bench", url.Values{"name": {"alice"}},
 		testUpload{field: "upload", filename: "bench.txt", body: []byte("hello")})
-	form, files, body, jsonMedia, err := parseRequestParameters(nil, r, methodPost, []string{"name", "upload"})
+	form, files, body, jsonMedia, err := parseRequestParameters(nil, r, methodPost, newRequestKeySet([]string{"name", "upload"}))
 	if err != nil {
 		b.Fatalf("prepare multipart benchmark: %v", err)
 	}

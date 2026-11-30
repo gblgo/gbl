@@ -117,6 +117,9 @@ func (e *engine) useCors(cc *CorsConfig) {
 		}
 		owned := *cc
 		owned.AllowedOrigins = slices.Clone(cc.AllowedOrigins)
+		for i := range owned.AllowedOrigins {
+			owned.AllowedOrigins[i] = strings.TrimSpace(owned.AllowedOrigins[i])
+		}
 		owned.AllowedMethods = slices.Clone(cc.AllowedMethods)
 		for i := range owned.AllowedMethods {
 			owned.AllowedMethods[i] = strings.ToUpper(strings.TrimSpace(owned.AllowedMethods[i]))
@@ -240,7 +243,7 @@ func (w *corsResponseWriter) ensurePolicy() {
 }
 
 func (w *corsResponseWriter) WriteHeader(code int) {
-	if code >= http.StatusOK {
+	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
 		w.ensurePolicy()
 	}
 	w.ResponseWriter.WriteHeader(code)

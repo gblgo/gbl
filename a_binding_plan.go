@@ -86,8 +86,10 @@ type (
 		needsParse bool
 		// hasSSE is true when any parameter declares gbl.SSEWriter.
 		hasSSE bool
-		// hasWriter is true when any parameter declares an http.ResponseWriter shape.
-		hasWriter bool
+		// needsPublicWriter is true when a parameter is exactly http.ResponseWriter,
+		// which receives the capability-aware view. Other writer interfaces receive
+		// the pooled writer directly.
+		needsPublicWriter bool
 		// needsNames is true when at least one business or file parameter must be
 		// matched against the request by its handler parameter name. A lone struct
 		// or pointer-to-struct is self-describing: its fields come from reflection,
@@ -113,8 +115,6 @@ const (
 var (
 	// several handler parameters need one JSON object to share the body
 	multipleRequireError = errors.New("multiple handler parameters require a JSON object")
-	// a handler asked to write through an unexpected writer type
-	responseMismatch = errors.New("response writer type mismatch")
 	// raw request type rejected at startup in favor of *Context accessors
 	requestType = reflect.TypeFor[*http.Request]()
 	// type whose custom JSON decoder owns its exact field-matching semantics
@@ -180,11 +180,12 @@ func validateFormPointerExpansion(t reflect.Type) error {
 			return count, false
 		}
 		active[current] = true
-		total := pointers
+		total := pointers + 1
 		cyclic := false
 		for _, field := range structFieldsOf(current) {
 			count, childCyclic := expansion(field.typ)
 			cyclic = cyclic || childCyclic
+			total += formEmbeddedPointerAllocations(current, field.index)
 			if count > maxFormPointerExpansion || total > maxFormPointerExpansion-count {
 				total = maxFormPointerExpansion + 1
 				break
@@ -201,6 +202,23 @@ func validateFormPointerExpansion(t reflect.Type) error {
 		return fmt.Errorf("form pointer expansion for %s exceeds %d nodes", t, maxFormPointerExpansion)
 	}
 	return nil
+}
+
+// formEmbeddedPointerAllocations counts nil anonymous pointers that fieldByIndex
+// may allocate before binding a promoted leaf.
+func formEmbeddedPointerAllocations(root reflect.Type, index []int) int {
+	current := root
+	allocations := 0
+	for _, position := range index[:len(index)-1] {
+		field := current.Field(position)
+		if field.Type.Kind() == reflect.Pointer {
+			allocations++
+			current = field.Type.Elem()
+		} else {
+			current = field.Type
+		}
+	}
+	return allocations
 }
 
 // derefType strips pointer chains and rejects chains deeper than the binding
@@ -327,11 +345,13 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			plan.needsParse = true
 			plan.needsNames = true
 		case classWriter:
-			plan.hasWriter = true
 			if plan.writerOK == nil {
 				plan.writerOK = make([]bool, n)
 			}
 			plan.writerOK[i] = pooledWriterType.AssignableTo(t)
+			if t == writerType {
+				plan.needsPublicWriter = true
+			}
 		case classSSE:
 			plan.hasSSE = true
 		default:

@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -39,7 +38,9 @@ func (e *loggerFailure) Error() string {
 
 var (
 	loggerFailureMu        sync.Mutex
-	loggerFailureReporting atomic.Bool
+	loggerFailureStateMu   sync.Mutex
+	loggerFailureReporting bool
+	loggerFailureDone      chan struct{}
 	loggerFailureOpenFile  = func(path string) (io.WriteCloser, error) {
 		return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	}

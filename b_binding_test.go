@@ -181,8 +181,8 @@ func bindTestInject(t *testing.T, fn any, names []string, src nameSources, body 
 	paramNames := normalizeParamNames(names, typ.NumIn())
 	plan.prepareKeys(paramNames)
 	c := &Context{
-		rh:     &routeHandler{plan: plan, paramNames: paramNames},
-		params: src.path,
+		rh:         &routeHandler{plan: plan, paramNames: paramNames},
+		pathValues: src.path,
 	}
 	paramsBuf, params := acquireParams(typ.NumIn())
 	defer releaseParams(paramsBuf, params)
@@ -336,6 +336,7 @@ func TestBindFormCollections(t *testing.T) {
 		{name: "string slice", typ: reflect.TypeFor[[]string](), key: "names", want: []string{"a", "b"}},
 		{name: "byte slice", typ: reflect.TypeFor[[]byte](), key: "raw", want: []byte("hello")},
 		{name: "missing array", typ: reflect.TypeFor[[2]int](), key: "absent", want: [2]int{}},
+		{name: "missing slice", typ: reflect.TypeFor[[]int](), key: "absent", want: []int(nil)},
 		{name: "missing bytes", typ: reflect.TypeFor[[]byte](), key: "absent", want: []byte(nil)},
 	}
 	for _, tt := range tests {
@@ -350,7 +351,19 @@ func TestBindFormCollections(t *testing.T) {
 		})
 	}
 
-	_, err := bindFormParameter(reflect.TypeFor[[2]int](), "numbers", src)
+	structValue, err := bindStruct(reflect.TypeFor[struct {
+		X []int `json:"x"`
+	}](), &nameSources{})
+	if err != nil {
+		t.Fatalf("bind missing struct slice: %v", err)
+	}
+	if value := bindTestInterface(t, structValue).(struct {
+		X []int `json:"x"`
+	}); value.X != nil {
+		t.Fatalf("missing struct slice = %#v, want nil", value.X)
+	}
+
+	_, err = bindFormParameter(reflect.TypeFor[[2]int](), "numbers", src)
 	if err == nil || !strings.Contains(err.Error(), "array requires 2 values, got 3") {
 		t.Fatalf("array length error = %v", err)
 	}
@@ -498,6 +511,71 @@ func TestValidateFormPointerExpansionRejectsWideAcyclicTree(t *testing.T) {
 	}
 }
 
+func TestValidateFormPointerExpansionCountsStructNodes(t *testing.T) {
+	fields := make([]reflect.StructField, 2048)
+	for i := range fields {
+		fields[i] = reflect.StructField{
+			Name: fmt.Sprintf("F%d", i),
+			Type: reflect.TypeFor[*struct{}](),
+		}
+	}
+	if err := validateFormPointerExpansion(reflect.StructOf(fields)); err == nil {
+		t.Fatal("wide pointer-to-struct tree was accepted")
+	}
+}
+
+type BindTestEmbeddedValue struct {
+	Value int `json:"value"`
+}
+
+type BindTestEmbeddedLeaf struct {
+	*BindTestEmbeddedValue
+}
+
+type BindTestEmbeddedNested struct {
+	Child BindTestEmbeddedValue `json:"child"`
+}
+
+type BindTestEmbeddedBranch struct {
+	*BindTestEmbeddedNested
+}
+
+func TestFormEmbeddedPointerAllocationsAreBounded(t *testing.T) {
+	typ := reflect.TypeFor[BindTestEmbeddedLeaf]()
+	fields := structFieldsOf(typ)
+	if len(fields) != 1 {
+		t.Fatalf("promoted fields = %d, want 1", len(fields))
+	}
+	if got := formEmbeddedPointerAllocations(typ, fields[0].index); got != 1 {
+		t.Fatalf("embedded pointer allocations = %d, want 1", got)
+	}
+	state := &formBindState{allocations: maxFormPointerExpansion}
+	if _, err := fieldByIndex(reflect.ValueOf(&BindTestEmbeddedLeaf{}).Elem(), fields[0].index, state); err == nil {
+		t.Fatal("embedded pointer allocation bypassed the request-time budget")
+	}
+	state = &formBindState{allocations: maxFormPointerExpansion - 1}
+	if err := bindStructFieldsInto(reflect.ValueOf(&BindTestEmbeddedLeaf{}).Elem(), fields,
+		&nameSources{}, state); err == nil {
+		t.Fatal("struct binding bypassed the embedded pointer allocation budget")
+	}
+}
+
+func TestJSONPathEmbeddedPointerAllocationsAreBounded(t *testing.T) {
+	src := &nameSources{path: &pathValueSource{
+		params: []pathParam{{name: "value", index: 0}},
+		values: []string{"1"},
+	}}
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[BindTestEmbeddedLeaf](),
+		reflect.TypeFor[BindTestEmbeddedBranch](),
+	} {
+		state := &formBindState{allocations: maxFormPointerExpansion - 1}
+		if err := applyJSONPathFields(reflect.New(typ).Elem(), structFieldsOf(typ), src, state); err == nil {
+			t.Fatalf("JSON path binding for %v bypassed the embedded pointer allocation budget", typ)
+		}
+	}
+}
+
 func TestBindStructPointers(t *testing.T) {
 	present, err := bindFormParameter(reflect.TypeFor[*bindTestNested](), "count", &nameSources{
 		form: url.Values{"count": {"5"}},
@@ -532,7 +610,7 @@ func TestBindStructPointers(t *testing.T) {
 
 func TestBindPathPrecedence(t *testing.T) {
 	src := nameSources{
-		path: map[string]string{"id": "7", "name": "path-name"},
+		path: testPathValues(map[string]string{"id": "7", "name": "path-name"}),
 		form: url.Values{"id": {"9"}, "name": {"form-name"}},
 	}
 	values, err := bindTestInject(t, func(id int) {}, []string{"id"}, src, []byte(`{"id":11}`), true)
@@ -552,7 +630,7 @@ func TestBindPathPrecedence(t *testing.T) {
 	}
 
 	values, err = bindTestInject(t, func(payload *bindTestJSONStruct) {}, []string{"payload"}, nameSources{
-		path: map[string]string{"name": "pointer-path"},
+		path: testPathValues(map[string]string{"name": "pointer-path"}),
 		form: url.Values{"count": {"9"}},
 	}, nil, false)
 	if err != nil {
@@ -564,7 +642,7 @@ func TestBindPathPrecedence(t *testing.T) {
 	}
 
 	values, err = bindTestInject(t, func(payload bindTestJSONStruct) {}, []string{"payload"}, nameSources{
-		path: map[string]string{"payload": "path-value"},
+		path: testPathValues(map[string]string{"payload": "path-value"}),
 		form: url.Values{"name": {"form-name"}},
 	}, nil, false)
 	if err != nil {
@@ -575,7 +653,7 @@ func TestBindPathPrecedence(t *testing.T) {
 	}
 
 	_, err = bindTestInject(t, func(id int) {}, []string{"id"}, nameSources{
-		path: map[string]string{"id": "not-an-int"},
+		path: testPathValues(map[string]string{"id": "not-an-int"}),
 		form: url.Values{"id": {"9"}},
 	}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), `path parameter "id"`) {
@@ -586,14 +664,14 @@ func TestBindPathPrecedence(t *testing.T) {
 func TestBindJSONPathOverridesStructLeaves(t *testing.T) {
 	body := []byte(`{"name":"json","count":2,"nested":{"value":3}}`)
 	src := nameSources{
-		path: map[string]string{
+		path: testPathValues(map[string]string{
 			"payload":  "outer-is-ignored",
 			"promoted": "10",
 			"name":     "path-name",
 			"count":    "20",
 			"value":    "30",
 			"optional": "true",
-		},
+		}),
 		form: url.Values{"name": {"form-name"}, "count": {"99"}},
 	}
 	values, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"}, src, body, true)
@@ -612,9 +690,9 @@ func TestBindJSONPathOverridesStructLeaves(t *testing.T) {
 	}
 
 	values, err = bindTestInject(t, func(payload *bindTestJSONPathStruct, id int) {},
-		[]string{"payload", "id"}, nameSources{path: map[string]string{
+		[]string{"payload", "id"}, nameSources{path: testPathValues(map[string]string{
 			"payload": "ignored", "name": "pointer-path", "id": "7",
-		}}, []byte(`{"payload":null,"id":1}`), true)
+		})}, []byte(`{"payload":null,"id":1}`), true)
 	if err != nil {
 		t.Fatalf("inject nil JSON struct pointer with path override: %v", err)
 	}
@@ -640,7 +718,7 @@ func TestBindJSONPathOverrideErrorsAndUnrelatedPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"},
-				nameSources{path: tc.path}, []byte(`{"count":2,"tags":["ok"]}`), true)
+				nameSources{path: testPathValues(tc.path)}, []byte(`{"count":2,"tags":["ok"]}`), true)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("JSON path override error = %v, want %q", err, tc.want)
 			}
@@ -648,7 +726,7 @@ func TestBindJSONPathOverrideErrorsAndUnrelatedPaths(t *testing.T) {
 	}
 
 	values, err := bindTestInject(t, func(payload bindTestJSONPathStruct) {}, []string{"payload"},
-		nameSources{path: map[string]string{"payload": "ignored", "nested": "ignored", "name": "path-name"}},
+		nameSources{path: testPathValues(map[string]string{"payload": "ignored", "nested": "ignored", "name": "path-name"})},
 		[]byte(`{"name":"json"}`), true)
 	if err != nil {
 		t.Fatalf("inject JSON struct with unrelated paths: %v", err)
@@ -1098,6 +1176,7 @@ func TestBindRecursiveStructForm(t *testing.T) {
 			"-gbl-bind-recursive-child",
 			"-test.count=1",
 			"-test.timeout=15s",
+			"-test.v",
 		)
 		output, runErr := cmd.CombinedOutput()
 		if runErr != nil {
@@ -1114,6 +1193,10 @@ func TestBindRecursiveStructForm(t *testing.T) {
 				diagnostics = append(diagnostics, "child exited without a recognizable stack-overflow diagnostic")
 			}
 			t.Fatalf("recursive struct form subprocess failed (stack overflow must be fixed, not ignored): %v\nchild diagnostics:\n%s", runErr, strings.Join(diagnostics, "\n"))
+		}
+		if text := string(output); !strings.Contains(text, "--- PASS: TestBindRecursiveStructFormSubprocess") ||
+			!strings.Contains(text, "GBL_SUBPROCESS_OK:TestBindRecursiveStructFormSubprocess") {
+			t.Fatalf("recursive struct form child did not complete: %s", text)
 		}
 		return
 	}
@@ -1135,4 +1218,5 @@ func TestBindRecursiveStructFormSubprocess(t *testing.T) {
 	if value := bindTestInterface(t, got); !reflect.DeepEqual(value, want) {
 		t.Fatalf("missing recursive struct = %#v, want %#v", value, want)
 	}
+	fmt.Println("GBL_SUBPROCESS_OK:TestBindRecursiveStructFormSubprocess")
 }

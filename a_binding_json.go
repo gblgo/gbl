@@ -6,21 +6,18 @@ package gbl
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // This file holds JSON field selection and exact struct decoding.
-
-// decodeJSONFields validates one JSON object and retains only the raw fields
-// named by keys. Duplicate names keep the last value for map-like direct callers;
-// request binding uses decodeJSONFieldsIntoState to preserve ordered duplicates.
-func decodeJSONFields(body []byte, keys []string) (map[string]json.RawMessage, error) {
-	return decodeJSONFieldsList(body, keys)
-}
 
 // maxPooledJSONFieldKeys bounds retained multi-parameter JSON field maps.
 const maxPooledJSONFieldKeys = 64
@@ -98,42 +95,6 @@ func jsonKeyIndexTableString(table map[string]int, name string) int {
 		return -1
 	}
 	return index
-}
-
-// decodeJSONFieldsList is the direct-call variant with a fresh map.
-func decodeJSONFieldsList(body []byte, keys []string) (map[string]json.RawMessage, error) {
-	fields := make(map[string]json.RawMessage, len(keys))
-	if err := decodeJSONFieldsListInto(body, keys, fields); err != nil {
-		return nil, err
-	}
-	return fields, nil
-}
-
-// decodeJSONFieldsSet adapts the startup key set for direct callers.
-func decodeJSONFieldsSet(body []byte, keys requestKeySet) (map[string]json.RawMessage, error) {
-	list := make([]string, 0, len(keys))
-	for key := range keys {
-		list = append(list, key)
-	}
-	fields := make(map[string]json.RawMessage, len(keys))
-	if err := decodeJSONFieldsListInto(body, list, fields); err != nil {
-		return nil, err
-	}
-	return fields, nil
-}
-
-// decodeJSONFieldsListInto fills a caller-owned map for direct list callers.
-func decodeJSONFieldsListInto(body []byte, keys []string,
-	fields map[string]json.RawMessage) error {
-	return decodeJSONFieldsInto(body, keys, nil, fields)
-}
-
-// decodeJSONFieldsInto uses the immutable startup table on the request path and
-// retains the list lookup for direct callers that do not have a bind plan.
-func decodeJSONFieldsInto(body []byte, keys []string, table map[string]int,
-	fields map[string]json.RawMessage) error {
-	_, err := decodeJSONFieldsIntoState(body, keys, table, fields)
-	return err
 }
 
 // decodeJSONFieldsIntoState also returns ordered occurrences for duplicate
@@ -311,6 +272,70 @@ func decodeJSON(t reflect.Type, data []byte) (reflect.Value, error) {
 	return result.Elem(), nil
 }
 
+type flatExactField struct {
+	name  string
+	index []int
+	typ   reflect.Type
+}
+
+type flatExactPlan struct {
+	typ    reflect.Type
+	fields []flatExactField
+	byName map[string]int
+	ok     bool
+}
+
+var flatExactPlanCache sync.Map
+
+func flatExactPlanOf(t reflect.Type) *flatExactPlan {
+	if cached, ok := flatExactPlanCache.Load(t); ok {
+		return cached.(*flatExactPlan)
+	}
+	plan := computeFlatExactPlan(t)
+	actual, _ := flatExactPlanCache.LoadOrStore(t, plan)
+	return actual.(*flatExactPlan)
+}
+
+func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
+	plan := &flatExactPlan{typ: t}
+	if t == nil || t.Kind() != reflect.Struct || t.NumField() > 64 {
+		return plan
+	}
+	plan.fields = make([]flatExactField, 0, t.NumField())
+	plan.byName = make(map[string]int, t.NumField())
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() || field.Anonymous || field.Tag.Get("json") == "-" {
+			return &flatExactPlan{typ: t}
+		}
+		if strings.Contains(","+field.Tag.Get("json")+",", ",string,") {
+			return &flatExactPlan{typ: t}
+		}
+		if hasCustomJSONDecoder(field.Type) || reflect.PointerTo(field.Type).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+			return &flatExactPlan{typ: t}
+		}
+		if field.Type == reflect.TypeFor[json.Number]() {
+			return &flatExactPlan{typ: t}
+		}
+		switch field.Type.Kind() {
+		case reflect.Bool, reflect.String,
+			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+			reflect.Float32, reflect.Float64:
+		default:
+			return &flatExactPlan{typ: t}
+		}
+		name, _ := jsonStructFieldName(field)
+		if _, exists := plan.byName[name]; exists {
+			return &flatExactPlan{typ: t}
+		}
+		plan.byName[name] = len(plan.fields)
+		plan.fields = append(plan.fields, flatExactField{name: name, index: []int{i}, typ: field.Type})
+	}
+	plan.ok = true
+	return plan
+}
+
 // decodeJSONExactStruct applies the binding subsystem's exact member names to a
 // lone business parameter, including structs nested in top-level containers.
 // Valid values are filtered recursively before the standard decoder runs,
@@ -321,12 +346,171 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
 	}
+	if plan := flatExactPlanOf(t); plan.ok {
+		if value, ok := decodeFlatJSONExact(plan, data); ok {
+			return value, nil
+		}
+	}
 	data = filterJSONExactForType(t, data)
 	result := reflect.New(t)
 	if err := json.Unmarshal(data, result.Interface()); err != nil {
 		return reflect.Value{}, err
 	}
 	return result.Elem(), nil
+}
+
+func decodeFlatJSONExact(plan *flatExactPlan, data []byte) (reflect.Value, bool) {
+	result := reflect.New(plan.typ).Elem()
+	parser := jsonExactParser{data: data}
+	parser.index = skipJSONSpace(data, 0)
+	if parser.index == len(data) || data[parser.index] != '{' ||
+		!parser.decodeFlatObject(plan, result) {
+		return reflect.Value{}, false
+	}
+	parser.index = skipJSONSpace(data, parser.index)
+	if parser.index != len(data) {
+		return reflect.Value{}, false
+	}
+	return result, true
+}
+
+func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.Value) bool {
+	if !p.enterContainer() {
+		return false
+	}
+	defer func() { p.depth-- }()
+	p.index++
+	p.index = skipJSONSpace(p.data, p.index)
+	if p.index < len(p.data) && p.data[p.index] == '}' {
+		p.index++
+		return true
+	}
+	var seen uint64
+	for {
+		keyStart := p.index
+		valid, escaped := p.validString()
+		if !valid {
+			return false
+		}
+		rawKey := p.data[keyStart:p.index]
+		p.index = skipJSONSpace(p.data, p.index)
+		if p.index == len(p.data) || p.data[p.index] != ':' {
+			return false
+		}
+		p.index = skipJSONSpace(p.data, p.index+1)
+		if p.index == len(p.data) {
+			return false
+		}
+
+		var fieldIndex int
+		var exists bool
+		if escaped {
+			var name string
+			_ = json.Unmarshal(rawKey, &name)
+			fieldIndex, exists = plan.byName[name]
+		} else {
+			raw := rawKey[1 : len(rawKey)-1]
+			if !utf8.Valid(raw) {
+				return false
+			}
+			fieldIndex, exists = plan.byName[string(raw)]
+		}
+		if !exists {
+			if !p.validRawValue() {
+				return false
+			}
+		} else {
+			bit := uint64(1) << fieldIndex
+			if seen&bit != 0 {
+				return false
+			}
+			seen |= bit
+			field := plan.fields[fieldIndex]
+			if !p.decodeFlatScalar(field.typ, result.FieldByIndex(field.index)) {
+				return false
+			}
+		}
+
+		p.index = skipJSONSpace(p.data, p.index)
+		if p.index == len(p.data) {
+			return false
+		}
+		switch p.data[p.index] {
+		case '}':
+			p.index++
+			return true
+		case ',':
+			p.index = skipJSONSpace(p.data, p.index+1)
+		default:
+			return false
+		}
+	}
+}
+
+func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bool {
+	if p.index == len(p.data) {
+		return false
+	}
+	if p.data[p.index] == 'n' {
+		return p.validLiteral("null")
+	}
+	switch t.Kind() {
+	case reflect.String:
+		start := p.index
+		valid, _ := p.validString()
+		if !valid {
+			return false
+		}
+		var value string
+		_ = json.Unmarshal(p.data[start:p.index], &value)
+		dst.SetString(value)
+		return true
+	case reflect.Bool:
+		if p.validLiteral("true") {
+			dst.SetBool(true)
+			return true
+		}
+		if p.validLiteral("false") {
+			dst.SetBool(false)
+			return true
+		}
+		return false
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		start := p.index
+		if !p.validNumber() {
+			return false
+		}
+		value, err := strconv.ParseInt(string(p.data[start:p.index]), 10, t.Bits())
+		if err != nil {
+			return false
+		}
+		dst.SetInt(value)
+		return true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		start := p.index
+		if !p.validNumber() {
+			return false
+		}
+		value, err := strconv.ParseUint(string(p.data[start:p.index]), 10, t.Bits())
+		if err != nil {
+			return false
+		}
+		dst.SetUint(value)
+		return true
+	case reflect.Float32, reflect.Float64:
+		start := p.index
+		if !p.validNumber() {
+			return false
+		}
+		value, err := strconv.ParseFloat(string(p.data[start:p.index]), t.Bits())
+		if err != nil {
+			return false
+		}
+		dst.SetFloat(value)
+		return true
+	default:
+		return false
+	}
 }
 
 func filterJSONExactForType(t reflect.Type, data []byte) []byte {
@@ -362,14 +546,6 @@ func decodeJSONSequence(t reflect.Type, values []json.RawMessage, exact bool) (r
 // hasCustomJSONDecoder reports whether t owns its JSON representation.
 func hasCustomJSONDecoder(t reflect.Type) bool {
 	return t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType)
-}
-
-// jsonNeedsExactFilter reports whether removing a wrong-case member or filtering
-// a nested struct would change data. The linear index parser traverses known
-// containers directly, and the common all-exact path allocates nothing.
-func jsonNeedsExactFilter(data []byte, t reflect.Type) bool {
-	parser := jsonExactParser{data: data}
-	return parser.parse(t, nil)
 }
 
 // jsonValidAndNeedsExactFilter validates one JSON value while checking whether
@@ -421,6 +597,9 @@ func (p *jsonExactParser) validValue(t reflect.Type) bool {
 }
 
 func (p *jsonExactParser) validRawValue() bool {
+	if p.index >= len(p.data) {
+		return false
+	}
 	switch p.data[p.index] {
 	case '"':
 		valid, _ := p.validString()
@@ -883,81 +1062,6 @@ func jsonFieldTypeByKey(fields map[string]reflect.Type, rawKey []byte,
 	_ = json.Unmarshal(rawKey, &name)
 	fieldType, exists := fields[name]
 	return fieldType, exists
-}
-
-// jsonFirstNonSpace returns the first non-whitespace byte or zero for empty data.
-func jsonFirstNonSpace(data []byte) byte {
-	index := skipJSONSpace(data, 0)
-	if index == len(data) {
-		return 0
-	}
-	return data[index]
-}
-
-// walkJSONObject calls visit with raw keys and values for each member of an
-// already validated object. It starts at the first non-whitespace opening brace,
-// so leading whitespace neither hides fields nor makes an empty object panic.
-// Iteration stops early when visit returns true.
-func walkJSONObject(data []byte, visit func(rawKey, value []byte) bool) bool {
-	index := skipJSONSpace(data, 0)
-	if index == len(data) || data[index] != '{' {
-		return false
-	}
-	index = skipJSONSpace(data, index+1)
-	for index < len(data) && data[index] != '}' {
-		keyStart := index
-		keyEnd := scanJSONStringEnd(data, keyStart)
-		index = skipJSONSpace(data, keyEnd)
-		valueStart := skipJSONSpace(data, index+1)
-		valueEnd := skipJSONValueEnd(data, valueStart)
-		if visit(data[keyStart:keyEnd], data[valueStart:valueEnd]) {
-			return true
-		}
-		index = skipJSONSpace(data, valueEnd)
-		if index < len(data) && data[index] == ',' {
-			index = skipJSONSpace(data, index+1)
-		}
-	}
-	return false
-}
-
-// visitJSONObject decodes each raw key and calls visit for every object member.
-// Iteration stops early when visit returns true.
-func visitJSONObject(data []byte, visit func(name string, rawKey, value []byte) bool) bool {
-	return walkJSONObject(data, func(rawKey, value []byte) bool {
-		var name string
-		// The whole object is already valid, so decoding its key cannot fail.
-		_ = json.Unmarshal(rawKey, &name)
-		return visit(name, rawKey, value)
-	})
-}
-
-// walkJSONArray calls visit for each element of an already validated array. It
-// starts at the first non-whitespace opening bracket and handles empty arrays.
-// Iteration stops early when visit returns true.
-func walkJSONArray(data []byte, visit func(value []byte) bool) bool {
-	index := skipJSONSpace(data, 0)
-	if index == len(data) || data[index] != '[' {
-		return false
-	}
-	index = skipJSONSpace(data, index+1)
-	for index < len(data) && data[index] != ']' {
-		valueEnd := skipJSONValueEnd(data, index)
-		if visit(data[index:valueEnd]) {
-			return true
-		}
-		index = skipJSONSpace(data, valueEnd)
-		if index < len(data) && data[index] == ',' {
-			index = skipJSONSpace(data, index+1)
-		}
-	}
-	return false
-}
-
-// visitJSONArray calls visit for each element of an already validated array.
-// Iteration stops early when visit returns true.
-func visitJSONArray(data []byte, visit func(value []byte) bool) bool {
-	return walkJSONArray(data, visit)
 }
 
 // wrapPointer boxes a bound element value into a fresh pointer of type t,

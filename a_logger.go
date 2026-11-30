@@ -57,12 +57,30 @@ func (l *loggerDecorator) recoverPanic(stage string, panicked *bool) {
 		return
 	}
 	recovered := recover()
-	if !loggerFailureReporting.CompareAndSwap(false, true) {
+	loggerFailureStateMu.Lock()
+	if loggerFailureReporting {
+		done := loggerFailureDone
+		loggerFailureStateMu.Unlock()
+		<-done
 		loggerFatal(1)
 		return
 	}
-	defer loggerFailureReporting.Store(false)
-	reportLoggerFailure(newLoggerFailure(stage, recovered))
+	done := make(chan struct{})
+	loggerFailureDone = done
+	loggerFailureReporting = true
+	loggerFailureStateMu.Unlock()
+
+	// Concurrent failures wait for the first diagnostic before any of them exits.
+	defer func() {
+		loggerFailureStateMu.Lock()
+		loggerFailureReporting = false
+		loggerFailureDone = nil
+		loggerFailureStateMu.Unlock()
+	}()
+	func() {
+		defer close(done)
+		reportLoggerFailure(newLoggerFailure(stage, recovered))
+	}()
 	loggerFatal(1)
 }
 
@@ -305,7 +323,10 @@ func appendLogFieldString(b *strings.Builder, value string) {
 // is called the default engine logs through the console helper described above:
 // that console logger is a development aid, and integrating a real logging
 // component simply means plugging its adapter in here. SetLogger must complete
-// during serial initialization before concurrent logging starts.
+// during serial initialization before concurrent logging starts. Logger methods
+// may be called concurrently by request goroutines, SSE heartbeat and callback
+// goroutines, and package-level logging calls. The implementation must be safe for
+// concurrent use; SetLogger does not serialize calls to the underlying logger.
 func SetLogger(l Logger) { defaultEngine.setLogger(l) }
 
 // Info logs at info level through the Logger installed on the default engine.

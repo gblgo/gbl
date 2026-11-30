@@ -6,10 +6,12 @@ package gbl
 
 import (
 	"bytes"
+	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -33,6 +35,183 @@ func testNewEngine(tb testing.TB) *engine {
 	tb.Cleanup(e.cancelStreams)
 	tb.Cleanup(e.hijacks.closeAll)
 	return e
+}
+
+func bindStruct(t reflect.Type, src *nameSources) (reflect.Value, error) {
+	return bindStructFields(t, structFieldsOf(t), src)
+}
+
+func writeSSEData(w http.ResponseWriter, data []byte) error {
+	var buf bytes.Buffer
+	frameSSEData(&buf, data)
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+func buildDWARFIndex() map[string]dwarfParamNames {
+	return buildDWARFIndexFor(nil)
+}
+
+func isGoTestBinary(testFlags bool, _ []string) bool {
+	return testFlags
+}
+
+func jsonNeedsExactFilter(data []byte, t reflect.Type) bool {
+	parser := jsonExactParser{data: data}
+	return parser.parse(t, nil)
+}
+
+func jsonFirstNonSpace(data []byte) byte {
+	index := skipJSONSpace(data, 0)
+	if index == len(data) {
+		return 0
+	}
+	return data[index]
+}
+
+func walkJSONObject(data []byte, visit func(rawKey, value []byte) bool) bool {
+	index := skipJSONSpace(data, 0)
+	if index == len(data) || data[index] != '{' {
+		return false
+	}
+	index = skipJSONSpace(data, index+1)
+	for index < len(data) && data[index] != '}' {
+		keyStart := index
+		keyEnd := scanJSONStringEnd(data, keyStart)
+		index = skipJSONSpace(data, keyEnd)
+		valueStart := skipJSONSpace(data, index+1)
+		valueEnd := skipJSONValueEnd(data, valueStart)
+		if visit(data[keyStart:keyEnd], data[valueStart:valueEnd]) {
+			return true
+		}
+		index = skipJSONSpace(data, valueEnd)
+		if index < len(data) && data[index] == ',' {
+			index = skipJSONSpace(data, index+1)
+		}
+	}
+	return false
+}
+
+func visitJSONObject(data []byte, visit func(name string, rawKey, value []byte) bool) bool {
+	return walkJSONObject(data, func(rawKey, value []byte) bool {
+		var name string
+		_ = json.Unmarshal(rawKey, &name)
+		return visit(name, rawKey, value)
+	})
+}
+
+func walkJSONArray(data []byte, visit func(value []byte) bool) bool {
+	index := skipJSONSpace(data, 0)
+	if index == len(data) || data[index] != '[' {
+		return false
+	}
+	index = skipJSONSpace(data, index+1)
+	for index < len(data) && data[index] != ']' {
+		valueEnd := skipJSONValueEnd(data, index)
+		if visit(data[index:valueEnd]) {
+			return true
+		}
+		index = skipJSONSpace(data, valueEnd)
+		if index < len(data) && data[index] == ',' {
+			index = skipJSONSpace(data, index+1)
+		}
+	}
+	return false
+}
+
+func visitJSONArray(data []byte, visit func(value []byte) bool) bool {
+	return walkJSONArray(data, visit)
+}
+
+func decodeJSONFields(body []byte, keys []string) (map[string]json.RawMessage, error) {
+	return decodeJSONFieldsList(body, keys)
+}
+
+func decodeJSONFieldsList(body []byte, keys []string) (map[string]json.RawMessage, error) {
+	fields := make(map[string]json.RawMessage, len(keys))
+	if err := decodeJSONFieldsListInto(body, keys, fields); err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
+func decodeJSONFieldsSet(body []byte, keys requestKeySet) (map[string]json.RawMessage, error) {
+	list := make([]string, 0, len(keys))
+	for key := range keys {
+		list = append(list, key)
+	}
+	fields := make(map[string]json.RawMessage, len(keys))
+	if err := decodeJSONFieldsListInto(body, list, fields); err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
+func decodeJSONFieldsListInto(body []byte, keys []string,
+	fields map[string]json.RawMessage) error {
+	return decodeJSONFieldsInto(body, keys, nil, fields)
+}
+
+func decodeJSONFieldsInto(body []byte, keys []string, table map[string]int,
+	fields map[string]json.RawMessage) error {
+	_, err := decodeJSONFieldsIntoState(body, keys, table, fields)
+	return err
+}
+
+func queryValuesFor(r *http.Request, keys []string) url.Values {
+	return queryValuesForSet(r, newRequestKeySet(keys))
+}
+
+func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
+	if len(keys) == 0 || r.URL.RawQuery == empty || !queryWithinParameterLimit(r.URL.RawQuery) {
+		return nil
+	}
+	var values url.Values
+	iterator := queryIterator{raw: r.URL.RawQuery}
+	for {
+		key, value, ok := iterator.nextSelected(keys)
+		if !ok {
+			break
+		}
+		if values == nil {
+			values = make(url.Values)
+		}
+		values[key] = append(values[key], value)
+	}
+	return values
+}
+
+func formValuesForSet(data []byte, keys requestKeySet) (*pooledForm, error) {
+	form := acquirePooledForm(len(keys))
+	if err := form.parse(data, keys); err != nil {
+		releasePooledForm(form)
+		return nil, err
+	}
+	return form, nil
+}
+
+func requestKeySource(source any) (int, requestKeySet, bool) {
+	switch keys := source.(type) {
+	case requestKeySet:
+		return len(keys), keys, true
+	case []string:
+		if keys == nil {
+			return 0, nil, false
+		}
+		return len(keys), newRequestKeySet(keys), true
+	default:
+		return 0, nil, false
+	}
+}
+
+func testPathValues(values map[string]string) *pathValueSource {
+	params := make([]pathParam, 0, len(values))
+	ordered := make([]string, 0, len(values))
+	for name, value := range values {
+		params = append(params, pathParam{name: name, index: len(params)})
+		ordered = append(ordered, value)
+	}
+	return &pathValueSource{params: params, values: ordered}
 }
 
 func testCapturePanic(fn func()) (recovered any) {
