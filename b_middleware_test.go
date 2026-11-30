@@ -311,6 +311,20 @@ func TestCompressClearsPlaintextRepresentationHeaders(t *testing.T) {
 	}
 }
 
+func TestCompressPreservesContentRangeForRequestedRangeNotSatisfiable(t *testing.T) {
+	body := []byte(strings.Repeat("range payload\n", 100))
+	e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
+		w.Header().Set("Content-Range", "bytes */2048")
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return string(body)
+	}, Compress(DefaultCompression))
+	rec := mwTestGzipResponse(e, "gzip")
+	mwTestRequireGzipBody(t, rec, body)
+	if got := rec.Header().Get("Content-Range"); got != "bytes */2048" {
+		t.Fatalf("Content-Range = %q, want preserved 416 range", got)
+	}
+}
+
 func TestCompressSkipsPartialContent(t *testing.T) {
 	body := strings.Repeat("partial content payload\n", 80)
 	e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
