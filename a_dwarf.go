@@ -89,8 +89,17 @@ type dwarfSubprogramInfo struct {
 func dwarfSubprogramOrigin(entry *dwarf.Entry) (dwarf.Offset, bool) {
 	for _, field := range entry.Field {
 		if field.Attr == dwarf.AttrAbstractOrigin {
-			origin, ok := field.Val.(dwarf.Offset)
-			return origin, ok
+			switch value := field.Val.(type) {
+			case dwarf.Offset:
+				return value, true
+			case int64:
+				if value >= 0 {
+					return dwarf.Offset(value), true
+				}
+			case uint64:
+				return dwarf.Offset(value), true
+			}
+			return 0, false
 		}
 	}
 	return 0, false
@@ -162,32 +171,121 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 	}
 
 	index := make(map[string]dwarfParamNames, len(targets))
-	reader := data.Reader()
-	var files []*dwarf.LineFile
-	targetFiles := make(map[string]struct{})
-	for key := range targets {
-		if separator := strings.LastIndexByte(key, ':'); separator >= 0 {
-			targetFiles[key[:separator]] = struct{}{}
+	var infos []*dwarfSubprogramInfo
+	if targets == nil {
+		infos = collectDWARFSubprogramInfos(data, nil)
+	} else {
+		targetFiles := make(map[string]struct{})
+		for key := range targets {
+			if separator := strings.LastIndexByte(key, ':'); separator >= 0 {
+				targetFiles[key[:separator]] = struct{}{}
+			}
+		}
+		needed, origins := scanDWARFTargetOrigins(data, targetFiles)
+		for range 15 {
+			changed := false
+			for offset, origin := range origins {
+				if _, ok := needed[offset]; !ok {
+					continue
+				}
+				if _, ok := needed[origin]; !ok {
+					needed[origin] = struct{}{}
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		infos = collectDWARFSubprogramInfos(data, needed)
+	}
+
+	byOffset := make(map[dwarf.Offset]*dwarfSubprogramInfo, len(infos))
+	for _, info := range infos {
+		byOffset[info.entry.Offset] = info
+	}
+	for _, info := range infos {
+		key, ok := dwarfSubprogramKey(info, byOffset)
+		if !ok {
+			continue
+		}
+		if targets != nil {
+			if _, ok := targets[key]; !ok {
+				continue
+			}
+		}
+		names := dwarfSubprogramNames(info, byOffset)
+		if existing, exists := index[key]; exists {
+			if !existing.ambiguous && !slices.Equal(existing.names, names) {
+				index[key] = dwarfParamNames{ambiguous: true}
+			}
+		} else {
+			index[key] = dwarfParamNames{names: names}
 		}
 	}
-	targeted := targets != nil
 
-	// The reader is a flat pre-order walk. Track depth so only direct formal
-	// parameter children of a subprogram contribute to its signature; parameters
-	// nested in lexical blocks or inlined routines belong to another scope.
-	var (
-		infos           []*dwarfSubprogramInfo
-		current         *dwarfSubprogramInfo
-		depth           int
-		subprogramDepth int
-	)
+	return index
+}
+
+// scanDWARFTargetOrigins records target subprogram offsets and the abstract-origin
+// graph without retaining unrelated parameter names.
+func scanDWARFTargetOrigins(data *dwarf.Data, targetFiles map[string]struct{}) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset) {
+	needed := make(map[dwarf.Offset]struct{})
+	origins := make(map[dwarf.Offset]dwarf.Offset)
+	reader := data.Reader()
+	var files []*dwarf.LineFile
+	targetUnit := false
 
 	for {
 		entry, err := reader.Next()
 		if err != nil || entry == nil {
 			break
 		}
-		// A zero tag closes the preceding DWARF child list.
+		if entry.Tag == 0 {
+			continue
+		}
+		switch entry.Tag {
+		case dwarf.TagCompileUnit:
+			files = nil
+			if lr, lErr := data.LineReader(entry); lErr == nil && lr != nil {
+				files = lr.Files()
+			}
+			targetUnit = false
+			for _, file := range files {
+				if file == nil {
+					continue
+				}
+				if _, ok := targetFiles[file.Name]; ok {
+					targetUnit = true
+					break
+				}
+			}
+		case dwarf.TagSubprogram:
+			if targetUnit {
+				needed[entry.Offset] = struct{}{}
+			}
+			if origin, ok := dwarfSubprogramOrigin(entry); ok && origin != 0 {
+				origins[entry.Offset] = origin
+			}
+		}
+	}
+	return needed, origins
+}
+
+// collectDWARFSubprogramInfos retains direct input names only for needed offsets.
+// A nil needed set collects the complete index.
+func collectDWARFSubprogramInfos(data *dwarf.Data, needed map[dwarf.Offset]struct{}) []*dwarfSubprogramInfo {
+	reader := data.Reader()
+	var files []*dwarf.LineFile
+	var infos []*dwarfSubprogramInfo
+	var current *dwarfSubprogramInfo
+	var depth, subprogramDepth int
+
+	for {
+		entry, err := reader.Next()
+		if err != nil || entry == nil {
+			break
+		}
 		if entry.Tag == 0 {
 			depth--
 			continue
@@ -196,29 +294,18 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 		case dwarf.TagCompileUnit:
 			current = nil
 			files = nil
-			// DeclFile indexes this unit line-table file list. Older DWARF
-			// versions reserve entry 0; DWARF 5 may use it as a real file.
 			if lr, lErr := data.LineReader(entry); lErr == nil && lr != nil {
 				files = lr.Files()
 			}
-			if targeted {
-				matches := false
-				for _, file := range files {
-					if file != nil {
-						if _, ok := targetFiles[file.Name]; ok {
-							matches = true
-							break
-						}
-					}
-				}
-				if !matches {
-					reader.SkipChildren()
-					continue
-				}
-			}
 		case dwarf.TagSubprogram:
-			current = &dwarfSubprogramInfo{entry: entry, files: files}
-			infos = append(infos, current)
+			current = nil
+			if needed == nil {
+				current = &dwarfSubprogramInfo{entry: entry, files: files}
+				infos = append(infos, current)
+			} else if _, ok := needed[entry.Offset]; ok {
+				current = &dwarfSubprogramInfo{entry: entry, files: files}
+				infos = append(infos, current)
+			}
 			subprogramDepth = depth
 		case dwarf.TagFormalParameter:
 			if current != nil && depth == subprogramDepth+1 {
@@ -236,8 +323,6 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 						}
 					}
 				}
-				// Preserve the slot for unnamed and blank inputs. Synthetic ~pN
-				// names are compiler artifacts, not usable request bind keys.
 				if !output && !strings.HasPrefix(name, "~r") {
 					if name == empty || name == "_" || strings.HasPrefix(name, "~p") {
 						name = empty
@@ -250,32 +335,7 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 			depth++
 		}
 	}
-
-	byOffset := make(map[dwarf.Offset]*dwarfSubprogramInfo, len(infos))
-	for _, info := range infos {
-		byOffset[info.entry.Offset] = info
-	}
-	for _, info := range infos {
-		key, ok := dwarfSubprogramKey(info, byOffset)
-		if !ok {
-			continue
-		}
-		if targeted {
-			if _, ok := targets[key]; !ok {
-				continue
-			}
-		}
-		names := dwarfSubprogramNames(info, byOffset)
-		if existing, exists := index[key]; exists {
-			if !existing.ambiguous && !slices.Equal(existing.names, names) {
-				index[key] = dwarfParamNames{ambiguous: true}
-			}
-		} else {
-			index[key] = dwarfParamNames{names: names}
-		}
-	}
-
-	return index
+	return infos
 }
 
 // dwarfFile is the shape the three platform container formats share: pe.File,
