@@ -26,7 +26,7 @@ const (
 	ansiYellow = "\x1b[33m"
 
 	// maxLevelScanTokens bounds the level-label scan. logLine always puts the
-	// label first, and the standard logger's optional header precedes it with
+	// label first, and the optional standard logger header precedes it with
 	// at most date, time and file:line tokens. Stopping early also keeps an
 	// incidental all-caps word in a message body from ever reaching the tint
 	// lookup.
@@ -99,8 +99,8 @@ type colorWriter struct {
 }
 
 // Write tints the level label when enabled and forwards the line to the
-// underlying console. It reports the caller's original byte count so log.Logger
-// sees the whole line consumed; the extra escape bytes belong to this writer.
+// underlying console. It reports the original byte count to the caller so
+// log.Logger sees the whole line consumed; the extra escape bytes belong to this writer.
 func (c colorWriter) Write(p []byte) (int, error) {
 	if !c.enabled {
 		return c.w.Write(p)

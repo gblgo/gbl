@@ -16,13 +16,16 @@ import "reflect"
 // Types that do not implement it are bound exactly as before, at no cost. A nil
 // pointer is passed to the handler without calling Validate.
 type Validatable interface {
+	// Validate reports whether the bound business value is valid.
 	Validate() error
 }
 
 // validatableTarget pairs a bound parameter index with its startup-time
 // pointer mode so request validation cannot drift across parallel slices.
 type validatableTarget struct {
-	index   int
+	// index identifies the bound parameter in the handler input slice.
+	index int
+	// pointer selects the precomputed pointer-receiver validation mode.
 	pointer bool
 }
 

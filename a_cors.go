@@ -54,7 +54,7 @@ const (
 // All fields are exported: build one with a struct literal and install it
 // with SetCorsConfig (nil disables CORS).
 type CorsConfig struct {
-	// origins accepted via Access-Control-Allow-Origin, or "*"
+	// origins accepted via Access-Control-Allow-Origin, or an unrestricted wildcard
 	AllowedOrigins []string
 	// methods permitted for cross-origin requests
 	AllowedMethods []string
@@ -71,7 +71,7 @@ type CorsConfig struct {
 // validate enforces the CORS security policy at wiring time, so an unsafe
 // configuration can never reach Run and silently weaken every response. The
 // CORS spec forbids Access-Control-Allow-Credentials: true together with a
-// wildcard Access-Control-Allow-Origin: "*", because that would let any site
+// wildcard Access-Control-Allow-Origin value, because that would let any site
 // make credentialed (cookie/auth-bearing) cross-origin calls. Such a config is
 // a mistake, not a runtime condition, so it is reported as an error that the
 // caller turns into a logged startup abort instead of being quietly downgraded
@@ -153,12 +153,13 @@ type corsHandler struct {
 	exposeHeaders string
 	// maxAge is the preflight cache lifetime in seconds
 	maxAge string
-	// wildcard records whether any allowed origin is "*"
+	// wildcard records whether any allowed origin is unrestricted
 	wildcard bool
 	// expose records whether response headers should be exposed
 	expose bool
-	// originVary and preflightVary are immutable policy-owned cache dimensions.
-	originVary    []string
+	// originVary holds immutable cache dimensions for actual responses.
+	originVary []string
+	// preflightVary holds immutable cache dimensions for preflight responses.
 	preflightVary []string
 	// allowedOriginsMap holds lowercased origins for large lists
 	allowedOriginsMap map[string]struct{}
@@ -173,35 +174,48 @@ type corsHandler struct {
 // request borrows one from corsResponseWriterPool and returns it after every
 // serving path; release clears all request-owned references and policy state.
 type corsResponseWriter struct {
+	// ResponseWriter is the wrapped response destination.
 	http.ResponseWriter
-	varyFields       []string
-	allowOrigin      string
+	// varyFields contains the policy-owned cache dimensions for this request.
+	varyFields []string
+	// allowOrigin is the computed origin value for this response.
+	allowOrigin string
+	// allowCredentials records whether credentials may be exposed to the origin.
 	allowCredentials bool
-	exposeHeaders    string
-	policySet        bool
-	clearPolicy      bool
-	ensured          bool
+	// exposeHeaders is the computed response-header exposure list.
+	exposeHeaders string
+	// policySet records whether an allowed-origin policy must be written.
+	policySet bool
+	// clearPolicy requires removal of application-supplied CORS policy headers.
+	clearPolicy bool
+	// ensured prevents repeated policy work at later commit boundaries.
+	ensured bool
 }
 
+// corsResponseWriterPool recycles per-request CORS writer wrappers.
 var corsResponseWriterPool = sync.Pool{
 	New: func() any { return new(corsResponseWriter) },
 }
 
+// acquireCorsResponseWriter obtains a cleared CORS wrapper around w.
 func acquireCorsResponseWriter(w http.ResponseWriter) *corsResponseWriter {
 	writer := corsResponseWriterPool.Get().(*corsResponseWriter)
 	writer.ResponseWriter = w
 	return writer
 }
 
+// reset releases every request and policy reference held by the wrapper.
 func (w *corsResponseWriter) reset() {
 	*w = corsResponseWriter{}
 }
 
+// releaseCorsResponseWriter resets and returns a CORS wrapper to its pool.
 func releaseCorsResponseWriter(w *corsResponseWriter) {
 	w.reset()
 	corsResponseWriterPool.Put(w)
 }
 
+// clearCorsPolicyHeaders removes every application-supplied CORS policy field.
 func clearCorsPolicyHeaders(header http.Header) {
 	for _, field := range [...]string{
 		accessControlAllowOrigin,
@@ -215,6 +229,7 @@ func clearCorsPolicyHeaders(header http.Header) {
 	}
 }
 
+// ensurePolicy applies the computed policy once at the response commit boundary.
 func (w *corsResponseWriter) ensurePolicy() {
 	if w.ensured {
 		return
@@ -242,6 +257,7 @@ func (w *corsResponseWriter) ensurePolicy() {
 	w.ensured = true
 }
 
+// WriteHeader applies policy before final and switching-protocol responses.
 func (w *corsResponseWriter) WriteHeader(code int) {
 	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
 		w.ensurePolicy()
@@ -249,25 +265,30 @@ func (w *corsResponseWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Write applies policy before forwarding a response body write.
 func (w *corsResponseWriter) Write(data []byte) (int, error) {
 	w.ensurePolicy()
 	return w.ResponseWriter.Write(data)
 }
 
+// WriteString applies policy before forwarding a string response write.
 func (w *corsResponseWriter) WriteString(data string) (int, error) {
 	w.ensurePolicy()
 	return io.WriteString(w.ResponseWriter, data)
 }
 
+// supportsFlush delegates streaming capability discovery to the wrapped writer.
 func (w *corsResponseWriter) supportsFlush() bool {
 	return supportsFlush(w.ResponseWriter)
 }
 
+// FlushError applies policy before flushing the wrapped writer.
 func (w *corsResponseWriter) FlushError() error {
 	w.ensurePolicy()
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
+// Unwrap exposes the wrapped writer to http.ResponseController.
 func (w *corsResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // newCorsHandler wires the CORS layer over e, precomputing the header values and
@@ -374,7 +395,7 @@ func containsInMap(m map[string]struct{}, target string) bool {
 }
 
 // matchOrigin resolves the Access-Control-Allow-Origin value for an origin and
-// reports whether it is permitted. A "*" wildcard yields the literal "*" (unless
+// reports whether it is permitted. A wildcard yields the same literal value (unless
 // credentials are enabled, which forbids wildcards); an allow-listed origin is
 // echoed back verbatim.
 func (ch *corsHandler) matchOrigin(origin string) (string, bool) {

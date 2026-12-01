@@ -31,21 +31,28 @@ import (
 // prints to the console, and an application that wants files installs a Logger
 // that writes there. Logger methods must not call back into gbl.Info, gbl.Warn,
 // gbl.Error or gbl.Print. Print writes preformatted text without a timestamp or
-// level. Run probes a custom Logger's Warn and Error methods after the banner and
+// level. Run probes the Warn and Error methods of a custom Logger after the banner and
 // before startup Info logging. A panic from a custom Logger is recorded with its
 // stage, safe panic value/type and stack, then terminates the process with exit
 // status 1.
 type Logger interface {
+	// Info reports a routine event with optional key-value pairs.
 	Info(msg string, keysAndValues ...any)
+	// Warn reports a noteworthy recoverable event with optional key-value pairs.
 	Warn(msg string, keysAndValues ...any)
+	// Error reports a failure with optional key-value pairs.
 	Error(msg string, keysAndValues ...any)
+	// Print writes preformatted text without adding a timestamp or level.
 	Print(msg string, keysAndValues ...any)
 }
 
+// loggerDecorator contains panics from each custom Logger method.
 type loggerDecorator struct {
+	// logger is the wrapped application logger.
 	logger Logger
 }
 
+// decorateLogger installs panic containment around a custom logger.
 func decorateLogger(logger Logger) Logger {
 	return &loggerDecorator{logger: logger}
 }
@@ -84,6 +91,7 @@ func (l *loggerDecorator) recoverPanic(stage string, panicked *bool) {
 	loggerFatal(1)
 }
 
+// Info forwards one info event through the panic-containment boundary.
 func (l *loggerDecorator) Info(msg string, keysAndValues ...any) {
 	panicked := true
 	defer l.recoverPanic("info", &panicked)
@@ -91,6 +99,7 @@ func (l *loggerDecorator) Info(msg string, keysAndValues ...any) {
 	panicked = false
 }
 
+// Warn forwards one warning through the panic-containment boundary.
 func (l *loggerDecorator) Warn(msg string, keysAndValues ...any) {
 	panicked := true
 	defer l.recoverPanic("warn", &panicked)
@@ -98,6 +107,7 @@ func (l *loggerDecorator) Warn(msg string, keysAndValues ...any) {
 	panicked = false
 }
 
+// Error forwards one error event through the panic-containment boundary.
 func (l *loggerDecorator) Error(msg string, keysAndValues ...any) {
 	panicked := true
 	defer l.recoverPanic("error", &panicked)
@@ -105,6 +115,7 @@ func (l *loggerDecorator) Error(msg string, keysAndValues ...any) {
 	panicked = false
 }
 
+// Print forwards preformatted text through the panic-containment boundary.
 func (l *loggerDecorator) Print(msg string, keysAndValues ...any) {
 	panicked := true
 	defer l.recoverPanic("print", &panicked)
@@ -112,6 +123,7 @@ func (l *loggerDecorator) Print(msg string, keysAndValues ...any) {
 	panicked = false
 }
 
+// probeLogger verifies the warn and error paths of an installed custom logger.
 func (e *engine) probeLogger() {
 	if !e.loggerCustom.Load() {
 		return
@@ -177,7 +189,7 @@ func (s *stdLogger) Print(msg string, kv ...any) {
 	}
 }
 
-// emit renders "LEVEL msg key=value ..." and writes it through the private
+// emit renders level, message, and key-value fields, then writes through the private
 // logger. The logger flags are pinned to date/time, so no file/line is printed.
 // All levels share the one logger because log itself is level-free; the label
 // preserves the distinction for readers.
@@ -200,6 +212,7 @@ func logLine(level, msg string, kv []any) string {
 	return b.String()
 }
 
+// logPlainLine assembles preformatted text and optional pairs without a level prefix.
 func logPlainLine(msg string, kv []any) string {
 	var b strings.Builder
 	b.Grow(len(msg) + len(kv)*8)
@@ -208,6 +221,7 @@ func logPlainLine(msg string, kv []any) string {
 	return b.String()
 }
 
+// appendLogPairs appends alternating keys and values, retaining a dangling final value.
 func appendLogPairs(b *strings.Builder, kv []any) {
 	for i := 0; i+1 < len(kv); i += 2 {
 		b.WriteByte(' ')

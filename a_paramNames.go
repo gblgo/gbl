@@ -21,14 +21,19 @@ import (
 
 // sourceParamSpan records one function declaration or literal and its parameter names.
 type sourceParamSpan struct {
+	// start is the adjusted one-based line of the function declaration or literal.
 	start int
-	end   int
+	// end is the adjusted one-based line at the end of the function body.
+	end int
+	// names contains input parameter slots recovered from the function type.
 	names []string
 }
 
 // sourceParamFile is the cached parse result for one source file.
 type sourceParamFile struct {
-	spans  []sourceParamSpan
+	// spans contains every function declaration and literal in the parsed file.
+	spans []sourceParamSpan
+	// parsed records whether source parsing succeeded.
 	parsed bool
 }
 
@@ -87,7 +92,9 @@ func resolveSourceParamNames(v reflect.Value) ([]string, bool, string) {
 }
 
 // selectSourceParamSpan finds the innermost function span for one source line.
-func selectSourceParamSpan(spans []sourceParamSpan, line int, file string) (*sourceParamSpan, string) {
+func selectSourceParamSpan(
+	spans []sourceParamSpan, line int, file string,
+) (*sourceParamSpan, string) {
 	best := -1
 	bestLength := 0
 	ambiguous := false
@@ -117,7 +124,7 @@ func selectSourceParamSpan(spans []sourceParamSpan, line int, file string) (*sou
 	return &spans[best], empty
 }
 
-// sourceWorkingDir isolates the test-only source fallback's working-directory lookup.
+// sourceWorkingDir isolates the working-directory lookup used by source recovery.
 var sourceWorkingDir = os.Getwd
 
 // localSourcePath maps a module-relative file from a -trimpath build back to the local module tree.
@@ -148,7 +155,8 @@ func localSourcePath(file string) string {
 	}
 }
 
-// sourceSpansForFile parses and caches one source file, resolving module-relative paths from -trimpath builds locally when possible.
+// sourceSpansForFile parses and caches one source file, resolving module-relative
+// paths from -trimpath builds locally when possible.
 func sourceSpansForFile(file string) ([]sourceParamSpan, bool) {
 	if cached, ok := sourceParamFileCache.Load(file); ok {
 		result := cached.(sourceParamFile)

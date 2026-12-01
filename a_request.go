@@ -19,8 +19,12 @@ import (
 // This file holds request parsing orchestration across body, form,
 // multipart, and JSON inputs.
 
+// multipartBoundaryPrefix is the media type and parameter prefix recognized by
+// the fast multipart boundary parser.
 const multipartBoundaryPrefix = multipartFormData + "; boundary="
 
+// multipartBoundaryFast extracts a valid boundary from a canonical multipart
+// Content-Type header without general media type parsing.
 func multipartBoundaryFast(header string) (string, bool) {
 	if !strings.HasPrefix(header, multipartBoundaryPrefix) {
 		return empty, false
@@ -32,6 +36,8 @@ func multipartBoundaryFast(header string) (string, bool) {
 	return boundary, true
 }
 
+// validMultipartBoundaryToken reports whether boundary has a valid length and
+// contains only characters accepted by the fast path.
 func validMultipartBoundaryToken(boundary string) bool {
 	if len(boundary) == 0 || len(boundary) > 70 {
 		return false
@@ -60,8 +66,12 @@ func validMultipartBoundaryToken(boundary string) bool {
 // The returned flag already folds
 // in the non-empty check, so a whitespace-only JSON body fails here and a body
 // that passes is never scanned again downstream.
-func parseRequestParameters(w http.ResponseWriter, r *http.Request,
-	method httpMethod, queryKeys requestKeySet) (*pooledForm, filesMap, *bytes.Buffer, bool, error) {
+func parseRequestParameters(
+	w http.ResponseWriter,
+	r *http.Request,
+	method httpMethod,
+	queryKeys requestKeySet,
+) (*pooledForm, filesMap, *bytes.Buffer, bool, error) {
 	keyCount := len(queryKeys)
 	keySet := queryKeys
 	selective := queryKeys != nil
@@ -101,7 +111,7 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 
 	contentTypeHeader := r.Header.Get(contentType)
 	if contentTypeHeader != empty {
-		// Fast path: a bare "application/json" or "application/x-www-form-urlencoded"
+		// Fast path: a bare application/json or application/x-www-form-urlencoded
 		// has no parameters, so it skips mime parsing. Anything else (charset,
 		// boundary, +json suffix) still goes through ParseMediaType.
 		switch contentTypeHeader {
@@ -164,9 +174,9 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 		memory = min(memory, maxUpload)
 
 		if r.MultipartForm != nil {
-			// A pre-populated form may own temporary files and bypasses GBL's
-			// bounded parser. Middleware must leave multipart parsing to GBL.
-			cleanupParsedMultipart(r)
+			// A pre-populated form may own temporary files and bypass the bounded
+			// GBL parser. Middleware must leave multipart parsing to GBL.
+			cleanupMultipart(r)
 			r.MultipartForm = nil
 			return nil, nil, nil, false, &requestClientError{
 				err: errors.New("multipart parsing rejected pre-populated Request.MultipartForm"),
@@ -194,7 +204,7 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:
 		// The complete body is decoded for the native Request views, while the
 		// pooled binding form selects only planned keys from the same owned buffer.
-		// This avoids both ParseForm's second query parse and a second body copy.
+		// This avoids a second query parse and a second body copy.
 		form = acquirePooledForm(keyCount)
 		if err := form.readURLEncodedBody(r); err != nil {
 			releasePooledForm(form)
@@ -206,7 +216,7 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 			return nil, nil, nil, false, &requestClientError{err: parseErr}
 		}
 		r.PostForm = postForm
-		// URL-encoded ParseForm keeps body values before query values.
+		// URL-encoded parsing keeps body values before query values in Request.Form.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(postForm)))
 		appendFormValues(r.Form, postForm)
 		if selective {
@@ -238,11 +248,15 @@ func parseRequestParameters(w http.ResponseWriter, r *http.Request,
 	return form, files, bodyBuf, jsonMedia && bodyBuf != nil, nil
 }
 
+// multipartReplayBody replays buffered multipart data without copying it.
 type multipartReplayBody struct {
-	data   []byte
+	// data contains the complete buffered request body.
+	data []byte
+	// offset is the index of the next unread byte in data.
 	offset int
 }
 
+// Read copies unread buffered data into p and returns io.EOF at the end.
 func (b *multipartReplayBody) Read(p []byte) (int, error) {
 	if b.offset >= len(b.data) {
 		return 0, io.EOF
@@ -252,6 +266,7 @@ func (b *multipartReplayBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// Close releases no resources because the replay body owns only a byte slice.
 func (*multipartReplayBody) Close() error { return nil }
 
 // parseMultipartBody buffers the bounded body and restores it afterward. Bodies
@@ -294,21 +309,12 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 	r.Body = &multipartReplayBody{data: data}
 	parsed, err := multipart.NewReader(r.Body, boundary).ReadForm(memory)
 	if err != nil {
-		cleanupParsedMultipart(r)
+		cleanupMultipart(r)
 		return classifyMultipartParseError(err)
 	}
 	r.MultipartForm = parsed
 	r.PostForm = cloneFormValues(parsed.Value)
 	return nil
-}
-
-// cleanupParsedMultipart removes all files left by a complete or partial
-// multipart parse. ParseMultipartForm performs its own cleanup on read errors;
-// calling this again also covers errors discovered after a successful parse.
-func cleanupParsedMultipart(r *http.Request) {
-	if r.MultipartForm != nil {
-		_ = r.MultipartForm.RemoveAll()
-	}
 }
 
 // validateMultipartFileSizes scans the already bounded body before the standard

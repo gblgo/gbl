@@ -78,7 +78,7 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 	// A value implementing error is written back as its message. Reflection
 	// instead walks the concrete type, and the usual errors.New and fmt.Errorf
 	// values consist entirely of unexported fields, so the client would receive
-	// an empty "{}" with no information at all. Keeping the message plain also
+	// an empty object with no information at all. Keeping the message plain also
 	// matches the 404, 405 and 501 replies the framework generates itself.
 	if e, ok := err.(error); ok {
 		value := reflect.ValueOf(e)
@@ -136,6 +136,8 @@ func errorMediaType(err any) string {
 	return errorMediaTypeDepth(err, 0)
 }
 
+// errorMediaTypeDepth chooses an error representation through bounded pointer
+// and interface traversal.
 func errorMediaTypeDepth(err any, depth int) string {
 	if err == nil {
 		return textPlainCharset
@@ -229,9 +231,7 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 		rw.Header().Set(contentType, mediaType)
 		rw.replaceStatus(code)
 		rw.writeHeader()
-		if bodyAllowedForStatus(code) {
-			writeResponseBody(e.logger, rw, body)
-		}
+		writeResponseBody(e.logger, rw, body)
 		return
 	}
 

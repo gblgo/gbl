@@ -54,8 +54,8 @@ func defaultConfig() *Config {
 // KeyFile aborts startup. Zero timeouts are valid and disable the corresponding
 // server deadline.
 //
-// The engine keeps a private copy, so later edits to the caller's Config cannot
-// change the running server. useTLS is derived from the copied certificate and
+// The engine keeps a private copy, so later edits to the configuration argument
+// cannot change the running server. useTLS is derived from the copied certificate and
 // key paths. Like every assembling API, SetConfig panics once Run is claimed.
 func SetConfig(cfg *Config) { defaultEngine.setConfig(cfg) }
 

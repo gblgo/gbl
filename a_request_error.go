@@ -52,6 +52,7 @@ func requestErrorResponse(err error) (status int, body string) {
 	return http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError)
 }
 
+// isRequestBodyTooLarge recognizes framework and net/http body-limit failures.
 func isRequestBodyTooLarge(err error) bool {
 	var maxBytesErr *http.MaxBytesError
 	return errors.Is(err, requestBodyTooLargeError) || errors.As(err, &maxBytesErr)

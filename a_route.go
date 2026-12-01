@@ -45,27 +45,28 @@ type httpMethod uint8
 // between the names table and methodOf switch so a new verb is written once,
 // and the path parameter braces.
 const (
-	// wire spelling of GET, shared by the names table and methodOf
+	// nameMethodGet is the wire spelling of GET shared by methodNames and methodOf.
 	nameMethodGet = "GET"
-	// wire spelling of HEAD
+	// nameMethodHead is the wire spelling of HEAD.
 	nameMethodHead = "HEAD"
-	// wire spelling of POST
+	// nameMethodPost is the wire spelling of POST.
 	nameMethodPost = "POST"
-	// wire spelling of PUT
+	// nameMethodPut is the wire spelling of PUT.
 	nameMethodPut = "PUT"
-	// wire spelling of PATCH
+	// nameMethodPatch is the wire spelling of PATCH.
 	nameMethodPatch = "PATCH"
-	// wire spelling of DELETE
+	// nameMethodDelete is the wire spelling of DELETE.
 	nameMethodDelete = "DELETE"
-	// wire spelling of OPTIONS
+	// nameMethodOptions is the wire spelling of OPTIONS.
 	nameMethodOptions = "OPTIONS"
-	// opens a named path parameter, as in /user/{id}
+	// leftCurlyBrace opens a named path parameter, as in /user/{id}.
 	leftCurlyBrace = "{"
-	// closes a named path parameter
+	// rightCurlyBrace closes a named path parameter.
 	rightCurlyBrace = "}"
 )
 
-// methodNames holds the wire spelling of every supported method, indexed by httpMethod.
+// methodNames holds the wire spelling of every supported method, indexed by
+// httpMethod.
 var methodNames = [methodCount]string{
 	methodGet:     nameMethodGet,
 	methodHead:    nameMethodHead,
@@ -130,16 +131,16 @@ func (m httpMethod) isBodyMethod() bool {
 // the precomputed bind plan and the frozen middleware chain. Built once in
 // generateRoute and reused verbatim by every matching request.
 type routeHandler struct {
-	// v is the reflected handler function
+	// v is the reflected handler function.
 	v reflect.Value
-	// paramNames is parallel to the handler parameter list
+	// paramNames is parallel to the handler parameter list.
 	paramNames []string
 	// pathParams records each dynamic segment position and its route-specific
-	// name, allowing structurally shared variable nodes to bind different names
+	// name, allowing structurally shared variable nodes to bind different names.
 	pathParams []pathParam
-	// this route frozen request chain: the engine global middleware,
-	// then the route group, then the terminal routeEndpoint. It is
-	// assembled once at startup and reused verbatim by every request.
+	// handlers is the frozen request chain for this route: engine middleware,
+	// then group middleware, then the terminal routeEndpoint. It is assembled
+	// once at startup and reused verbatim by every request.
 	handlers []HandlerFunc
 
 	// plan is the immutable parameter-binding blueprint.
@@ -147,26 +148,27 @@ type routeHandler struct {
 
 	// contentType is the provisional media type derived from the return type.
 	contentType string
-	// t is the reflected handler function type
+	// t is the reflected handler function type.
 	t reflect.Type
-	// engine lifetime used to cancel SSE streams during shutdown
+	// streamCtx carries the engine lifetime used to cancel SSE streams during
+	// shutdown.
 	streamCtx context.Context
-	// server write timeout used by SSE deadline renewal
+	// writeTimeout is the server write timeout used by SSE deadline renewal.
 	writeTimeout time.Duration
 }
 
 // dealPath splits path into per-segment metadata and a normalized route path.
 //
-// Grammar: a path is '/'-separated segments. A segment is either a literal or a
-// variable written as ":name" or "{name}" — both forms bind identically. The
-// marker must lead the segment and appear exactly once: no nesting ("::", "{{"),
-// no marker in the middle ("a:b", "a{b"), no empty name (":", "{}"), and braces
-// must be paired. Variable names must be non-keyword Go identifiers and unique
-// within the path, because one params map key cannot represent two positions.
-// Paths exceeding maxRoutePathSegments are rejected before full allocation.
-// Any violation aborts startup; the reason is logged through the engine before
-// the panic, so a bad registration stays explainable after deploy. In the error
-// texts `***` stands for any offending characters.
+// Grammar: a path consists of slash-separated segments. A segment is either a
+// literal or a variable written as :name or {name}; both forms bind identically.
+// The marker must lead the segment and appear exactly once: no nesting such as
+// :: or {{, no marker in the middle as in a:b or a{b, no empty name as in a lone
+// colon or {}, and braces must be paired. Variable names must be non-keyword Go
+// identifiers and unique within the path, because one params map key cannot
+// represent two positions. Paths exceeding maxRoutePathSegments are rejected
+// before full allocation. Any violation aborts startup; the reason is logged
+// through the engine before the panic, so a bad registration stays explainable
+// after deploy. In error texts, *** stands for any offending characters.
 func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	path = strings.TrimSpace(path)
 	if path == empty {
@@ -175,9 +177,13 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 
 	parts, ok := splitPathIntoLimited(nil, path)
 	if !ok {
-		e.failStartup(fmt.Sprintf("when registering a route, the path cannot exceed %d segments", maxRoutePathSegments))
+		e.failStartup(fmt.Sprintf(
+			"when registering a route, the path cannot exceed %d segments",
+			maxRoutePathSegments,
+		))
 	}
 	segmentMetas := make([]segmentMeta, 0, len(parts))
+	// paramNames tracks names already claimed by dynamic segments in this path.
 	var paramNames map[string]struct{}
 
 	for _, part := range parts {
@@ -202,7 +208,7 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 		}
 
 		// The name has to be usable as a Go parameter name, or it could never
-		// match any handler argument: a stray character (":id}") would register
+		// match any handler argument: a stray character in :id} would register
 		// silently and bind the zero value on every request.
 		if meta.isVar {
 			if !isGoIdentifier(meta.paramName) {
@@ -233,9 +239,10 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 // shape: the suffix on the synthesized forwarder behind a bound method value,
 // and the type-argument mask the runtime reports for a generic instantiation.
 const (
-	// suffix marking a bound method value such as hs.Lookup
+	// methodValueSuffix marks a bound method value such as hs.Lookup.
 	methodValueSuffix = "-fm"
-	// type-argument mask in the name of a generic instantiation such as echo[int]
+	// genericArgsMask is the type-argument mask in a generic instantiation name
+	// such as echo[int].
 	genericArgsMask = "[...]"
 )
 
@@ -275,7 +282,11 @@ func (e *engine) generateRoute() {
 	e.routeMetaSlice = nil
 }
 
-func (e *engine) compileRouteHandler(meta *routeMeta, method httpMethod, methodName string) *routeHandler {
+// compileRouteHandler validates one registration, derives its response media
+// type, and constructs its reusable handler and binding plan.
+func (e *engine) compileRouteHandler(
+	meta *routeMeta, method httpMethod, methodName string,
+) *routeHandler {
 	v := reflect.ValueOf(meta.fn)
 	t := e.validateRouteSignature(v, methodName, meta.path)
 	handler := &routeHandler{
@@ -289,7 +300,12 @@ func (e *engine) compileRouteHandler(meta *routeMeta, method httpMethod, methodN
 	return handler
 }
 
-func (e *engine) validateRouteSignature(v reflect.Value, methodName, path string) reflect.Type {
+// validateRouteSignature rejects unsupported handler shapes and returns the
+// reflected function type after checking returns, variadic parameters, and
+// runtime function identity.
+func (e *engine) validateRouteSignature(
+	v reflect.Value, methodName, path string,
+) reflect.Type {
 	if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
 		e.failStartup(fmt.Errorf("invalid route handler: %s %s, the method is illegal", methodName, path))
 	}
@@ -304,24 +320,40 @@ func (e *engine) validateRouteSignature(v reflect.Value, methodName, path string
 		name := fun.Name()
 		switch {
 		case strings.HasSuffix(name, methodValueSuffix):
-			e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: method value", methodName, path))
+			e.failStartup(fmt.Errorf(
+				"gbl: handler for %s %s is not supported: method value",
+				methodName, path,
+			))
 		case strings.Contains(name, genericArgsMask):
-			e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: generic instantiation", methodName, path))
+			e.failStartup(fmt.Errorf(
+				"gbl: handler for %s %s is not supported: generic instantiation",
+				methodName, path,
+			))
 		}
 	}
 	if isMethodExpression(v, t) {
-		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: method expression", methodName, path))
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: method expression",
+			methodName, path,
+		))
 	}
 	return t
 }
 
-func (e *engine) routeContentType(t reflect.Type, methodName, path string) string {
+// routeContentType derives the provisional response media type from the handler
+// return type. An empty result defers the choice to the concrete response value.
+func (e *engine) routeContentType(
+	t reflect.Type, methodName, path string,
+) string {
 	if t.NumOut() == 0 {
 		return textPlainCharset
 	}
 	out, ok := derefType(t.Out(0))
 	if !ok {
-		e.failStartup(fmt.Sprintf("recursive pointer return type for %s %s: %s", methodName, path, t.Out(0)))
+		e.failStartup(fmt.Sprintf(
+			"recursive pointer return type for %s %s: %s",
+			methodName, path, t.Out(0),
+		))
 	}
 	if t.Out(0).Implements(responseErrorType) {
 		return textPlainCharset
@@ -347,7 +379,10 @@ func (e *engine) routeContentType(t reflect.Type, methodName, path string) strin
 	}
 }
 
-func (e *engine) compileRouteBinding(handler *routeHandler, method httpMethod, methodName, path string) {
+// compileRouteBinding builds the parameter plan and validates writer and SSE constraints.
+func (e *engine) compileRouteBinding(
+	handler *routeHandler, method httpMethod, methodName, path string,
+) {
 	t := handler.t
 	if t.NumIn() == 0 {
 		return
@@ -374,6 +409,7 @@ func (e *engine) compileRouteBinding(handler *routeHandler, method httpMethod, m
 	e.resolveRouteParamNames(handler, methodName, path)
 }
 
+// resolveRouteParamNames resolves and validates handler names, then precomputes binding keys.
 func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path string) {
 	t := handler.t
 	if handler.plan.needsNames {
@@ -407,6 +443,7 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 	handler.plan.prepareKeys(handler.paramNames)
 }
 
+// freezeRouteChain copies global and group middleware into one immutable request chain.
 func (e *engine) freezeRouteChain(groupMiddleware []HandlerFunc) []HandlerFunc {
 	chain := make([]HandlerFunc, 0, len(e.middlewares)+len(groupMiddleware)+1)
 	chain = append(chain, e.middlewares...)
@@ -415,6 +452,7 @@ func (e *engine) freezeRouteChain(groupMiddleware []HandlerFunc) []HandlerFunc {
 	return chain
 }
 
+// insertCompiledRoute publishes a static route or delegates dynamic insertion to the segment tree.
 func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 	segmentMetas []segmentMeta, handler *routeHandler) {
 	for _, seg := range segmentMetas {
@@ -450,7 +488,7 @@ func isMethodExpression(v reflect.Value, t reflect.Type) bool {
 }
 
 // isMethodExpressionName parses a runtime function name independently of its
-// reflected value. Unqualified names, such as a builtin's spelling, have no
+// reflected value. Unqualified names, such as a builtin spelling, have no
 // receiver and therefore cannot be method expressions.
 func isMethodExpressionName(name string, receiverType reflect.Type) bool {
 	lastDot := strings.LastIndex(name, ".")
