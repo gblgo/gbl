@@ -67,8 +67,10 @@ type engine struct {
 	dwarfTargets map[string]struct{}
 	// paramNameResolver lets tests force the production DWARF path explicitly.
 	paramNameResolver func(reflect.Value) ([]string, bool, string)
-	// live server, published by Run; nil before publication
-	server *http.Server
+	// server and startupListener are published by Run before startup logging;
+	// startupListener keeps the bound listener visible to Shutdown until Run exits.
+	server          *http.Server
+	startupListener net.Listener
 	// owns connections removed from net/http by Hijack
 	hijacks *hijackRegistry
 	// cancels streamCtx so long-lived SSE handlers can drain
@@ -77,7 +79,7 @@ type engine struct {
 	// sync primitives
 	// assemblyMu serializes the Run claim with every assembling mutation.
 	assemblyMu sync.RWMutex
-	// guards server publication only; net.Listen deliberately runs outside this lock
+	// guards server and startup-listener publication; net.Listen deliberately runs outside this lock
 	startMu sync.Mutex
 	// serializes shutdown attempts so Run can wait for an in-progress drain
 	shutdownMu chan struct{}
@@ -88,8 +90,10 @@ type engine struct {
 	assemblyFailure atomic.Bool
 	// startupFailure prevents recursive failStartup logging from a custom Logger.
 	startupFailure atomic.Bool
-	// closed when Run publishes its server or aborts startup, unblocking an early Shutdown
+	// closed when Run publishes its server and listener or aborts startup, unblocking an early Shutdown
 	startDone chan struct{}
+	// set once Shutdown owns the server, so startup logging and Serve can stop promptly
+	shutdownStarted atomic.Bool
 	// the server has been drained successfully; later Shutdown calls are no-ops
 	shutdownDone atomic.Bool
 }
@@ -143,7 +147,8 @@ func Run() { defaultEngine.run() }
 // previously hijacked by handlers. It is safe to call more than once and from
 // another goroutine than Run; a failed attempt can be retried for the remaining
 // active connections. Calling it before Run starts returns http.ErrServerClosed.
-// A call during startup waits for server publication, then drains that server.
+// A call during startup waits for the server and listener to be published, then
+// drains that server. A listener that has not reached Serve is closed directly.
 func Shutdown(ctx context.Context) error { return defaultEngine.shutdown(ctx) }
 
 // Package-level seams for process and network boundaries used by Run. Tests replace
@@ -216,7 +221,12 @@ func (e *engine) run() {
 	if err != nil {
 		e.failStartup(err)
 	}
-	defer func() { _ = ln.Close() }()
+	defer func() {
+		e.startMu.Lock()
+		e.startupListener = nil
+		e.startMu.Unlock()
+		_ = ln.Close()
+	}()
 
 	server := &http.Server{
 		Addr:              addr,
@@ -254,24 +264,38 @@ func (e *engine) run() {
 		}
 	}()
 
-	e.printBanner(cfg, ln.Addr())
-	e.probeLogger()
-	e.logStartupSuccess()
-
-	// Publish before serving. A Shutdown that arrived during startup is waiting
-	// on startDone; closing it here makes that server visible even if Shutdown
-	// wins the lock before Serve has registered the listener.
+	// Publish ownership before invoking application logging. A custom Logger may
+	// block indefinitely; Shutdown must still be able to close the bound listener
+	// and prevent Run from later entering Serve on a server already being drained.
 	e.startMu.Lock()
 	e.server = server
+	e.startupListener = ln
 	e.runState.Store(runStateRunning)
 	close(e.startDone)
 	startDoneClosed = true
 	e.startMu.Unlock()
 
+	// Each startup Logger call is a cancellation point. If Shutdown begins while
+	// one is blocked, skip the remaining readiness output rather than reporting a
+	// successful startup for a listener that shutdown already closed.
+	if !e.shutdownStarted.Load() {
+		e.printBanner(cfg, ln.Addr())
+	}
+	if !e.shutdownStarted.Load() {
+		e.probeLogger()
+	}
+	if !e.shutdownStarted.Load() {
+		e.logStartupSuccess()
+	}
+
 	// Empty file names tell ServeTLS to use the certificate already installed in
-	// TLSConfig, preserving HTTP/2 setup without reopening the key pair.
+	// TLSConfig, preserving HTTP/2 setup without reopening the key pair. When
+	// shutdown won the startup race, use the same unwind path as a Serve that
+	// observes http.ErrServerClosed, including waiting for the active drain.
 	var serveErr error
-	if cfg.useTLS {
+	if e.shutdownStarted.Load() {
+		serveErr = http.ErrServerClosed
+	} else if cfg.useTLS {
 		serveErr = server.ServeTLS(ln, empty, empty)
 	} else {
 		serveErr = server.Serve(ln)
@@ -337,14 +361,28 @@ func (e *engine) shutdown(ctx context.Context) error {
 
 	e.startMu.Lock()
 	server = e.server
+	listener := e.startupListener
 	e.startMu.Unlock()
 	if server == nil {
 		return http.ErrServerClosed
 	}
 
+	// Publish shutdown before touching the server so a Run blocked in startup
+	// logging can observe the request and skip Serve after the Logger returns.
+	e.shutdownStarted.Store(true)
 	e.cancelStreams()
-	if err := server.Shutdown(ctx); err != nil {
-		return err
+	shutdownErr := server.Shutdown(ctx)
+	if listener != nil {
+		// Shutdown closes listeners registered with http.Server. During startup
+		// Serve has not registered this one yet, so close it explicitly to release
+		// the port even if the custom Logger remains blocked.
+		_ = listener.Close()
+		e.startMu.Lock()
+		e.startupListener = nil
+		e.startMu.Unlock()
+	}
+	if shutdownErr != nil {
+		return shutdownErr
 	}
 	e.hijacks.closeAll()
 	e.shutdownDone.Store(true)
