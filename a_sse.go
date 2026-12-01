@@ -278,7 +278,7 @@ func (s *sseWriter) start() error {
 	if err := s.beforeWrite(); err != nil {
 		return err
 	}
-	if err := http.NewResponseController(s.w).Flush(); err != nil {
+	if err := s.flush(); err != nil {
 		if cause := context.Cause(s.ctx); cause != nil {
 			return cause
 		}
@@ -359,6 +359,20 @@ func newSSEWriterPanicError(value any) error {
 		return fmt.Errorf("SSE writer panic: %s", text)
 	}
 	return fmt.Errorf("SSE writer panic: %T", value)
+}
+
+// flush isolates panics from the startup header flush so they follow the same
+// failure path as deadline and steady-state writer panics.
+func (s *sseWriter) flush() (err error) {
+	panicked := true
+	defer func() {
+		if panicked {
+			err = newSSEWriterPanicError(recover())
+		}
+	}()
+	err = http.NewResponseController(s.w).Flush()
+	panicked = false
+	return err
 }
 
 // writeFrameIO isolates panics from the underlying response sink.
@@ -513,7 +527,9 @@ func (s *sseWriter) runCallback(kind string, fn func()) {
 		if panicked {
 			recovered := recover()
 			if s.logger != nil {
-				s.logger.Error("SSE "+kind+" callback panic", "error", recovered,
+				// Log only a type/scalar summary: formatting the recovered value itself
+				// could invoke application-defined String, Error or Formatter methods.
+				s.logger.Error("SSE "+kind+" callback panic", "error", formatPanicValue(recovered),
 					"stack", string(debug.Stack()))
 			}
 		}

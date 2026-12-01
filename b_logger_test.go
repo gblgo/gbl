@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -374,7 +375,7 @@ func TestLoggerFailureContainsOnlySafeSummary(t *testing.T) {
 	}
 }
 
-func TestSafeLoggerPanicValue(t *testing.T) {
+func TestSafePanicValue(t *testing.T) {
 	tests := []struct {
 		name  string
 		value any
@@ -403,9 +404,9 @@ func TestSafeLoggerPanicValue(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := safeLoggerPanicValue(tt.value)
+			got, ok := safePanicValue(tt.value)
 			if got != tt.want || ok != tt.ok {
-				t.Fatalf("safeLoggerPanicValue(%T) = (%q, %t), want (%q, %t)",
+				t.Fatalf("safePanicValue(%T) = (%q, %t), want (%q, %t)",
 					tt.value, got, ok, tt.want, tt.ok)
 			}
 		})
@@ -1434,7 +1435,7 @@ func TestSetLoggerRoutesLevelsAndRejectsRepeat(t *testing.T) {
 
 	first := &logTestCaptureLogger{}
 	SetLogger(first)
-	Info("info event", "key", 1)
+	Info("info event", "key", 1, "typed", int64(1), "text", "1", "parts", []any{"a b", "c"})
 	Warn("warn event", "key", 2)
 	Error("error event", "key", 3)
 	Print("print event", "key", 4)
@@ -1446,7 +1447,7 @@ func TestSetLoggerRoutesLevelsAndRejectsRepeat(t *testing.T) {
 	Info("after rejected", "ok", true)
 
 	want := []logTestRecord{
-		{level: "INFO", msg: "info event", kv: []any{"key", 1}},
+		{level: "INFO", msg: "info event", kv: []any{"key", 1, "typed", int64(1), "text", "1", "parts", []any{"a b", "c"}}},
 		{level: "WARN", msg: "warn event", kv: []any{"key", 2}},
 		{level: "ERROR", msg: "error event", kv: []any{"key", 3}},
 		{level: "PRINT", msg: "print event", kv: []any{"key", 4}},
@@ -1457,7 +1458,7 @@ func TestSetLoggerRoutesLevelsAndRejectsRepeat(t *testing.T) {
 		t.Fatalf("first logger received %d records, want %d", len(first.records), len(want))
 	}
 	for i, record := range first.records {
-		if record.level != want[i].level || record.msg != want[i].msg || fmt.Sprint(record.kv) != fmt.Sprint(want[i].kv) {
+		if record.level != want[i].level || record.msg != want[i].msg || !reflect.DeepEqual(record.kv, want[i].kv) {
 			t.Errorf("record %d = %#v, want %#v", i, record, want[i])
 		}
 	}

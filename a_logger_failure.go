@@ -64,19 +64,23 @@ func writeLoggerFailureSummary(b *strings.Builder, failure *loggerFailure) {
 	b.WriteString("stage=")
 	b.WriteString(failure.stage)
 	b.WriteString(" panic=")
-	if failure.value == nil {
-		b.WriteString("<nil>")
-		return
-	}
-	b.WriteString(reflect.TypeOf(failure.value).String())
-	if text, ok := safeLoggerPanicValue(failure.value); ok {
-		b.WriteString(" value=")
-		b.WriteString(text)
-	}
+	b.WriteString(formatPanicValue(failure.value))
 }
 
-// safeLoggerPanicValue formats supported scalars without invoking application-defined methods.
-func safeLoggerPanicValue(value any) (string, bool) {
+// formatPanicValue describes a recovered value without invoking application-defined methods.
+func formatPanicValue(value any) string {
+	if value == nil {
+		return "<nil>"
+	}
+	summary := reflect.TypeOf(value).String()
+	if text, ok := safePanicValue(value); ok {
+		summary += " value=" + text
+	}
+	return summary
+}
+
+// safePanicValue formats supported scalars without invoking application-defined methods.
+func safePanicValue(value any) (string, bool) {
 	switch v := value.(type) {
 	case string:
 		return strconv.Quote(v), true

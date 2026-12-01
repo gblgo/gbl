@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -349,6 +350,56 @@ func TestSSEStartup(t *testing.T) {
 		t.Errorf("write deadline = %v, want approximately two seconds ahead", deadline)
 	}
 	sseTestRequireNoValue(t, writer.Done(), "Done to close after successful startup")
+}
+
+func TestSSEStartupFlushPanicBecomesFailure(t *testing.T) {
+	writer, _ := sseTestNewWriter(t, time.Second, nil, nil)
+	base := writer.w.(*pooledResponseWriter)
+	writer.w = &sseEdgePanicWriter{
+		pooledResponseWriter: base,
+		operation:            "flush",
+		value:                "startup flush panic",
+	}
+	if err := writer.start(); err == nil ||
+		!strings.Contains(err.Error(), "SSE writer panic: startup flush panic") {
+		t.Fatalf("start error = %v, want recovered startup flush panic", err)
+	}
+	if writer.started {
+		t.Fatal("start marked the stream started after a flush panic")
+	}
+}
+
+func TestSSEStartupFlushPanicDoesNotRunHandler(t *testing.T) {
+	logger := newSSETestLogger()
+	e := newEngine()
+	t.Cleanup(e.cancelStreams)
+	e.setLogger(logger)
+	handlerCalled := make(chan struct{}, 1)
+	e.register(methodGet, "/events", func(SSEWriter) { handlerCalled <- struct{}{} })
+	e.generateRoute()
+	sink := newSSETestSink()
+	base := &pooledResponseWriter{w: sink}
+	panicSink := &sseEdgePanicWriter{
+		pooledResponseWriter: base,
+		operation:            "flush",
+		value:                "startup flush panic",
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://example.test/events", nil)
+	e.ServeHTTP(panicSink, req)
+
+	select {
+	case <-handlerCalled:
+		t.Fatal("SSE handler ran after the startup flush panicked")
+	default:
+	}
+	entry := testWaitForLog(t, logger, "SSE startup failed")
+	if len(entry.keys) < 2 || entry.keys[0] != "error" {
+		t.Fatalf("startup log fields = %v, want recovered flush error", entry.keys)
+	}
+	err, ok := entry.keys[1].(error)
+	if !ok || !strings.Contains(err.Error(), "SSE writer panic: startup flush panic") {
+		t.Fatalf("startup log error = %#v, want recovered flush panic", entry.keys[1])
+	}
 }
 
 func TestSSEStartupFailureRetainsError(t *testing.T) {
@@ -924,6 +975,60 @@ func TestSSECallbackPanicIsolation(t *testing.T) {
 		writer.complete()
 		testWait(t, completeResult, "completion after error callback panic")
 	})
+}
+
+type sseTestUnsafePanicValue struct {
+	calls *atomic.Int32
+}
+
+func (v *sseTestUnsafePanicValue) String() string {
+	v.calls.Add(1)
+	return "unsafe String"
+}
+func (v *sseTestUnsafePanicValue) Error() string {
+	v.calls.Add(1)
+	return "unsafe Error"
+}
+func (v *sseTestUnsafePanicValue) GoString() string {
+	v.calls.Add(1)
+	return "unsafe GoString"
+}
+func (v *sseTestUnsafePanicValue) Format(f fmt.State, _ rune) {
+	v.calls.Add(1)
+	_, _ = io.WriteString(f, "unsafe Format")
+}
+
+func TestSSECallbackPanicUsesSafeSummary(t *testing.T) {
+	var unsafeCalls atomic.Int32
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "string", value: "boom", want: `string value="boom"`},
+		{name: "integer", value: 42, want: "int value=42"},
+		{name: "methods", value: &sseTestUnsafePanicValue{calls: &unsafeCalls}, want: "*gbl.sseTestUnsafePanicValue"},
+	}
+	if got := formatPanicValue(nil); got != "<nil>" {
+		t.Fatalf("formatPanicValue(nil) = %q, want <nil>", got)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := newSSETestLogger()
+			writer, _ := sseTestNewWriter(t, time.Second, logger, nil)
+			writer.runCallback("complete", func() { panic(tt.value) })
+			entry := testWaitForLog(t, logger, "SSE complete callback panic")
+			if len(entry.keys) < 4 || entry.keys[0] != "error" || entry.keys[2] != "stack" {
+				t.Fatalf("panic log fields = %v, want safe error and stack", entry.keys)
+			}
+			if got, ok := entry.keys[1].(string); !ok || got != tt.want {
+				t.Errorf("panic summary = %#v, want %q", entry.keys[1], tt.want)
+			}
+		})
+	}
+	if got := unsafeCalls.Load(); got != 0 {
+		t.Fatalf("recovered value methods called %d times, want 0", got)
+	}
 }
 
 func TestSSEDefaultFailureLogging(t *testing.T) {
