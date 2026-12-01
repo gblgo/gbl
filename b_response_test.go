@@ -1528,6 +1528,26 @@ func TestResponseWriterPublicViewsMatchCapabilities(t *testing.T) {
 	}
 }
 
+func TestResponseWriterStaticViewMergesRequiredAndActualCapabilities(t *testing.T) {
+	sink := &responseTestFlushPushWriter{responseTestPushWriter: &responseTestPushWriter{responseTestWriter: responseTestNewWriter()}}
+	writer := &pooledResponseWriter{w: sink}
+	view := writer.acquirePublicResponseWriter(writerCapabilityHijack)
+	defer releasePublicResponseWriter(view)
+
+	if _, ok := view.(http.Flusher); !ok {
+		t.Fatal("static view hid the underlying HTTP/2 flusher")
+	}
+	if _, ok := view.(http.Pusher); !ok {
+		t.Fatal("static view hid the underlying HTTP/2 pusher")
+	}
+	if _, _, err := view.(http.Hijacker).Hijack(); !errors.Is(err, http.ErrNotSupported) {
+		t.Fatalf("HTTP/2 Hijack error = %v, want ErrNotSupported", err)
+	}
+	if err := view.(http.Pusher).Push("/asset", nil); err != nil {
+		t.Fatalf("supported Push failed: %v", err)
+	}
+}
+
 type responseTestPlainResponseWriter interface {
 	http.ResponseWriter
 }
@@ -1588,6 +1608,23 @@ func TestResponseWriterInjectionCapabilities(t *testing.T) {
 		e.ServeHTTP(sink, request)
 		if sink.finalStatus != http.StatusOK || sink.body.String() != "supported" {
 			t.Fatalf("response = (%d, %q), want 200 supported", sink.finalStatus, sink.body.String())
+		}
+	})
+
+	t.Run("static writer retains actual flusher", func(t *testing.T) {
+		e := testNewEngine(t)
+		logTestStoreLogger(e, testDiscardLogger{})
+		e.register(methodGet, "/writer", func(w responseTestHijackResponseWriter) string {
+			_, flush := any(w).(http.Flusher)
+			_, push := any(w).(http.Pusher)
+			return fmt.Sprintf("%t,%t", flush, push)
+		})
+		e.generateRoute()
+		sink := &responseTestFlushHijackWriter{responseTestHijackWriter: &responseTestHijackWriter{responseTestWriter: responseTestNewWriter()}}
+		request := httptest.NewRequest(http.MethodGet, "http://example.test/writer", nil)
+		e.ServeHTTP(sink, request)
+		if sink.finalStatus != http.StatusOK || sink.body.String() != "true,false" {
+			t.Fatalf("response = (%d, %q), want 200 true,false", sink.finalStatus, sink.body.String())
 		}
 	})
 
@@ -2879,5 +2916,171 @@ func TestResponsePipelineUnsupportedFlushIsContained(t *testing.T) {
 	}
 	if got := sink.header.Get(contentType); got != textPlainCharset {
 		t.Fatalf("Content-Type = %q, want %q", got, textPlainCharset)
+	}
+}
+
+type responseTestBenchWriter struct {
+	header    http.Header
+	status    int
+	flushes   int
+	lastWrite []byte
+}
+
+func responseTestNewBenchWriter() *responseTestBenchWriter {
+	return &responseTestBenchWriter{header: make(http.Header)}
+}
+
+func (w *responseTestBenchWriter) Header() http.Header { return w.header }
+func (w *responseTestBenchWriter) WriteHeader(status int) {
+	if status >= http.StatusOK {
+		w.status = status
+	}
+}
+func (w *responseTestBenchWriter) Write(p []byte) (int, error) {
+	w.lastWrite = p
+	return len(p), nil
+}
+func (w *responseTestBenchWriter) Flush() { w.flushes++ }
+
+var (
+	responseTestBenchMediaType string
+	responseTestBenchErr       error
+	responseTestBenchN         int
+	responseTestBenchStatus    int
+	responseTestBenchView      http.ResponseWriter
+)
+
+func BenchmarkResponseScalarSerialization(b *testing.B) {
+	value := reflect.ValueOf("responseTest scalar payload")
+	buf := new(bytes.Buffer)
+	b.ReportAllocs()
+	b.SetBytes(int64(value.Len()))
+	b.ResetTimer()
+	for range b.N {
+		buf.Reset()
+		responseTestBenchMediaType, responseTestBenchErr = convertToBuffer(buf, value)
+	}
+	b.StopTimer()
+	if responseTestBenchErr != nil || responseTestBenchMediaType != textPlainCharset ||
+		buf.String() != "responseTest scalar payload" {
+		b.Fatalf("scalar serialization = (%q, %q, %v)", responseTestBenchMediaType, buf.String(), responseTestBenchErr)
+	}
+}
+
+func BenchmarkResponseWriterStatus(b *testing.B) {
+	rw := &pooledResponseWriter{w: responseTestNewBenchWriter(), headedStatus: true, statusCode: http.StatusCreated}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		responseTestBenchStatus = rw.status()
+	}
+	b.StopTimer()
+	if responseTestBenchStatus != http.StatusCreated {
+		b.Fatalf("status = %d, want %d", responseTestBenchStatus, http.StatusCreated)
+	}
+}
+
+func BenchmarkResponseWriterWriteHeader(b *testing.B) {
+	sink := responseTestNewBenchWriter()
+	rw := &pooledResponseWriter{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		*rw = pooledResponseWriter{w: sink}
+		sink.status = 0
+		rw.WriteHeader(http.StatusCreated)
+	}
+	b.StopTimer()
+	if rw.status() != http.StatusCreated {
+		b.Fatalf("WriteHeader status = %d, want %d", rw.status(), http.StatusCreated)
+	}
+}
+
+func BenchmarkResponseWriterWrite(b *testing.B) {
+	sink := responseTestNewBenchWriter()
+	rw := &pooledResponseWriter{}
+	payload := []byte("responseTest writer payload")
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		*rw = pooledResponseWriter{w: sink}
+		sink.lastWrite = nil
+		responseTestBenchN, responseTestBenchErr = rw.Write(payload)
+	}
+	b.StopTimer()
+	if responseTestBenchErr != nil || responseTestBenchN != len(payload) ||
+		string(sink.lastWrite) != string(payload) {
+		b.Fatalf("Write = (%d, %v, %q), want (%d, nil, %q)",
+			responseTestBenchN, responseTestBenchErr, string(sink.lastWrite), len(payload), payload)
+	}
+}
+
+func BenchmarkResponseWriterFlush(b *testing.B) {
+	sink := responseTestNewBenchWriter()
+	rw := &pooledResponseWriter{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		*rw = pooledResponseWriter{w: sink, headedStatus: true, statusCode: http.StatusCreated}
+		sink.flushes = 0
+		rw.Flush()
+	}
+	b.StopTimer()
+	if sink.flushes != 1 {
+		b.Fatalf("Flush calls = %d, want 1", sink.flushes)
+	}
+}
+
+func BenchmarkResponseWriterPublicView(b *testing.B) {
+	sink := responseTestNewBenchWriter()
+	writer := &pooledResponseWriter{w: sink}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		responseTestBenchView = writer.acquirePublicResponseWriter(0)
+		releasePublicResponseWriter(responseTestBenchView)
+	}
+	b.StopTimer()
+	if responseTestBenchView == nil {
+		b.Fatal("public response writer view is nil")
+	}
+}
+
+func BenchmarkResponseWriterInjectedView(b *testing.B) {
+	plan, err := buildBindPlan(reflect.TypeFor[func(http.ResponseWriter)]())
+	if err != nil {
+		b.Fatal(err)
+	}
+	writer := &pooledResponseWriter{w: responseTestNewBenchWriter()}
+	rh := &routeHandler{plan: plan}
+	params := make([]reflect.Value, 1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		c := contextPool.Get().(*Context)
+		c.writer = writer
+		c.rh = rh
+		responseTestBenchErr = injectedParameters(c, nil, nil, nil, false, params)
+		c.recycle()
+	}
+	b.StopTimer()
+	if responseTestBenchErr != nil {
+		b.Fatalf("inject writer: %v", responseTestBenchErr)
+	}
+}
+
+func BenchmarkResponseWriterReplaceStatus(b *testing.B) {
+	sink := responseTestNewBenchWriter()
+	rw := &pooledResponseWriter{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		*rw = pooledResponseWriter{w: sink, headedStatus: true, statusCode: http.StatusCreated}
+		rw.replaceStatus(http.StatusInternalServerError)
+	}
+	b.StopTimer()
+	if rw.status() != http.StatusInternalServerError {
+		b.Fatalf("replaced status = %d, want %d", rw.status(), http.StatusInternalServerError)
 	}
 }
