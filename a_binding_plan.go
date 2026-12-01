@@ -27,7 +27,7 @@ type (
 	// reflection-based type classification.
 	paramClass uint8
 
-	// requestKeySet is the immutable lookup form of a handler's bind names. It is
+	// requestKeySet is the immutable lookup form of handler bind names. It is
 	// built during route generation so request parsing never scans a key slice.
 	requestKeySet map[string]struct{}
 
@@ -66,9 +66,9 @@ type (
 		// businessIndexes identifies parameters bound from request data
 		businessIndexes []int
 		// writerOK is parallel to types, non-nil only when a parameter is a writer
-		// (classWriter): it records whether the pooled writer satisfies that
-		// parameter type, decided once here so the request path injects without
-		// re-running the reflection package interface-satisfaction probe.
+		// (classWriter): it records startup validation that the public writer view
+		// satisfies that static parameter type. Request-time capability probing only
+		// selects the concrete view; it does not repeat interface-satisfaction checks.
 		writerOK []bool
 		// writerNeeds records optional interfaces required by each writer parameter.
 		writerNeeds []writerCapability
@@ -120,11 +120,18 @@ var (
 	// parameter type recognized as the injected context
 	contextType = reflect.TypeFor[*Context]()
 	// interface a handler declares to own the response
-	writerType     = reflect.TypeFor[http.ResponseWriter]()
-	flusherType    = reflect.TypeFor[http.Flusher]()
-	flushErrorType = reflect.TypeFor[interface{ FlushError() error }]()
-	hijackerType   = reflect.TypeFor[http.Hijacker]()
-	pusherType     = reflect.TypeFor[http.Pusher]()
+	writerType = reflect.TypeFor[http.ResponseWriter]()
+	// flusherType is the optional streaming interface recognized in handler parameters.
+	flusherType = reflect.TypeFor[http.Flusher]()
+	// flushErrorType is the error-returning streaming interface recognized in handlers.
+	flushErrorType = reflect.TypeFor[interface {
+		// FlushError commits the response and reports a streaming failure.
+		FlushError() error
+	}]()
+	// hijackerType is the optional connection ownership interface recognized in handlers.
+	hijackerType = reflect.TypeFor[http.Hijacker]()
+	// pusherType is the optional HTTP/2 push interface recognized in handlers.
+	pusherType = reflect.TypeFor[http.Pusher]()
 	// interface a handler declares to stream server-sent events
 	sseWriterType = reflect.TypeFor[SSEWriter]()
 	// concrete writer handed to owning handlers, checked for assignability
@@ -286,6 +293,7 @@ func jsonTypeNeedsExactFilter(t reflect.Type) bool {
 	return jsonTypeNeedsExactFilterSeen(t, make(map[reflect.Type]bool))
 }
 
+// jsonTypeNeedsExactFilterSeen walks container element types once while preserving custom decoders.
 func jsonTypeNeedsExactFilterSeen(t reflect.Type, seen map[reflect.Type]bool) bool {
 	terminal, ok := derefType(t)
 	if !ok || seen[terminal] || hasCustomJSONDecoder(terminal) {
@@ -328,6 +336,8 @@ func classifyParam(t reflect.Type) paramClass {
 	}
 }
 
+// requiredWriterCapabilities computes the minimum optional interfaces declared
+// by a writer parameter.
 func requiredWriterCapabilities(t reflect.Type) writerCapability {
 	var capabilities writerCapability
 	if t.Implements(flusherType) || t.Implements(flushErrorType) {
@@ -361,7 +371,9 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		t := rt.In(i)
 		plan.types[i] = t
 		if t == requestType {
-			return plan, fmt.Errorf("handler parameter %d uses *http.Request; use *gbl.Context accessors instead", i)
+			return plan, fmt.Errorf(
+				"handler parameter %d uses *http.Request; use *gbl.Context accessors instead", i,
+			)
 		}
 
 		class := classifyParam(t)
@@ -381,7 +393,9 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 				return plan, err
 			}
 			if expansion > maxFormPointerExpansion-totalFormExpansion {
-				return plan, fmt.Errorf("combined form pointer expansion for %s exceeds %d nodes", rt, maxFormPointerExpansion)
+				return plan, fmt.Errorf(
+					"combined form pointer expansion for %s exceeds %d nodes", rt, maxFormPointerExpansion,
+				)
 			}
 			totalFormExpansion += expansion
 			if err := prewarmNestedStructs(t, visited); err != nil {
@@ -394,7 +408,9 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 				plan.needsNames = true
 			}
 			if t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(validatableType) {
-				plan.validatableTargets = append(plan.validatableTargets, validatableTarget{index: i, pointer: true})
+				plan.validatableTargets = append(plan.validatableTargets, validatableTarget{
+					index: i, pointer: true,
+				})
 			} else if t.Implements(validatableType) {
 				plan.validatableTargets = append(plan.validatableTargets, validatableTarget{index: i})
 			}

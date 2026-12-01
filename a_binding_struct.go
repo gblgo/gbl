@@ -16,7 +16,7 @@ import (
 
 // This file holds struct field caches, promoted-field validation, and bind-name conflict checks.
 
-// bindFieldCandidate is one visible member in a struct's promoted binding view.
+// bindFieldCandidate is one visible member in the promoted binding view of a struct.
 type bindFieldCandidate struct {
 	// name is the exact request key after applying the binding name rule.
 	name string
@@ -34,8 +34,10 @@ type bindFieldCandidate struct {
 
 // structBindPlan is the immutable validation and field-list result for one struct.
 type structBindPlan struct {
+	// fields is the effective field list when validation succeeds.
 	fields []structField
-	err    error
+	// err is the stable validation failure cached with fields.
+	err error
 }
 
 // structBindCache stores startup plans by struct type. Keeping valid results too
@@ -126,7 +128,11 @@ func computeStructBindPlan(t reflect.Type) ([]structField, error) {
 	}
 	fields := make([]structField, 0, len(winners))
 	for _, candidate := range winners {
-		fields = append(fields, structField{index: candidate.index, name: candidate.name, typ: candidate.typ})
+		fields = append(fields, structField{
+			index: candidate.index,
+			name:  candidate.name,
+			typ:   candidate.typ,
+		})
 	}
 	slices.SortFunc(fields, func(a, b structField) int {
 		return slices.Compare(a.index, b.index)
@@ -134,6 +140,7 @@ func computeStructBindPlan(t reflect.Type) ([]structField, error) {
 	return fields, nil
 }
 
+// maxStructBindCandidates bounds candidate storage for an embedding graph.
 const maxStructBindCandidates = 4096
 
 // collectBindFieldCandidates walks anonymous structs breadth-first. Repeated types
@@ -141,9 +148,13 @@ const maxStructBindCandidates = 4096
 // compact embedding DAG cannot expand into an exponential candidate list.
 func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 	type bindEmbeddedType struct {
-		typ   reflect.Type
-		path  string
+		// typ is the embedded struct reached at this graph node.
+		typ reflect.Type
+		// path is one source path used in ambiguity diagnostics.
+		path string
+		// index is the reflection index path from the candidate root.
 		index []int
+		// depth counts anonymous-embedding edges from the candidate root.
 		depth int
 	}
 
@@ -171,9 +182,13 @@ func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 				if field.Anonymous && fieldType.Kind() == reflect.Pointer {
 					fieldType = fieldType.Elem()
 				}
-				if embedded.depth == 0 && field.Anonymous && !field.IsExported() && field.Type.Kind() == reflect.Pointer {
+				if embedded.depth == 0 && field.Anonymous &&
+					!field.IsExported() && field.Type.Kind() == reflect.Pointer {
 					if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
-						return nil, fmt.Errorf("struct %s has an unexported anonymous pointer %s that cannot be allocated", t, field.Name)
+						return nil, fmt.Errorf(
+							"struct %s has an unexported anonymous pointer %s that cannot be allocated",
+							t, field.Name,
+						)
 					}
 				}
 				name, tagged := structFieldBindName(field)
@@ -183,17 +198,24 @@ func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 				}
 				index := append(slices.Clone(embedded.index), i)
 				if field.Anonymous && !tagged && fieldType.Kind() == reflect.Struct {
-					nextCount[fieldType]++
-					if nextCount[fieldType] == 1 {
+					multiplicity := max(count[embedded.typ], 1)
+					previous := nextCount[fieldType]
+					if previous == 0 {
 						next = append(next, bindEmbeddedType{
 							typ:   fieldType,
 							path:  path,
 							index: index,
 							depth: embedded.depth + 1,
 						})
-					} else if nextCount[fieldType] == 2 {
-						alternatePaths[fieldType] = path
 					}
+					if previous < 2 && previous+multiplicity > 1 {
+						alternate := path
+						if multiplicity > 1 {
+							alternate = alternatePaths[embedded.typ] + "." + field.Name
+						}
+						alternatePaths[fieldType] = alternate
+					}
+					nextCount[fieldType] = min(previous+multiplicity, 2)
 					continue
 				}
 				candidate := bindFieldCandidate{
@@ -211,7 +233,9 @@ func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 					candidates = append(candidates, duplicate)
 				}
 				if len(candidates) > maxStructBindCandidates {
-					return nil, fmt.Errorf("struct %s exceeds %d embedded binding candidates", t, maxStructBindCandidates)
+					return nil, fmt.Errorf(
+						"struct %s exceeds %d embedded binding candidates", t, maxStructBindCandidates,
+					)
 				}
 			}
 		}
@@ -252,7 +276,7 @@ func resolvePromotedBindFields(t reflect.Type, candidates []bindFieldCandidate) 
 }
 
 // uniqueTaggedBindName reports whether equal-depth claims have one exact name
-// and one explicitly tagged claimant, matching JSON's existing tag dominance.
+// and one explicitly tagged claimant, matching existing JSON tag dominance.
 func uniqueTaggedBindName(candidates []bindFieldCandidate) bool {
 	tagged := -1
 	for i, candidate := range candidates {
@@ -405,7 +429,7 @@ func bindableStructField(field reflect.StructField) bool {
 	return field.Anonymous && fieldType.Kind() == reflect.Struct
 }
 
-// jsonStructFieldName applies encoding/json's explicit-name validation and the
+// jsonStructFieldName applies encoding/json explicit-name validation and the
 // binding fallback for an empty or invalid tag name.
 func jsonStructFieldName(field reflect.StructField) (string, bool) {
 	name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
@@ -415,7 +439,7 @@ func jsonStructFieldName(field reflect.StructField) (string, bool) {
 	return name, true
 }
 
-// computeJSONStructFields mirrors encoding/json's breadth-first field
+// computeJSONStructFields mirrors encoding/json breadth-first field
 // promotion, then applies exact bind names. Shallower members dominate deeper
 // ones; equal-depth members conflict unless one name came from a JSON tag.
 func computeJSONStructFields(t reflect.Type) map[string]reflect.Type {

@@ -15,27 +15,28 @@ import (
 
 // responseWriter is the internal response sink of gbl, handed to handlers,
 // middleware and the panic path. It embeds http.ResponseWriter and adds
-// unexported accessors the framework uses to coordinate deferred writeback —
+// unexported accessors the framework uses to coordinate deferred writeback:
 // whether a status or body has been committed, the effective status and the
 // byte count.
-// The type stays unexported so none of those internals surface in the public api.
+// The type stays unexported so none of those internals surface in the public API.
 type responseWriter interface {
+	// ResponseWriter http.ResponseWriter provides the base header, status and body methods.
 	http.ResponseWriter
-	// reports whether any body byte has been written
+	// written reports whether Write has been called, including a zero-length write.
 	written() bool
-	// reports whether the final status has reached the underlying writer
+	// flushed reports whether the final status has reached the underlying writer.
 	flushed() bool
-	// reports whether connection ownership has been transferred
+	// hijacked reports whether connection ownership has been transferred.
 	hijacked() bool
-	// reports whether a status has been recorded
+	// headed reports whether a status has been recorded.
 	headed() bool
-	// flushes the recorded status exactly once
+	// writeHeader flushes the recorded status exactly once.
 	writeHeader()
-	// replaces an unflushed staged status during panic recovery
+	// replaceStatus replaces an unflushed staged status during panic recovery.
 	replaceStatus(int)
-	// effective status, defaulting to 200
+	// status returns the effective status, defaulting to 200.
 	status() int
-	// body bytes written so far
+	// size returns the body byte count written so far.
 	size() int
 }
 
@@ -44,23 +45,23 @@ type responseWriter interface {
 // the right status, and mirrors the net/http rule that the first body write
 // commits whatever status was set beforehand.
 type pooledResponseWriter struct {
-	// wrapped sink, reset per request; never retained across requests
+	// w is the wrapped sink, reset per request and never retained across requests.
 	w http.ResponseWriter
-	// registry that owns hijacked connections until user Close or Shutdown
+	// hijacks owns hijacked connections until user Close or Shutdown.
 	hijacks *hijackRegistry
 
-	// recorded status code
+	// statusCode is the recorded status code.
 	statusCode int
-	// total body bytes passed to the underlying writer
+	// bytesWritten is the total body byte count passed to the underlying writer.
 	bytesWritten int
 
-	// Write has been called, including a zero-length write
+	// writtenStatus records Write calls, including zero-length writes.
 	writtenStatus bool
-	// WriteHeader has recorded a status
+	// headedStatus records whether WriteHeader has recorded a status.
 	headedStatus bool
-	// the status has reached the underlying writer
+	// flushedStatus records whether the status has reached the underlying writer.
 	flushedStatus bool
-	// connection ownership has been transferred by Hijack
+	// hijackedStatus records whether Hijack transferred connection ownership.
 	hijackedStatus bool
 }
 
@@ -68,7 +69,7 @@ type pooledResponseWriter struct {
 type hijackRegistry struct {
 	// mu guards the tracked connections and closed state.
 	mu sync.Mutex
-	// live user-owned connections.
+	// connections contains live user-owned connections.
 	connections map[*hijackedConn]struct{}
 	// closed rejects new Hijack calls after shutdown starts closing connections.
 	closed bool
@@ -169,7 +170,8 @@ func (rw *pooledResponseWriter) Header() http.Header {
 
 // Write flushes any recorded status before the body, so a status set earlier
 // (for example by a middleware) is not silently downgraded to 200 once the
-// first byte commits the response. Statuses that forbid bodies reject non-empty writes.
+// first byte commits the response. Statuses that forbid bodies reject non-empty
+// writes.
 func (rw *pooledResponseWriter) Write(data []byte) (int, error) {
 	if rw.hijackedStatus {
 		return 0, http.ErrHijacked
@@ -184,7 +186,7 @@ func (rw *pooledResponseWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// WriteString preserves Write's state-machine semantics while avoiding a
+// WriteString preserves Write state-machine semantics while avoiding a
 // string-to-byte conversion when the underlying writer supports io.StringWriter.
 func (rw *pooledResponseWriter) WriteString(data string) (int, error) {
 	if rw.hijackedStatus {
@@ -251,8 +253,8 @@ func resetRepresentationHeaders(header http.Header) {
 	clearBodyMetadata(header)
 }
 
-// resetRepresentationHeadersForStatus preserves validators and range metadata
-// that remain meaningful when an abort replaces the response body.
+// resetRepresentationHeadersForStatus removes metadata tied to a replaced body,
+// retaining Etag for 304 and Content-Range for 416 when present.
 func resetRepresentationHeadersForStatus(header http.Header, status int) {
 	etag := header.Get("Etag")
 	contentRange := header.Get("Content-Range")
@@ -321,8 +323,8 @@ func (rw *pooledResponseWriter) Flush() {
 	_ = rw.FlushError()
 }
 
-// FlushError lets http.ResponseController distinguish a sink that cannot flush
-// from one whose flush succeeded.
+// FlushError reports whether the sink can flush and forwards a supported flush.
+// It returns http.ErrNotSupported when the Unwrap chain has no flush capability.
 func (rw *pooledResponseWriter) FlushError() error {
 	if rw.hijackedStatus {
 		return http.ErrHijacked
@@ -337,16 +339,25 @@ func (rw *pooledResponseWriter) FlushError() error {
 // supportsFlush reports whether the Unwrap chain exposes FlushError or Flusher.
 func supportsFlush(w http.ResponseWriter) bool {
 	for w != nil {
-		if supporter, ok := w.(interface{ supportsFlush() bool }); ok {
+		if supporter, ok := w.(interface {
+			// supportsFlush reports capability through a wrapper without exposing it publicly.
+			supportsFlush() bool
+		}); ok {
 			return supporter.supportsFlush()
 		}
-		if _, ok := w.(interface{ FlushError() error }); ok {
+		if _, ok := w.(interface {
+			// FlushError reports whether this wrapper supports error-returning flushes.
+			FlushError() error
+		}); ok {
 			return true
 		}
 		if _, ok := w.(http.Flusher); ok {
 			return true
 		}
-		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := w.(interface {
+			// Unwrap exposes the next writer in the capability chain.
+			Unwrap() http.ResponseWriter
+		})
 		if !ok {
 			return false
 		}
@@ -357,7 +368,8 @@ func supportsFlush(w http.ResponseWriter) bool {
 
 // Hijack forwards connection ownership when the underlying sink supports it.
 // An explicitly staged final status is committed first; a bare hijack does not
-// invent a 200 response.
+// invent a 200 response. It returns http.ErrNotSupported when hijacking is
+// unavailable throughout the Unwrap chain.
 func (rw *pooledResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if rw.hijackedStatus {
 		return nil, nil, http.ErrHijacked
@@ -381,12 +393,16 @@ func (rw *pooledResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 // Push forwards HTTP/2 server pushes when the underlying sink supports them.
+// It returns http.ErrNotSupported when the Unwrap chain has no push capability.
 func (rw *pooledResponseWriter) Push(target string, opts *http.PushOptions) error {
 	for current := rw.w; current != nil; {
 		if pusher, ok := current.(http.Pusher); ok {
 			return pusher.Push(target, opts)
 		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := current.(interface {
+			// Unwrap exposes the next writer in the capability chain.
+			Unwrap() http.ResponseWriter
+		})
 		if !ok {
 			break
 		}
@@ -405,101 +421,181 @@ func (rw *pooledResponseWriter) Unwrap() http.ResponseWriter {
 type writerCapability uint8
 
 const (
+	// writerCapabilityFlush exposes streaming flush support.
 	writerCapabilityFlush writerCapability = 1 << iota
+	// writerCapabilityHijack exposes connection hijacking support.
 	writerCapabilityHijack
+	// writerCapabilityPush exposes HTTP/2 server push support.
 	writerCapabilityPush
 )
 
-// responseWriterView exposes only the base response contract.
+// responseWriterView provides shared base behavior for optional capability views.
 type responseWriterView struct {
+	// ResponseWriter is the writer whose state and headers the view exposes.
 	http.ResponseWriter
 }
 
+// Unwrap returns the writer wrapped by the view.
 func (w *responseWriterView) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// WriteString forwards a string without first converting it to a byte slice.
 func (w *responseWriterView) WriteString(data string) (int, error) {
 	return io.WriteString(w.ResponseWriter, data)
 }
 
-type flushResponseWriterView struct{ *responseWriterView }
+// flushResponseWriterView adds streaming flush support to the base view.
+type flushResponseWriterView struct {
+	// responseWriterView supplies the base writer behavior.
+	*responseWriterView
+}
 
+// Flush commits buffered response data and ignores any flush error.
 func (w *flushResponseWriterView) Flush() { _ = w.FlushError() }
+
+// FlushError flushes through the response controller. It returns
+// http.ErrNotSupported when flushing is unavailable.
 func (w *flushResponseWriterView) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-type hijackResponseWriterView struct{ *responseWriterView }
+// hijackResponseWriterView adds connection hijacking support to the base view.
+type hijackResponseWriterView struct {
+	// responseWriterView supplies the base writer behavior.
+	*responseWriterView
+}
 
+// Hijack transfers connection ownership through the response controller. It
+// returns http.ErrNotSupported when hijacking is unavailable.
 func (w *hijackResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
-type pushResponseWriterView struct{ *responseWriterView }
+// pushResponseWriterView adds HTTP/2 server push support to the base view.
+type pushResponseWriterView struct {
+	// responseWriterView supplies the base writer behavior.
+	*responseWriterView
+}
 
+// Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
+// pushing is unavailable.
 func (w *pushResponseWriterView) Push(target string, opts *http.PushOptions) error {
 	return w.ResponseWriter.(http.Pusher).Push(target, opts)
 }
 
-type flushHijackResponseWriterView struct{ *flushResponseWriterView }
+// flushHijackResponseWriterView combines flush and hijack support.
+type flushHijackResponseWriterView struct {
+	// flushResponseWriterView supplies base and flush behavior.
+	*flushResponseWriterView
+}
 
+// Hijack transfers connection ownership through the response controller. It
+// returns http.ErrNotSupported when hijacking is unavailable.
 func (w *flushHijackResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
-type flushPushResponseWriterView struct{ *flushResponseWriterView }
+// flushPushResponseWriterView combines flush and push support.
+type flushPushResponseWriterView struct {
+	// flushResponseWriterView supplies base and flush behavior.
+	*flushResponseWriterView
+}
 
+// Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
+// pushing is unavailable.
 func (w *flushPushResponseWriterView) Push(target string, opts *http.PushOptions) error {
 	return w.ResponseWriter.(http.Pusher).Push(target, opts)
 }
 
-type hijackPushResponseWriterView struct{ *responseWriterView }
+// hijackPushResponseWriterView combines hijack and push support.
+type hijackPushResponseWriterView struct {
+	// responseWriterView supplies the base writer behavior.
+	*responseWriterView
+}
 
+// Hijack transfers connection ownership through the response controller. It
+// returns http.ErrNotSupported when hijacking is unavailable.
 func (w *hijackPushResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
+// Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
+// pushing is unavailable.
 func (w *hijackPushResponseWriterView) Push(target string, opts *http.PushOptions) error {
 	return w.ResponseWriter.(http.Pusher).Push(target, opts)
 }
 
-type flushHijackPushResponseWriterView struct{ *flushHijackResponseWriterView }
+// flushHijackPushResponseWriterView combines flush, hijack and push support.
+type flushHijackPushResponseWriterView struct {
+	// flushHijackResponseWriterView supplies base, flush and hijack behavior.
+	*flushHijackResponseWriterView
+}
 
-func (w *flushHijackPushResponseWriterView) Push(target string, opts *http.PushOptions) error {
+// Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
+// pushing is unavailable.
+func (w *flushHijackPushResponseWriterView) Push(
+	target string,
+	opts *http.PushOptions,
+) error {
 	return w.ResponseWriter.(http.Pusher).Push(target, opts)
 }
 
 var (
+	// responseWriterViewPool pools views without optional capabilities.
 	responseWriterViewPool = sync.Pool{New: func() any { return new(responseWriterView) }}
-	flushWriterViewPool    = sync.Pool{New: func() any {
+	// flushWriterViewPool pools views with flush support.
+	flushWriterViewPool = sync.Pool{New: func() any {
 		return &flushResponseWriterView{responseWriterView: new(responseWriterView)}
 	}}
+	// hijackWriterViewPool pools views with hijack support.
 	hijackWriterViewPool = sync.Pool{New: func() any {
 		return &hijackResponseWriterView{responseWriterView: new(responseWriterView)}
 	}}
+	// pushWriterViewPool pools views with push support.
 	pushWriterViewPool = sync.Pool{New: func() any {
 		return &pushResponseWriterView{responseWriterView: new(responseWriterView)}
 	}}
+	// flushHijackWriterViewPool pools views with flush and hijack support.
 	flushHijackWriterViewPool = sync.Pool{New: func() any {
-		return &flushHijackResponseWriterView{flushResponseWriterView: &flushResponseWriterView{responseWriterView: new(responseWriterView)}}
+		return &flushHijackResponseWriterView{
+			flushResponseWriterView: &flushResponseWriterView{
+				responseWriterView: new(responseWriterView),
+			},
+		}
 	}}
+	// flushPushWriterViewPool pools views with flush and push support.
 	flushPushWriterViewPool = sync.Pool{New: func() any {
-		return &flushPushResponseWriterView{flushResponseWriterView: &flushResponseWriterView{responseWriterView: new(responseWriterView)}}
+		return &flushPushResponseWriterView{
+			flushResponseWriterView: &flushResponseWriterView{
+				responseWriterView: new(responseWriterView),
+			},
+		}
 	}}
+	// hijackPushWriterViewPool pools views with hijack and push support.
 	hijackPushWriterViewPool = sync.Pool{New: func() any {
 		return &hijackPushResponseWriterView{responseWriterView: new(responseWriterView)}
 	}}
+	// flushHijackPushWriterViewPool pools views with all optional capabilities.
 	flushHijackPushWriterViewPool = sync.Pool{New: func() any {
-		return &flushHijackPushResponseWriterView{flushHijackResponseWriterView: &flushHijackResponseWriterView{
-			flushResponseWriterView: &flushResponseWriterView{responseWriterView: new(responseWriterView)},
-		}}
+		return &flushHijackPushResponseWriterView{
+			flushHijackResponseWriterView: &flushHijackResponseWriterView{
+				flushResponseWriterView: &flushResponseWriterView{
+					responseWriterView: new(responseWriterView),
+				},
+			},
+		}
 	}}
 )
 
+// supportsHijack reports whether the Unwrap chain exposes http.Hijacker.
 func supportsHijack(w http.ResponseWriter) bool {
 	for w != nil {
 		if _, ok := w.(http.Hijacker); ok {
 			return true
 		}
-		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := w.(interface {
+			// Unwrap exposes the next writer in the capability chain.
+			Unwrap() http.ResponseWriter
+		})
 		if !ok {
 			return false
 		}
@@ -508,12 +604,16 @@ func supportsHijack(w http.ResponseWriter) bool {
 	return false
 }
 
+// supportsPush reports whether the Unwrap chain exposes http.Pusher.
 func supportsPush(w http.ResponseWriter) bool {
 	for w != nil {
 		if _, ok := w.(http.Pusher); ok {
 			return true
 		}
-		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := w.(interface {
+			// Unwrap exposes the next writer in the capability chain.
+			Unwrap() http.ResponseWriter
+		})
 		if !ok {
 			return false
 		}
@@ -522,7 +622,9 @@ func supportsPush(w http.ResponseWriter) bool {
 	return false
 }
 
+// writerCapabilitiesOf returns the optional capabilities available through w.
 func writerCapabilitiesOf(w http.ResponseWriter) writerCapability {
+	// capabilities accumulates the supported optional interfaces.
 	var capabilities writerCapability
 	if supportsFlush(w) {
 		capabilities |= writerCapabilityFlush
@@ -536,11 +638,14 @@ func writerCapabilitiesOf(w http.ResponseWriter) writerCapability {
 	return capabilities
 }
 
-func (rw *pooledResponseWriter) acquirePublicResponseWriter(required writerCapability) http.ResponseWriter {
-	capabilities := writerCapabilitiesOf(rw.w)
-	if required != 0 {
-		capabilities = required
-	}
+// acquirePublicResponseWriter returns a pooled view exposing both the required
+// interface shape and every optional capability supported by the wrapped writer.
+func (rw *pooledResponseWriter) acquirePublicResponseWriter(
+	required writerCapability,
+) http.ResponseWriter {
+	// The static requirement sets a minimum; the union preserves all capabilities
+	// available on the underlying protocol writer.
+	capabilities := writerCapabilitiesOf(rw.w) | required
 	switch capabilities {
 	case writerCapabilityFlush | writerCapabilityHijack | writerCapabilityPush:
 		view := flushHijackPushWriterViewPool.Get().(*flushHijackPushResponseWriterView)
@@ -577,6 +682,7 @@ func (rw *pooledResponseWriter) acquirePublicResponseWriter(required writerCapab
 	}
 }
 
+// releasePublicResponseWriter clears request state and returns a view to its pool.
 func releasePublicResponseWriter(w http.ResponseWriter) {
 	switch view := w.(type) {
 	case *flushHijackPushResponseWriterView:
