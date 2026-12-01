@@ -83,12 +83,23 @@ func lookupString(values map[string]string, name string) (string, bool) {
 // types pull from uploaded files, slices/arrays consume repeated values, and
 // scalars take the first value. name is matched exactly.
 func bindFormParameter(t reflect.Type, name string, src *nameSources) (reflect.Value, error) {
+	// state tracks recursion and allocation limits for this binding operation.
 	var state formBindState
 	return bindFormParameterState(t, name, src, &state)
 }
 
-func bindFormParameterState(t reflect.Type, name string, src *nameSources, state *formBindState) (reflect.Value, error) {
-	return bindFormParameterDepth(t, name, src, 0, state)
+// bindFormParameterState binds a fresh value of type t using the supplied state.
+func bindFormParameterState(
+	t reflect.Type,
+	name string,
+	src *nameSources,
+	state *formBindState,
+) (reflect.Value, error) {
+	result := reflect.New(t).Elem()
+	if err := bindFormParameterInto(result, name, src, 0, state); err != nil {
+		return reflect.Value{}, err
+	}
+	return result, nil
 }
 
 // formBindState tracks the struct types on the current form-binding branch.
@@ -172,108 +183,10 @@ func hasStructLeafSource(t reflect.Type, src *nameSources,
 	return false, nil
 }
 
-// bindFormParameterDepth bounds pointer chains and stops recursive struct walks
-// at request time. A recursive struct pointer stays nil unless a reachable leaf
-// field has request data; a missing non-recursive struct pointer retains its
-// historical zero-value allocation semantics.
-func bindFormParameterDepth(t reflect.Type, name string, src *nameSources, depth int,
-	state *formBindState) (reflect.Value, error) {
-	// The file-header shapes are checked first: multipart.FileHeader is itself a
-	// struct, and letting the struct branch below catch it would bind the
-	// header's exported fields from form keys instead of the uploaded file.
-	if isFileHeaderType(t) {
-		headers, _ := src.filesGet(name)
-		return bindFileHeaders(t, headers)
-	}
-
-	if t.Kind() == reflect.Pointer {
-		if depth >= maxTypePointerDepth {
-			return reflect.Value{}, fmt.Errorf("recursive pointer type: %s", t)
-		}
-		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct &&
-			isRecursiveStruct(terminal) {
-			if state.contains(terminal) {
-				return reflect.Zero(t), nil
-			}
-			hasLeaf, err := hasStructLeafSource(terminal, src, state)
-			if err != nil {
-				return reflect.Value{}, err
-			}
-			if !hasLeaf {
-				return reflect.Zero(t), nil
-			}
-		}
-		// A missing non-struct pointer stays nil; a pointer chain leading to a
-		// non-recursive struct is allocated so its fields can be bound individually.
-		if _, ok := src.pathGet(name); !ok {
-			if _, ok = src.formGet(name); !ok && !selfDescribing(t) {
-				return reflect.Zero(t), nil
-			}
-		}
-		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct {
-			if err := state.allocate(); err != nil {
-				return reflect.Value{}, err
-			}
-		}
-		value, err := bindFormParameterDepth(t.Elem(), name, src, depth+1, state)
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		return wrapPointer(t, value), nil
-	}
-
-	if t.Kind() == reflect.Struct {
-		return bindStructFieldsState(t, structFieldsOf(t), src, state)
-	}
-
-	values, _ := src.formGet(name)
-	switch t.Kind() {
-	case reflect.Array, reflect.Slice:
-		// A byte slice in a form field is the raw bytes of its first string.
-		// Construct it element by element: []byte is not convertible to a slice
-		// whose byte element is a named type, even when their kinds are identical.
-		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
-			if len(values) == 0 {
-				return reflect.Zero(t), nil
-			}
-			data := values[0]
-			result := reflect.MakeSlice(t, len(data), len(data))
-			for i := range len(data) {
-				result.Index(i).SetUint(uint64(data[i]))
-			}
-			return result, nil
-		}
-		var result reflect.Value
-		if t.Kind() == reflect.Array {
-			if len(values) == 0 {
-				return reflect.Zero(t), nil
-			}
-			if len(values) != t.Len() {
-				return reflect.Value{}, fmt.Errorf("array requires %d values, got %d", t.Len(), len(values))
-			}
-			result = reflect.New(t).Elem()
-		} else {
-			if len(values) == 0 {
-				return reflect.Zero(t), nil
-			}
-			result = reflect.New(t).Elem()
-			result.Set(reflect.MakeSlice(t, len(values), len(values)))
-		}
-		for i, text := range values {
-			elem, err := bindTextValue(t.Elem(), []string{text})
-			if err != nil {
-				return reflect.Value{}, fmt.Errorf("%s index %d: %w", t.Kind(), i, err)
-			}
-			result.Index(i).Set(elem)
-		}
-		return result, nil
-
-	default:
-		return bindTextValue(t, values)
-	}
-}
-
 // bindFormParameterInto writes a bound value directly into an existing destination.
+// Pointer chains are depth-bounded, and recursive struct pointers are allocated
+// only when a reachable leaf field has request data. Missing non-recursive struct
+// pointers retain their zero-value allocation semantics.
 func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, depth int,
 	state *formBindState) error {
 	t := dst.Type()
@@ -333,7 +246,9 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 			}
 			data := values[0]
 			slice := reflect.MakeSlice(t, len(data), len(data))
-			copy(slice.Bytes(), data)
+			for i := range len(data) {
+				slice.Index(i).SetUint(uint64(data[i]))
+			}
 			dst.Set(slice)
 			return nil
 		}
@@ -362,6 +277,7 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 // list, so the request path skips reflection-based field introspection entirely.
 func bindStructFields(t reflect.Type, fields []structField,
 	src *nameSources) (reflect.Value, error) {
+	// state tracks recursion and allocation limits for this binding operation.
 	var state formBindState
 	return bindStructFieldsState(t, fields, src, &state)
 }
@@ -497,7 +413,8 @@ func setTextValue(dst reflect.Value, values []string) error {
 	return setTextValueDepth(dst, values, 0)
 }
 
-// setTextValueDepth avoids allocating a temporary reflect.Value for every struct field.
+// setTextValueDepth uses the supplied destination directly, avoiding a temporary
+// reflection value for every struct field.
 func setTextValueDepth(dst reflect.Value, values []string, depth int) error {
 	if dst.Kind() == reflect.Pointer {
 		if depth >= maxTypePointerDepth {

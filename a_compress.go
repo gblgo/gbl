@@ -48,7 +48,7 @@ const (
 )
 
 // Compress returns a middleware that gzip-compresses the response body when
-// beneficial. It checks three conditions before compressing:
+// beneficial. It checks four conditions before compressing:
 //
 //  1. The client sent Accept-Encoding: gzip (a q=0 refusal is honored)
 //  2. The response Content-Type is compressible (text, JSON, XML, etc.)
@@ -112,9 +112,8 @@ func Compress(level int) HandlerFunc {
 			return
 		}
 
-		// Header.Values preserves repeated field lines; joining them keeps the
-		// second and later lines in the same negotiation as the first.
-		if !acceptsGzipValues(c.HeaderValues(acceptEncoding)) {
+		// Read repeated field lines directly because negotiation never mutates them.
+		if !acceptsGzipValues(c.request.Header.Values(acceptEncoding)) {
 			return
 		}
 
@@ -210,10 +209,15 @@ func ensureVaryAcceptEncoding(header http.Header) {
 
 // gzipAcceptance accumulates encoding decisions across repeated header lines.
 type gzipAcceptance struct {
-	explicit        bool
-	allowed         bool
-	refused         bool
-	wildcard        bool
+	// explicit records whether a gzip or x-gzip entry was present.
+	explicit bool
+	// allowed records an explicit gzip entry with a valid positive weight.
+	allowed bool
+	// refused records an explicit gzip entry with a zero or malformed weight.
+	refused bool
+	// wildcard records a wildcard entry with a valid positive weight.
+	wildcard bool
+	// wildcardRefused records a wildcard entry with a zero or malformed weight.
 	wildcardRefused bool
 }
 
@@ -296,6 +300,7 @@ func parseEncodingQuality(params string) (float64, bool) {
 	return weight, true
 }
 
+// validEncodingQValue accepts only zero or one with at most three fractional digits.
 func validEncodingQValue(value string) bool {
 	if value == empty || (value[0] != '0' && value[0] != '1') {
 		return false
@@ -330,8 +335,8 @@ func isCompressible(contentType string) bool {
 		return false
 	}
 
-	// Extract the MIME type without parameters (e.g., "application/json;
-	// charset=utf-8" becomes "application/json")
+	// Extract the MIME type without parameters; for example, application/json;
+	// charset=utf-8 becomes application/json.
 	mimeType, _, _ := strings.Cut(contentType, ";")
 	mime := strings.ToLower(strings.TrimSpace(mimeType))
 

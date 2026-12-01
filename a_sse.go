@@ -163,13 +163,20 @@ func (s *sseWriter) Send(v any) error {
 		frameSSEDataUnchecked(buf, data)
 		return s.writeFrame(buf.Bytes())
 	}
-	if err := serializeSSEValue(buf, v); err != nil {
+	buf.Write(sseDataPrefix)
+	mediaType, err := serializeSSEValue(buf, v)
+	if err != nil {
 		if errors.Is(err, errSSESerializationPanic) {
 			return s.fail(err)
 		}
 		return err
 	}
-	return s.writeData(buf.Bytes())
+	if mediaType == applicationJsonCharset {
+		buf.Write(sseNewline)
+		buf.Write(sseNewline)
+		return s.writeFrame(buf.Bytes())
+	}
+	return s.writeData(buf.Bytes()[len(sseDataPrefix):])
 }
 
 // sseDirectFrame returns a read-only payload for the single-line text fast path.
@@ -189,7 +196,7 @@ func sseDirectFrame(value any) ([]byte, bool) {
 
 // serializeSSEValue contains panics, including panic(nil), from user Error and
 // MarshalJSON methods so concurrent Send calls cannot escape and terminate the process.
-func serializeSSEValue(buf *bytes.Buffer, value any) (err error) {
+func serializeSSEValue(buf *bytes.Buffer, value any) (mediaType string, err error) {
 	panicked := true
 	defer func() {
 		if panicked {
@@ -197,9 +204,9 @@ func serializeSSEValue(buf *bytes.Buffer, value any) (err error) {
 			err = errSSESerializationPanic
 		}
 	}()
-	_, err = convertToBuffer(buf, reflect.ValueOf(value))
+	mediaType, err = convertToBuffer(buf, reflect.ValueOf(value))
 	panicked = false
-	return err
+	return mediaType, err
 }
 
 // beginSend registers one in-flight business write unless closing has started.
@@ -346,6 +353,7 @@ func (s *sseWriter) writeFrame(frame []byte) error {
 	return nil
 }
 
+// newSSEWriterPanicError describes a recovered writer panic without formatting arbitrary values.
 func newSSEWriterPanicError(value any) error {
 	if text, ok := value.(string); ok {
 		return fmt.Errorf("SSE writer panic: %s", text)

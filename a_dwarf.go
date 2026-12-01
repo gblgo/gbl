@@ -26,10 +26,10 @@ type dwarfParamNames struct {
 	ambiguous bool
 }
 
-// buildDWARFIndex recovers parameter names from the running binary's DWARF
+// buildDWARFIndex recovers parameter names from DWARF in the running binary
 // debug information, keyed by the source position the runtime reports for each
-// function ("<file>:<line>"). It is the compatibility entry point for callers
-// that need a complete index; route generation uses buildDWARFIndexFor below so
+// function as file:line. It is the compatibility entry point for callers that
+// need a complete index; route generation uses buildDWARFIndexFor below so
 // unrelated functions are never retained in memory.
 //
 // This is the production half of name binding. The Go compiler discards parameter
@@ -43,14 +43,13 @@ type dwarfParamNames struct {
 // Go 1.27.
 //
 // It returns nil when the binary has no readable DWARF. This happens most
-// commonly when the binary was built with `-ldflags "-w"` or `"-s"`, which strip
-// debug information. The caller treats nil as "no names recoverable" and fails
-// startup for a handler that binds by name, pointing the user at struct binding
-// instead.
+// commonly when linker flags -w or -s strip debug information. The caller treats
+// nil as an unrecoverable name set and fails startup for a handler that binds by
+// name, pointing the user at struct binding instead.
 //
 // Only input parameters are retained. Go marks result pseudo-parameters with
-// AttrVarParam (and usually names them "~r0"); unnamed or blank inputs use
-// synthetic "~pN" names or no name at all. Those inputs become empty slots rather
+// AttrVarParam and usually names them ~r0; unnamed or blank inputs use synthetic
+// ~pN names or no name at all. Those inputs become empty slots rather
 // than being dropped, so later names never shift left. The caller verifies that
 // the resulting input count exactly matches the reflected handler signature.
 // osExecutable and selfDWARFLoader isolate the system lookups so tests can
@@ -62,10 +61,10 @@ var (
 	selfDWARFLoader = openSelfDWARF
 )
 
-// buildDWARFIndexFor indexes only targets when non-nil. It skips compilation
-// units without a target file, retains subprogram metadata in matching units so
-// AbstractOrigin references can be resolved, and emits only target positions.
-// A nil target set requests the compatibility full index.
+// buildDWARFIndexFor emits only target positions when targets is non-nil. Its
+// first pass scans every compilation unit to find targets and build the cross-unit
+// AbstractOrigin graph; only subprograms needed by that graph retain parameter
+// metadata for the second pass. A nil target set requests the full index.
 func buildDWARFIndexFor(targets map[string]struct{}) map[string]dwarfParamNames {
 	exe, err := osExecutable()
 	if err != nil {
@@ -78,14 +77,19 @@ func buildDWARFIndexFor(targets map[string]struct{}) map[string]dwarfParamNames 
 	return buildDWARFIndexFromData(data, targets)
 }
 
-// dwarfSubprogramInfo retains one subprogram's declaration context and direct
-// input names until forward AbstractOrigin references can be resolved.
+// dwarfSubprogramInfo retains the declaration context and direct input names of
+// one subprogram until forward AbstractOrigin references can be resolved.
 type dwarfSubprogramInfo struct {
+	// entry identifies the subprogram and its declaration attributes.
 	entry *dwarf.Entry
+	// files is the compilation-unit file table used by declaration attributes.
 	files []*dwarf.LineFile
+	// names stores direct input parameter slots in declaration order.
 	names []string
 }
 
+// dwarfSubprogramOrigin returns the abstract-origin offset from supported DWARF
+// attribute representations.
 func dwarfSubprogramOrigin(entry *dwarf.Entry) (dwarf.Offset, bool) {
 	for _, field := range entry.Field {
 		if field.Attr == dwarf.AttrAbstractOrigin {
@@ -105,6 +109,7 @@ func dwarfSubprogramOrigin(entry *dwarf.Entry) (dwarf.Offset, bool) {
 	return 0, false
 }
 
+// dwarfSubprogramDeclKey resolves a declaration file and line through the unit file table.
 func dwarfSubprogramDeclKey(entry *dwarf.Entry, files []*dwarf.LineFile) (string, bool) {
 	var declFile, declLine int64
 	hasDeclFile := false
@@ -128,6 +133,7 @@ func dwarfSubprogramDeclKey(entry *dwarf.Entry, files []*dwarf.LineFile) (string
 	return files[declFile].Name + colon + strconv.FormatInt(declLine, 10), true
 }
 
+// dwarfSubprogramKey follows a bounded origin chain until it finds a declaration position.
 func dwarfSubprogramKey(info *dwarfSubprogramInfo,
 	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) (string, bool) {
 	for range 16 {
@@ -146,6 +152,7 @@ func dwarfSubprogramKey(info *dwarfSubprogramInfo,
 	return empty, false
 }
 
+// dwarfSubprogramNames follows a bounded origin chain to the direct input names.
 func dwarfSubprogramNames(info *dwarfSubprogramInfo,
 	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) []string {
 	for range 16 {
@@ -163,7 +170,7 @@ func dwarfSubprogramNames(info *dwarfSubprogramInfo,
 
 // buildDWARFIndexFromData parses an already loaded DWARF data set. Keeping the
 // container-specific executable lookup separate lets callers and tests supply
-// debug data directly without depending on the running test binary's build flags.
+// debug data directly without depending on build flags of the running test binary.
 func buildDWARFIndexFromData(data *dwarf.Data,
 	targets map[string]struct{}) map[string]dwarfParamNames {
 	if data == nil {
@@ -229,7 +236,9 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 
 // scanDWARFTargetOrigins records target subprogram offsets and the abstract-origin
 // graph without retaining unrelated parameter names.
-func scanDWARFTargetOrigins(data *dwarf.Data, targetFiles map[string]struct{}) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset) {
+func scanDWARFTargetOrigins(
+	data *dwarf.Data, targetFiles map[string]struct{},
+) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset) {
 	needed := make(map[dwarf.Offset]struct{})
 	origins := make(map[dwarf.Offset]dwarf.Offset)
 	reader := data.Reader()
@@ -274,7 +283,9 @@ func scanDWARFTargetOrigins(data *dwarf.Data, targetFiles map[string]struct{}) (
 
 // collectDWARFSubprogramInfos retains direct input names only for needed offsets.
 // A nil needed set collects the complete index.
-func collectDWARFSubprogramInfos(data *dwarf.Data, needed map[dwarf.Offset]struct{}) []*dwarfSubprogramInfo {
+func collectDWARFSubprogramInfos(
+	data *dwarf.Data, needed map[dwarf.Offset]struct{},
+) []*dwarfSubprogramInfo {
 	reader := data.Reader()
 	var files []*dwarf.LineFile
 	var infos []*dwarfSubprogramInfo
@@ -342,7 +353,9 @@ func collectDWARFSubprogramInfos(data *dwarf.Data, needed map[dwarf.Offset]struc
 // elf.File and macho.File all expose exactly these two methods. Wrapping their
 // openers in it lets openSelfDWARF try each format in one loop.
 type dwarfFile interface {
+	// DWARF loads debug information from the open container.
 	DWARF() (*dwarf.Data, error)
+	// Close releases the open container and its owned resources.
 	Close() error
 }
 
@@ -353,19 +366,24 @@ type dwarfOpener func(string) (dwarfFile, error)
 // fatMachOFile keeps the universal container alive while its selected slice is
 // read; the slice itself does not own the underlying file descriptor.
 type fatMachOFile struct {
+	// File is the selected architecture slice.
 	*macho.File
+	// fat owns the universal container that keeps the selected slice alive.
 	fat *macho.FatFile
 }
 
+// Close releases both the selected slice and its universal container.
 func (f *fatMachOFile) Close() error {
 	_ = f.File.Close()
 	return f.fat.Close()
 }
 
+// openMachO opens a Mach-O executable using the current process architecture.
 func openMachO(path string) (dwarfFile, error) {
 	return openMachOForArch(path, runtime.GOARCH)
 }
 
+// openMachOForArch opens a thin executable or selects the requested universal slice.
 func openMachOForArch(path, arch string) (dwarfFile, error) {
 	thin, thinErr := macho.Open(path)
 	if thinErr == nil {
@@ -403,6 +421,7 @@ func selectMachOArchIndex(arches []macho.FatArch, cpu macho.Cpu) (int, bool) {
 	return 0, false
 }
 
+// machoCPUForArch maps a Go architecture to the corresponding Mach-O CPU identifier.
 func machoCPUForArch(arch string) (macho.Cpu, bool) {
 	switch arch {
 	case "amd64":

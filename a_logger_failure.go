@@ -16,19 +16,24 @@ import (
 	"time"
 )
 
+// loggerFailureFileName names the diagnostic file written beside the executable.
 const loggerFailureFileName = "gbl-logger-errors.log"
 
 // loggerFailure retains only the failed stage and recovered panic. Diagnostic
 // formatting must not execute methods on the recovered value.
 type loggerFailure struct {
+	// stage identifies the custom Logger method that panicked.
 	stage string
+	// value is the recovered panic retained for restricted scalar formatting.
 	value any
 }
 
+// newLoggerFailure captures the failed stage and recovered value.
 func newLoggerFailure(stage string, value any) *loggerFailure {
 	return &loggerFailure{stage: stage, value: value}
 }
 
+// Error renders the restricted diagnostic without invoking arbitrary value methods.
 func (e *loggerFailure) Error() string {
 	var b strings.Builder
 	b.WriteString("gbl logger ")
@@ -37,11 +42,16 @@ func (e *loggerFailure) Error() string {
 }
 
 var (
-	loggerFailureMu        sync.Mutex
-	loggerFailureStateMu   sync.Mutex
+	// loggerFailureMu serializes diagnostic file and fallback stderr writes.
+	loggerFailureMu sync.Mutex
+	// loggerFailureStateMu guards the shared reporting state and completion channel.
+	loggerFailureStateMu sync.Mutex
+	// loggerFailureReporting records whether another goroutine is writing a diagnostic.
 	loggerFailureReporting bool
-	loggerFailureDone      chan struct{}
-	loggerFailureOpenFile  = func(path string) (io.WriteCloser, error) {
+	// loggerFailureDone is closed after the active diagnostic has been written.
+	loggerFailureDone chan struct{}
+	// loggerFailureOpenFile isolates diagnostic file creation for failure-injection tests.
+	loggerFailureOpenFile = func(path string) (io.WriteCloser, error) {
 		return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	}
 	// loggerFatal is the non-returning custom Logger failure path. Tests replace
@@ -49,6 +59,7 @@ var (
 	loggerFatal = os.Exit
 )
 
+// writeLoggerFailureSummary appends the stage and safely formatted panic summary.
 func writeLoggerFailureSummary(b *strings.Builder, failure *loggerFailure) {
 	b.WriteString("stage=")
 	b.WriteString(failure.stage)
@@ -64,6 +75,7 @@ func writeLoggerFailureSummary(b *strings.Builder, failure *loggerFailure) {
 	}
 }
 
+// safeLoggerPanicValue formats supported scalars without invoking application-defined methods.
 func safeLoggerPanicValue(value any) (string, bool) {
 	switch v := value.(type) {
 	case string:
@@ -103,6 +115,7 @@ func safeLoggerPanicValue(value any) (string, bool) {
 	}
 }
 
+// reportLoggerFailure writes one timestamped diagnostic and falls back to stderr on file failure.
 func reportLoggerFailure(failure *loggerFailure) {
 	var b strings.Builder
 	b.WriteString(time.Now().UTC().Format(time.RFC3339Nano))
@@ -119,6 +132,7 @@ func reportLoggerFailure(failure *loggerFailure) {
 	}
 }
 
+// writeLoggerFailureFile appends one diagnostic beside the running executable.
 func writeLoggerFailureFile(message string) error {
 	executable, err := osExecutable()
 	if err != nil {

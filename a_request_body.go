@@ -20,14 +20,15 @@ import (
 type ByteSize int
 
 var (
-	// surfaced when an incoming body exceeds the configured cap
+	// requestBodyTooLargeError is surfaced when an incoming body exceeds the
+	// configured cap.
 	requestBodyTooLargeError = errors.New("request body too large")
-	// live total request body cap, read per request
+	// maxBodySize is the live total request body cap, read per request.
 	maxBodySize atomic.Int64
-	// live multipart file-content memory threshold, read per request and capped by
-	// the per-file upload limit before parsing
+	// maxFileMemory is the live multipart file-content memory threshold, read per
+	// request and capped by the per-file upload limit before parsing.
 	maxFileMemory atomic.Int64
-	// live per-file upload cap, read per file
+	// maxUploadFileSize is the live per-file upload cap, read per file.
 	maxUploadFileSize atomic.Int64
 )
 
@@ -37,18 +38,19 @@ var (
 // is matched case-insensitively after trimming parameters; forms arrive under
 // the W3C spelling.
 const (
-	// Maximum total request body size: 5 MiB.
+	// defaultMaxBodySize is the maximum total request body size: 5 MiB.
 	defaultMaxBodySize = 5 << 20
-	// Multipart in-memory threshold, not total upload limit.
+	// defaultMaxFileMemory is the multipart in-memory threshold, not the total
+	// upload limit.
 	defaultMaxFileMemory = 2 << 20
-	// Hard cap on each individual uploaded file: 1 MiB.
+	// defaultMaxUploadFileSize is the hard cap on each uploaded file: 1 MiB.
 	defaultMaxUploadFileSize = 1 << 20
-	// largest request body buffer retained by the pool
+	// maxPooledBodyCapacity is the largest request body buffer retained by the pool.
 	maxPooledBodyCapacity = 1 << 20
 
-	// body type carrying form fields plus uploaded files
+	// multipartFormData is the body type carrying form fields plus uploaded files.
 	multipartFormData = "multipart/form-data"
-	// body type carrying plain HTML form submissions
+	// xWwwFormUrlencoded is the body type carrying plain HTML form submissions.
 	xWwwFormUrlencoded = "application/x-www-form-urlencoded"
 )
 
@@ -73,6 +75,7 @@ var recordedBodyPool = sync.Pool{
 	New: func() any { return new(recordedRequestBody) },
 }
 
+// acquireRecordedRequestBody resets a pooled recorder around body.
 func acquireRecordedRequestBody(body io.ReadCloser) *recordedRequestBody {
 	recorded := recordedBodyPool.Get().(*recordedRequestBody)
 	recorded.ReadCloser = body
@@ -81,6 +84,8 @@ func acquireRecordedRequestBody(body io.ReadCloser) *recordedRequestBody {
 	return recorded
 }
 
+// releaseRecordedRequestBody clears request references and returns a bounded
+// recorder to the pool.
 func releaseRecordedRequestBody(recorded *recordedRequestBody) {
 	if recorded == nil {
 		return
@@ -105,14 +110,13 @@ func releaseBodyBuffer(buf *bytes.Buffer) {
 	bodyBufferPool.Put(buf)
 }
 
-// SetMaxBodySize sets the hard limit on the total request body size, applied
-// to every body method (POST, PUT, PATCH), multipart uploads included. Known
-// oversized bodies are rejected with 413 before the handler. Unknown-length
-// bodies are bounded while they are read: parameter parsing returns 413, while
-// a raw handler observes http.MaxBytesError itself. It may be called only once.
-// Panics on a non-positive size, a second call, and once Run is claimed: the
-// limits are assembling input like everything else the frozen request pipeline
-// reads.
+// SetMaxBodySize sets the hard limit on total request body size for every body
+// method (POST, PUT, PATCH), including multipart uploads. Known oversized bodies
+// are rejected with 413 before the handler. Unknown-length bodies are bounded
+// while they are read: parameter parsing returns 413, while a raw handler
+// observes http.MaxBytesError itself. It may be called only once. It panics on a
+// non-positive size, a second call, or after Run is claimed because the limit is
+// assembly input for the frozen request pipeline.
 func SetMaxBodySize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxBodySize")
 	if !defaultEngine.maxBodySizeSet.CompareAndSwap(false, true) {
@@ -194,11 +198,15 @@ func (b *replayRequestBody) Close() error {
 // underlying reader remains the bounded stream, so replay cannot exceed the
 // original request limit and partial reads preserve streaming semantics.
 type recordedRequestBody struct {
+	// ReadCloser is the original bounded request stream.
 	io.ReadCloser
+	// prefix retains bytes read before terminal parameter parsing.
 	prefix bytes.Buffer
-	err    error
+	// err is the terminal stream error replayed after the prefix.
+	err error
 }
 
+// Read records bytes returned by the bounded stream and retains its terminal error.
 func (b *recordedRequestBody) Read(p []byte) (int, error) {
 	if b.err != nil {
 		return 0, b.err
@@ -213,14 +221,21 @@ func (b *recordedRequestBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// recordedBodyReplay returns a recorded prefix before continuing the bounded stream.
 type recordedBodyReplay struct {
-	prefix    []byte
-	offset    int
+	// prefix is the recorded byte sequence returned before the remaining stream.
+	prefix []byte
+	// offset is the next unread position in prefix.
+	offset int
+	// remaining continues the bounded stream when no terminal error was recorded.
 	remaining io.Reader
-	err       error
-	closer    io.Closer
+	// err is returned after the prefix when recording ended with an error.
+	err error
+	// closer owns the original request body lifecycle.
+	closer io.Closer
 }
 
+// Read returns recorded bytes before the terminal error or remaining stream.
 func (b *recordedBodyReplay) Read(p []byte) (int, error) {
 	if b.offset < len(b.prefix) {
 		n := copy(p, b.prefix[b.offset:])
@@ -233,6 +248,7 @@ func (b *recordedBodyReplay) Read(p []byte) (int, error) {
 	return b.remaining.Read(p)
 }
 
+// Close closes the original request body when a closer is present.
 func (b *recordedBodyReplay) Close() error {
 	if b.closer == nil {
 		return nil
@@ -240,6 +256,7 @@ func (b *recordedBodyReplay) Close() error {
 	return b.closer.Close()
 }
 
+// replay returns the original stream when empty or a reader that starts with the recorded prefix.
 func (b *recordedRequestBody) replay() io.ReadCloser {
 	if b.prefix.Len() == 0 && b.err == nil {
 		return b.ReadCloser
@@ -260,6 +277,7 @@ func (b *recordedRequestBody) replay() io.ReadCloser {
 // The wrapper makes boundary preparation idempotent while still allowing a
 // middleware-replaced body to be limited again during parameter parsing.
 type preparedRequestBody struct {
+	// ReadCloser is the bounded request stream.
 	io.ReadCloser
 	// recorded is installed only when Context.Body is read before parsing.
 	recorded *recordedRequestBody
@@ -295,6 +313,7 @@ func prepareRequestBody(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// requestBodyLimit returns the live body cap or its default after invalid stored state.
 func requestBodyLimit() int64 {
 	limit := maxBodySize.Load()
 	if limit <= 0 {
@@ -303,6 +322,7 @@ func requestBodyLimit() int64 {
 	return limit
 }
 
+// wrapRequestBody installs one idempotent MaxBytesReader wrapper around a nonempty body.
 func wrapRequestBody(w http.ResponseWriter, r *http.Request, limit int64) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return

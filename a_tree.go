@@ -13,8 +13,10 @@ import (
 )
 
 var (
+	// errRequestPathTooManySegments rejects a request beyond the router depth limit.
 	errRequestPathTooManySegments = errors.New("request path has too many segments")
-	errRequestPathEncodedSlash    = errors.New("request path contains an encoded slash")
+	// errRequestPathEncodedSlash rejects ambiguous escaped path separators.
+	errRequestPathEncodedSlash = errors.New("request path contains an encoded slash")
 )
 
 // routeNode is one segment in a method routing tree. A path is matched by
@@ -45,7 +47,9 @@ type pathParam struct {
 
 // pathValueSource keeps dynamic values in segment order without building a map.
 type pathValueSource struct {
+	// params stores immutable route parameter metadata in segment order.
 	params []pathParam
+	// values stores matched request segments in the same order as params.
 	values []string
 }
 
@@ -57,6 +61,7 @@ var pathValuePool = sync.Pool{
 // maxPooledPathValues bounds retained dynamic-parameter storage.
 const maxPooledPathValues = 64
 
+// acquirePathSource obtains cleared value storage sized for the route parameters.
 func acquirePathSource(params []pathParam) *pathValueSource {
 	source := pathValuePool.Get().(*pathValueSource)
 	if cap(source.values) < len(params) {
@@ -69,6 +74,7 @@ func acquirePathSource(params []pathParam) *pathValueSource {
 	return source
 }
 
+// releasePathSource clears request references and pools bounded path storage.
 func releasePathSource(source *pathValueSource) {
 	if source == nil {
 		return
@@ -238,16 +244,17 @@ func normalizePathBytes(dst []byte, segments []string) []byte {
 }
 
 // normalizeRequestPath gives routing and middleware the same path view while
-// preserving RequestURI as the original request target for logging.
-func normalizeRequestPath(r *http.Request) error {
+// preserving RequestURI as the original request target for logging. The boolean
+// reports whether the input was already normalized.
+func normalizeRequestPath(r *http.Request) (bool, error) {
 	if hasEncodedPathSlash(r.URL.RawPath) {
-		return errRequestPathEncodedSlash
+		return false, errRequestPathEncodedSlash
 	}
 	if len(r.URL.Path) > maxRoutePathSegments*2 && pathExceedsSegmentLimit(r.URL.Path) {
-		return errRequestPathTooManySegments
+		return false, errRequestPathTooManySegments
 	}
 	if r.URL.Path == slash || isNormalized(r.URL.Path) {
-		return nil
+		return true, nil
 	}
 
 	bufPool := segmentPool.Get().(*[]string)
@@ -262,9 +269,10 @@ func normalizeRequestPath(r *http.Request) error {
 	releaseSegments(bufPool, segments)
 	r.URL.Path = path
 	r.URL.RawPath = empty
-	return nil
+	return false, nil
 }
 
+// pathExceedsSegmentLimit counts nonempty segments without allocating a slice.
 func pathExceedsSegmentLimit(path string) bool {
 	segments := 0
 	for i := 0; i < len(path); {
@@ -283,6 +291,7 @@ func pathExceedsSegmentLimit(path string) bool {
 	return false
 }
 
+// hasEncodedPathSlash reports whether RawPath contains an escaped forward slash.
 func hasEncodedPathSlash(rawPath string) bool {
 	for i := 0; i+2 < len(rawPath); i++ {
 		if rawPath[i] == '%' && rawPath[i+1] == '2' &&
@@ -302,7 +311,7 @@ func releasePathBytes(bufPool *[]byte, buffer []byte) {
 	pathBufPool.Put(bufPool)
 }
 
-// splitPathIntoLimited stops before allocating a segment beyond the router's
+// splitPathIntoLimited stops before allocating a segment beyond the router
 // maximum depth. The boolean reports whether the whole path fit.
 func splitPathIntoLimited(dst []string, path string) ([]string, bool) {
 	for {
@@ -324,7 +333,10 @@ func splitPathIntoLimited(dst []string, path string) ([]string, bool) {
 // matchRequestNode preserves the exact-static fast path while ensuring every
 // path that reaches middleware has already been normalized. HEAD first matches
 // its own static and dynamic routes; only a complete HEAD miss falls back to GET.
-func (e *engine) matchRequestNode(method httpMethod, r *http.Request) (*routeHandler, *pathValueSource, error) {
+func (e *engine) matchRequestNode(
+	method httpMethod,
+	r *http.Request,
+) (*routeHandler, *pathValueSource, error) {
 	if hasEncodedPathSlash(r.URL.RawPath) {
 		return nil, nil, errRequestPathEncodedSlash
 	}
@@ -332,12 +344,23 @@ func (e *engine) matchRequestNode(method httpMethod, r *http.Request) (*routeHan
 	if handler, ok := e.staticRoutes[method][path]; ok {
 		return handler, nil, nil
 	}
-	if err := normalizeRequestPath(r); err != nil {
+	wasNormalized, err := normalizeRequestPath(r)
+	if err != nil {
 		return nil, nil, err
 	}
-	handler := e.matchNode(method, r.URL.Path)
+	path = r.URL.Path
+	if !wasNormalized {
+		if handler, ok := e.staticRoutes[method][path]; ok {
+			return handler, nil, nil
+		}
+	}
+	handler := e.matchRouteTree(method, path)
 	if handler == nil && method == methodHead {
-		handler = e.matchNode(methodGet, r.URL.Path)
+		if fallback, ok := e.staticRoutes[methodGet][path]; ok {
+			handler = fallback
+		} else {
+			handler = e.matchRouteTree(methodGet, path)
+		}
 	}
 	if handler == nil || len(handler.pathParams) == 0 {
 		return handler, nil, nil
@@ -379,6 +402,11 @@ func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
 	}
 
 	// Slow path: fall back to the segment trie for dynamic routes.
+	return e.matchRouteTree(method, path)
+}
+
+// matchRouteTree searches a path whose static-map lookup has already missed.
+func (e *engine) matchRouteTree(method httpMethod, path string) *routeHandler {
 	root := e.roots[method]
 	if root == nil {
 		return nil
@@ -399,8 +427,8 @@ func isNormalized(path string) bool {
 // allowFor lists the methods that can actually reach path.
 //
 // Every supported method owns a separate tree, so a miss only proves the path is
-// unreachable for that one verb. Probing the rest tells "no such path" apart
-// from "path exists, wrong verb", which is what the 405 Allow header needs.
+// unreachable for that one verb. Probing the rest tells an unknown path apart
+// from a path with the wrong verb, which is what the 405 Allow header needs.
 // This runs on the 404/405 path only, so the extra tree walks are affordable.
 func (e *engine) allowFor(path string) []string {
 	reachable := make([]bool, methodCount)
@@ -483,7 +511,7 @@ func nextPathSegment(path string, offset int) (string, int, bool) {
 	return path[offset:end], end + 1, true
 }
 
-// fillPathValues copies dynamic segments into the handler's compiled parameter order.
+// fillPathValues copies dynamic segments into the compiled handler parameter order.
 func fillPathValues(params []pathParam, path string, values []string) {
 	paramIndex, segmentIndex, offset := 0, 0, 0
 	for paramIndex < len(params) {

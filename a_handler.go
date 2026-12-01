@@ -182,8 +182,8 @@ func cleanupMultipart(r *http.Request) {
 	}
 }
 
-// abortUnmatched answers a request that matched no route, telling "no such
-// path" apart from "path exists, wrong verb".
+// abortUnmatched answers a request that matched no route, distinguishing an
+// unknown path from a known path with an unsupported method.
 func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, path string) {
 	allowed := e.allowFor(path)
 	if len(allowed) == 0 {

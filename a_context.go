@@ -72,9 +72,12 @@ type Context struct {
 	// mutable *http.Request; handlers use the focused accessors below.
 	request *http.Request
 	// query caches the complete URL query for repeated Query/QueryValues calls.
-	query       url.Values
+	query url.Values
+	// queryForm owns the pooled storage backing query.
+	queryForm *pooledForm
+	// queryLoaded records whether query parsing was attempted, including an empty result.
 	queryLoaded bool
-	// cursor into handlers; abortIndex means "stopped"
+	// index is the cursor into handlers; abortIndex marks the chain stopped.
 	index int
 	// pathValues holds matched dynamic segments in compiled parameter order.
 	pathValues *pathValueSource
@@ -108,6 +111,9 @@ type Context struct {
 // maxPooledContextKeys bounds retained map capacity after unusually large requests.
 const maxPooledContextKeys = 64
 
+// maxPooledWriterViews bounds the writer-view slice retained by a pooled Context.
+const maxPooledWriterViews = 8
+
 // contextPool recycles Context objects across requests.
 var contextPool = sync.Pool{
 	New: func() any { return &Context{} },
@@ -121,12 +127,12 @@ func (c *Context) clearReferences() {
 	c.ret = reflect.Value{}
 	c.src = nameSources{}
 	c.writer = nil
-	c.writerViews = nil
 	c.contentType = empty
 	c.result = nil
 	c.logger = nil
 	c.request = nil
 	c.query = nil
+	c.queryForm = nil
 	c.queryLoaded = false
 	c.index = 0
 	c.pathValues = nil
@@ -188,14 +194,24 @@ func (c *Context) recycle() {
 	if c.form != nil {
 		releasePooledForm(c.form)
 	}
+	if c.queryForm != nil {
+		releasePooledForm(c.queryForm)
+	}
 	for _, view := range c.writerViews {
 		releasePublicResponseWriter(view)
+	}
+	clear(c.writerViews)
+	if cap(c.writerViews) > maxPooledWriterViews {
+		c.writerViews = nil
+	} else {
+		c.writerViews = c.writerViews[:0]
 	}
 	if c.bodyRecorder != nil {
 		// net/http closes Request.Body after the chain unwinds, so detach the
 		// recorder before its storage can be reused by another request.
 		if c.request != nil {
-			if prepared, ok := c.request.Body.(*preparedRequestBody); ok && prepared.recorded == c.bodyRecorder {
+			if prepared, ok := c.request.Body.(*preparedRequestBody); ok &&
+				prepared.recorded == c.bodyRecorder {
 				prepared.ReadCloser = c.bodyRecorder.ReadCloser
 				prepared.recorded = nil
 			}
@@ -216,12 +232,15 @@ func (c *Context) Next() {
 	}
 }
 
+// stopChain moves the cursor beyond every remaining middleware link.
 func (c *Context) stopChain() {
 	c.index = abortIndex
 }
 
+// chainStopped reports whether the middleware chain was aborted.
 func (c *Context) chainStopped() bool { return c.index >= abortIndex }
 
+// terminateResponse stops the chain and unwinds with a framework response abort.
 func (c *Context) terminateResponse(status int) {
 	c.stopChain()
 	panic(responseAbort{status: status})
@@ -311,10 +330,15 @@ func (c *Context) QueryValues(name string) []string {
 	return slices.Clone(c.queryValues()[name])
 }
 
+// queryValues parses the complete query once into pooled form storage and caches it.
 func (c *Context) queryValues() url.Values {
 	if !c.queryLoaded {
-		if queryWithinParameterLimit(c.request.URL.RawQuery) {
-			c.query = parseQueryValues(c.request.URL.RawQuery)
+		raw := c.request.URL.RawQuery
+		if raw != empty && queryWithinParameterLimit(raw) {
+			form := acquirePooledForm(queryMapCapacity(raw, 0))
+			form.parseAllQuery(raw)
+			c.queryForm = form
+			c.query = form.values
 		}
 		c.queryLoaded = true
 	}
@@ -480,9 +504,7 @@ func (c *Context) AbortWithStatusJSON(status int, body any) {
 	c.writer.Header().Set(contentType, applicationJsonCharset)
 	c.writer.WriteHeader(status)
 	c.writer.writeHeader()
-	if bodyAllowedForStatus(status) {
-		writeResponseBody(c.logger, c.writer, data)
-	}
+	writeResponseBody(c.logger, c.writer, data)
 	c.terminateResponse(status)
 }
 
@@ -623,6 +645,7 @@ func (c *Context) invokeHandler() {
 	}
 }
 
+// abortResponseSerialization logs the conversion error and emits the fixed 500 response.
 func abortResponseSerialization(logger Logger, err error) {
 	logger.Error("response serialization failed", "error", err)
 	abort(http.StatusInternalServerError, responseSerializationFailed)

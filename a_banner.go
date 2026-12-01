@@ -42,6 +42,7 @@ func (e *engine) printBanner(cfg *Config, addr net.Addr) {
 	e.logger.Print(e.renderBanner(cfg, addr))
 }
 
+// logStartupSuccess emits the readiness message through the engine logger.
 func (e *engine) logStartupSuccess() {
 	e.logger.Info(startupSuccessMessage)
 }
@@ -71,8 +72,8 @@ func (e *engine) renderBanner(cfg *Config, addr net.Addr) string {
 	return strings.TrimRight(bannerArt, "\n") + "\n\n" + strings.Join(lines, "\n") + "\n"
 }
 
-// readBuildInfo is a test seam for the standard library's unavailable-build-info
-// path. Production keeps the default implementation.
+// readBuildInfo is a test seam for the unavailable-build-info path in the standard
+// library. Production keeps the default implementation.
 var readBuildInfo = debug.ReadBuildInfo
 
 // bannerVersion reports the framework version embedded in the running binary.
@@ -89,7 +90,7 @@ func bannerVersion() string {
 // main module (its own examples and tests), it reads Main; when gbl is a
 // dependency of the consumer app, it reads the gbl entry in Deps. A replacement
 // supplies the version actually built: an untagged local replacement yields
-// "(devel)", while a versioned replacement reports its own tag.
+// (devel), while a versioned replacement reports its own tag.
 func frameworkVersion(info *debug.BuildInfo) string {
 	if info == nil {
 		return versionDevel

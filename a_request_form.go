@@ -41,8 +41,10 @@ func cloneFormValues(values url.Values) url.Values {
 // maxQueryParameters matches the default request query limit in net/url.
 const maxQueryParameters = 10000
 
+// errQueryParameterLimit reports a query that exceeds the shared parameter limit.
 var errQueryParameterLimit = errors.New("number of URL query parameters exceeded limit")
 
+// queryWithinParameterLimit applies the shared query limit with a short-input fast path.
 func queryWithinParameterLimit(raw string) bool {
 	if len(raw) < maxQueryParameters {
 		return true
@@ -50,6 +52,7 @@ func queryWithinParameterLimit(raw string) bool {
 	return strings.Count(raw, "&")+1 <= maxQueryParameters
 }
 
+// queryMapCapacity estimates map capacity from query separators without decoding values.
 func queryMapCapacity(raw string, base int) int {
 	if raw == empty || !queryWithinParameterLimit(raw) {
 		return base
@@ -57,15 +60,19 @@ func queryMapCapacity(raw string, base int) int {
 	return base + strings.Count(raw, "&") + 1
 }
 
-func parseQueryValues(raw string) url.Values {
-	if raw == empty || !queryWithinParameterLimit(raw) {
-		return nil
+// parseAllQuery adds every valid query pair to pooled request-scoped storage.
+func (form *pooledForm) parseAllQuery(raw string) {
+	iterator := queryIterator{raw: raw}
+	for {
+		key, value, ok := iterator.nextDecoded()
+		if !ok {
+			return
+		}
+		form.appendValue(key, value)
 	}
-	values := make(url.Values)
-	appendQueryValues(values, raw)
-	return values
 }
 
+// appendQueryValues decodes every valid query pair into dst unless the limit is exceeded.
 func appendQueryValues(dst url.Values, raw string) {
 	if !queryWithinParameterLimit(raw) {
 		return
@@ -80,6 +87,7 @@ func appendQueryValues(dst url.Values, raw string) {
 	}
 }
 
+// appendFormValues appends every source value while preserving field order.
 func appendFormValues(dst, src url.Values) {
 	for key, values := range src {
 		dst[key] = append(dst[key], values...)
@@ -112,10 +120,13 @@ func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, k
 // queryIterator shares ampersand splitting and selected-pair decoding between
 // direct query selection, pooled query parsing and query merging.
 type queryIterator struct {
-	raw    string
+	// raw is the undecoded query string.
+	raw string
+	// offset is the start of the next undecoded query pair.
 	offset int
 }
 
+// next returns the next raw ampersand-delimited query pair.
 func (it *queryIterator) next() (string, bool) {
 	if it.offset >= len(it.raw) {
 		return empty, false
@@ -197,6 +208,7 @@ const maxPooledFormBytes = 64 << 10
 
 // pooledFormValues owns one pooled field slice.
 type pooledFormValues struct {
+	// values is the reusable-ordered value slice for one field.
 	values []string
 }
 
@@ -209,14 +221,22 @@ var formValueSlicePool = sync.Pool{
 // storage. It remains valid until Context.recycle releases it after middleware and
 // handlers return. Request.Form/PostForm never alias this pooled map.
 type pooledForm struct {
-	values         url.Values
-	objects        map[string]*pooledFormValues
-	sets           []*pooledFormValues
-	body           []byte
-	bodyBuffer     bytes.Buffer
-	bodyRetained   bool // selected or native strings alias body, so release drops instead of clearing it.
-	valuesExternal bool // direct-call full views belong to Request, not the form pool.
-	large          bool
+	// values is the request-scoped binding map.
+	values url.Values
+	// objects locates pooled value slices by field name.
+	objects map[string]*pooledFormValues
+	// sets records every pooled value slice for deterministic cleanup.
+	sets []*pooledFormValues
+	// body aliases bodyBuffer while form data is being parsed.
+	body []byte
+	// bodyBuffer owns URL-encoded request data and aliased decoded strings.
+	bodyBuffer bytes.Buffer
+	// bodyRetained records aliased strings so release drops rather than clears the buffer.
+	bodyRetained bool
+	// valuesExternal records a full view owned by Request instead of the form pool.
+	valuesExternal bool
+	// large marks key counts or body storage that must not be retained by pools.
+	large bool
 }
 
 // formPool reuses ordinary form maps and field-slice bookkeeping.
@@ -308,7 +328,9 @@ func releasePooledForm(form *pooledForm) {
 		form.bodyBuffer.Reset()
 		form.body = form.body[:0]
 	}
-	if form.valuesExternal || form.large || cap(form.sets) > maxPooledFormKeys || form.bodyBuffer.Cap() > maxPooledFormBytes {
+	if form.valuesExternal || form.large ||
+		cap(form.sets) > maxPooledFormKeys ||
+		form.bodyBuffer.Cap() > maxPooledFormBytes {
 		return
 	}
 	form.sets = form.sets[:0]
@@ -361,7 +383,7 @@ func (form *pooledForm) parse(data []byte, keys requestKeySet) error {
 	return form.parseOwned(keys)
 }
 
-// parseOwned decodes selected fields from the form's own body buffer. Plain keys
+// parseOwned decodes selected fields from the body buffer owned by the form. Plain keys
 // and values alias that buffer, so bodyRetained records the ownership handoff.
 func (form *pooledForm) parseOwned(keys requestKeySet) error {
 	if len(form.body) > maxPooledFormBytes {
@@ -401,7 +423,9 @@ func (form *pooledForm) parseOwned(keys requestKeySet) error {
 // parseNativeAndSelected decodes the complete urlencoded body once for the
 // native Request.PostForm view and, when requested, the independent binding
 // selection. Strings may alias the form-owned buffer, so release drops it.
-func (form *pooledForm) parseNativeAndSelected(keys requestKeySet, selective bool) (url.Values, error) {
+func (form *pooledForm) parseNativeAndSelected(
+	keys requestKeySet, selective bool,
+) (url.Values, error) {
 	form.bodyRetained = true
 	raw := unsafe.String(unsafe.SliceData(form.body), len(form.body))
 	if !queryWithinParameterLimit(raw) {

@@ -23,12 +23,13 @@ var (
 	procGetConsoleMode = kernel32.NewProc("GetConsoleMode")
 	// applies mode bits, enabling virtual terminal processing
 	procSetConsoleMode = kernel32.NewProc("SetConsoleMode")
-	// consoleGetMode and consoleSetMode isolate the startup-only VT probe so tests
-	// can cover console responses without an interactive Windows desktop.
+	// consoleGetMode isolates the startup-only VT query so tests can cover
+	// console responses without an interactive Windows desktop.
 	consoleGetMode = func(handle syscall.Handle, mode *uint32) bool {
 		r, _, _ := procGetConsoleMode.Call(uintptr(handle), uintptr(unsafe.Pointer(mode)))
 		return r != 0
 	}
+	// consoleSetMode isolates the startup-only VT update for console tests.
 	consoleSetMode = func(handle syscall.Handle, mode uint32) bool {
 		r, _, _ := procSetConsoleMode.Call(uintptr(handle), uintptr(mode))
 		return r != 0

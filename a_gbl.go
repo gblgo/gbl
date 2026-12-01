@@ -42,11 +42,15 @@ type engine struct {
 	logger Logger
 	// true once SetLogger has claimed the single custom Logger slot
 	loggerCustom atomic.Bool
-	// single-install guards for exported Set* APIs
-	configSet            atomic.Bool
-	corsSet              atomic.Bool
-	maxBodySizeSet       atomic.Bool
-	maxFileSizeSet       atomic.Bool
+	// configSet records whether SetConfig claimed its single configuration slot.
+	configSet atomic.Bool
+	// corsSet records whether SetCORS claimed its single configuration slot.
+	corsSet atomic.Bool
+	// maxBodySizeSet records whether the body limit was installed.
+	maxBodySizeSet atomic.Bool
+	// maxFileSizeSet records whether the multipart memory limit was installed.
+	maxFileSizeSet atomic.Bool
+	// maxUploadFileSizeSet records whether the upload file limit was installed.
 	maxUploadFileSizeSet atomic.Bool
 	// lifetime shared by every SSE stream and canceled when shutdown starts
 	streamCtx context.Context
@@ -57,7 +61,7 @@ type engine struct {
 	cfg *Config
 	// nil disables the CORS layer
 	cors *CorsConfig
-	// lazily built "<file>:<line>"->param names from the binary DWARF.
+	// dwarfIndex maps file:line positions to parameter names recovered from binary DWARF.
 	dwarfIndex map[string]dwarfParamNames
 	// handler positions collected before generation so DWARF indexes only relevant entries
 	dwarfTargets map[string]struct{}
@@ -127,7 +131,7 @@ func newEngine() *engine {
 
 // Run starts the single public engine on the configured address and blocks
 // until it stops. Only the first call may start it; concurrent and subsequent
-// calls panic with a "called twice" diagnostic, even if the first startup fails.
+// calls panic with a duplicate-run diagnostic, even if the first startup fails.
 //
 // On SIGINT or SIGTERM it performs a graceful shutdown instead of exiting
 // abruptly: the listener closes and in-flight requests get a window to finish.
@@ -138,11 +142,11 @@ func Run() { defaultEngine.run() }
 // requests until ctx expires. A successful shutdown also closes connections
 // previously hijacked by handlers. It is safe to call more than once and from
 // another goroutine than Run; a failed attempt can be retried for the remaining
-// active connections. Calling it before Run starts returns "http: Server closed".
+// active connections. Calling it before Run starts returns http.ErrServerClosed.
 // A call during startup waits for server publication, then drains that server.
 func Shutdown(ctx context.Context) error { return defaultEngine.shutdown(ctx) }
 
-// Package-level seams for Run's process and network boundaries. Tests replace
+// Package-level seams for process and network boundaries used by Run. Tests replace
 // them serially and restore them with t.Cleanup; production keeps the standard
 // library behavior and five-second signal drain.
 var (
@@ -362,7 +366,7 @@ func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.serveHTTP(w, r)
 }
 
-// assertAssembling enforces the engine's read-only-after-Run-claim contract and
+// assertAssembling enforces the read-only contract after the Run claim and
 // serializes assembling mutations. Route registration, middleware, loggers, CORS,
 // panic renderers and size limits must all be set before Run. Once Run is claimed,
 // those setters can no longer take effect, so a wrong registration order is logged
