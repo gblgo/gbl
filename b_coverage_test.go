@@ -379,6 +379,26 @@ func TestCoreEdgeIsMethodExpressionBranches(t *testing.T) {
 	if isMethodExpressionName("len", reflect.TypeFor[int]()) {
 		t.Fatal("unqualified builtin name was reported as a method expression")
 	}
+	receiverType := reflect.TypeFor[v3]()
+	receiverPackage := receiverType.PkgPath()
+	methodNameTests := []struct {
+		name     string
+		function string
+		want     bool
+	}{
+		{name: "dotted package ordinary function", function: "example.com/foo.v3.H", want: false},
+		{name: "same type name in another package", function: "example.com/other.v3.H", want: false},
+		{name: "unqualified receiver", function: "v3.Method", want: false},
+		{name: "value receiver", function: receiverPackage + ".v3.Method", want: true},
+		{name: "pointer receiver", function: receiverPackage + ".(*v3).Method", want: true},
+	}
+	for _, tt := range methodNameTests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isMethodExpressionName(tt.function, receiverType); got != tt.want {
+				t.Fatalf("isMethodExpressionName(%q) = %t, want %t", tt.function, got, tt.want)
+			}
+		})
+	}
 	if isMethodExpression(reflect.ValueOf(coreEdgePlainFunction), reflect.TypeOf(coreEdgePlainFunction)) {
 		t.Fatal("ordinary package function was reported as a method expression")
 	}
@@ -397,6 +417,8 @@ func TestCoreEdgeIsMethodExpressionBranches(t *testing.T) {
 		t.Fatal("method expression with an over-deep receiver was recognized")
 	}
 }
+
+type v3 struct{}
 
 func coreEdgeNoArg() {}
 
