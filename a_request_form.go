@@ -41,6 +41,8 @@ func cloneFormValues(values url.Values) url.Values {
 // maxQueryParameters matches the default request query limit in net/url.
 const maxQueryParameters = 10000
 
+var errQueryParameterLimit = errors.New("number of URL query parameters exceeded limit")
+
 func queryWithinParameterLimit(raw string) bool {
 	if len(raw) < maxQueryParameters {
 		return true

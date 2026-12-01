@@ -160,15 +160,19 @@ func Compress(level int) HandlerFunc {
 		}
 		c.bytes = buf.Bytes()
 		c.responseBuf = buf
-		prepareCompressedResponseHeaders(c.writer.Header())
+		prepareCompressedResponseHeaders(c.writer.Header(), c.writer.status())
 	}
 }
 
 // prepareCompressedResponseHeaders advertises gzip and invalidates metadata
 // bound to the replaced plaintext bytes. Strong ETags must become weak because
 // their validator no longer identifies the representation sent on the wire.
-func prepareCompressedResponseHeaders(header http.Header) {
+func prepareCompressedResponseHeaders(header http.Header, status int) {
+	contentRange := header.Get("Content-Range")
 	clearBodyMetadata(header)
+	if status == http.StatusRequestedRangeNotSatisfiable && contentRange != empty {
+		header.Set("Content-Range", contentRange)
+	}
 	header.Set(contentEncoding, encodingGzip)
 	if etag := header.Get("Etag"); strings.HasPrefix(etag, `"`) {
 		header.Set("Etag", "W/"+etag)

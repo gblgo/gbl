@@ -81,6 +81,10 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		// not a routing failure and 405 would be the wrong answer.
 		abort(http.StatusNotImplemented, http.StatusText(http.StatusNotImplemented))
 	}
+	if !queryWithinParameterLimit(r.URL.RawQuery) {
+		writeRequestError(&requestClientError{err: errQueryParameterLimit}, e.logger)
+		return
+	}
 	if method == methodOptions && r.RequestURI == asterisk {
 		rw.WriteHeader(http.StatusNoContent)
 		rw.writeHeader()

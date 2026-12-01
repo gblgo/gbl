@@ -160,7 +160,7 @@ func (s *sseWriter) Send(v any) error {
 	buf.Reset()
 	defer releaseResponseBuffer(buf)
 	if data, ok := sseDirectFrame(v); ok {
-		frameSSEData(buf, data)
+		frameSSEDataUnchecked(buf, data)
 		return s.writeFrame(buf.Bytes())
 	}
 	if err := serializeSSEValue(buf, v); err != nil {
@@ -287,33 +287,22 @@ func (s *sseWriter) start() error {
 }
 
 // startHeartbeat launches the idle heartbeat and returns a function that stops
-// it and waits for any in-progress write to finish. A single goroutine-level
-// recovery, including panic(nil), keeps response-writer panics on the stream error path.
+// it and waits for any in-progress write to finish.
 func (s *sseWriter) startHeartbeat() func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		panicked := true
-		defer func() {
-			if panicked {
-				recovered := recover()
-				_ = s.fail(fmt.Errorf("SSE heartbeat panicked (%T): %v", recovered, recovered))
-			}
-		}()
 		ticker := time.NewTicker(sseHeartbeatInterval(s.writeTimeout))
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stop:
-				panicked = false
 				return
 			case <-s.ctx.Done():
-				panicked = false
 				return
 			case <-ticker.C:
 				if err := s.writeHeartbeat(); err != nil {
-					panicked = false
 					return
 				}
 			}
@@ -327,26 +316,7 @@ func (s *sseWriter) startHeartbeat() func() {
 
 // writeHeartbeat sends an SSE comment and flushes it like a business event.
 func (s *sseWriter) writeHeartbeat() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.beforeWrite(); err != nil {
-		if cause := context.Cause(s.ctx); cause != nil && errors.Is(err, cause) {
-			// Cancellation is a normal stream exit, not an I/O failure.
-			return err
-		}
-		return s.fail(err)
-	}
-	n, err := s.w.Write(sseHeartbeat)
-	if err == nil && n != len(sseHeartbeat) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		return s.writeFailure(err)
-	}
-	if err := http.NewResponseController(s.w).Flush(); err != nil {
-		return s.writeFailure(err)
-	}
-	return nil
+	return s.writeFrame(sseHeartbeat)
 }
 
 // writeData writes one event while holding the same lock used by heartbeats.
@@ -370,31 +340,64 @@ func (s *sseWriter) writeFrame(frame []byte) error {
 		}
 		return s.fail(err)
 	}
+	if err := s.writeFrameIO(frame); err != nil {
+		return s.writeFailure(err)
+	}
+	return nil
+}
+
+func newSSEWriterPanicError(value any) error {
+	if text, ok := value.(string); ok {
+		return fmt.Errorf("SSE writer panic: %s", text)
+	}
+	return fmt.Errorf("SSE writer panic: %T", value)
+}
+
+// writeFrameIO isolates panics from the underlying response sink.
+func (s *sseWriter) writeFrameIO(frame []byte) (err error) {
+	panicked := true
+	defer func() {
+		if panicked {
+			err = newSSEWriterPanicError(recover())
+		}
+	}()
 	n, writeErr := s.w.Write(frame)
 	if writeErr == nil && n != len(frame) {
 		writeErr = io.ErrShortWrite
 	}
 	if writeErr != nil {
-		return s.writeFailure(writeErr)
+		panicked = false
+		return writeErr
 	}
 	if err := http.NewResponseController(s.w).Flush(); err != nil {
-		return s.writeFailure(err)
+		panicked = false
+		return err
 	}
+	panicked = false
 	return nil
 }
 
 // beforeWrite rejects a canceled stream and renews the request write deadline.
 // SSE always uses a finite deadline so cleanup can drain blocked writes; a writer
 // that cannot set deadlines cannot provide that guarantee and fails startup.
-func (s *sseWriter) beforeWrite() error {
+func (s *sseWriter) beforeWrite() (err error) {
+	panicked := true
+	defer func() {
+		if panicked {
+			err = newSSEWriterPanicError(recover())
+		}
+	}()
 	if err := context.Cause(s.ctx); err != nil {
+		panicked = false
 		return err
 	}
 	timeout := s.writeTimeout
 	if timeout <= 0 {
 		timeout = sseDefaultWriteTimeout
 	}
-	return http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(timeout))
+	err = http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(timeout))
+	panicked = false
+	return err
 }
 
 // writeFailure gives an already-canceled stream precedence over a racing I/O
@@ -509,6 +512,14 @@ func (s *sseWriter) runCallback(kind string, fn func()) {
 	}()
 	fn()
 	panicked = false
+}
+
+// frameSSEDataUnchecked frames a payload already validated as single-line UTF-8.
+func frameSSEDataUnchecked(dst *bytes.Buffer, data []byte) {
+	dst.Write(sseDataPrefix)
+	dst.Write(data)
+	dst.Write(sseNewline)
+	dst.Write(sseNewline)
 }
 
 // frameSSEData frames every payload line as a data field. Invalid UTF-8 is

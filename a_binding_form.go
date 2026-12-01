@@ -84,7 +84,11 @@ func lookupString(values map[string]string, name string) (string, bool) {
 // scalars take the first value. name is matched exactly.
 func bindFormParameter(t reflect.Type, name string, src *nameSources) (reflect.Value, error) {
 	var state formBindState
-	return bindFormParameterDepth(t, name, src, 0, &state)
+	return bindFormParameterState(t, name, src, &state)
+}
+
+func bindFormParameterState(t reflect.Type, name string, src *nameSources, state *formBindState) (reflect.Value, error) {
+	return bindFormParameterDepth(t, name, src, 0, state)
 }
 
 // formBindState tracks the struct types on the current form-binding branch.
@@ -451,6 +455,9 @@ func bindFileHeaders(t reflect.Type, headers []*multipart.FileHeader) (reflect.V
 	case fileHeaderPs:
 		return reflect.ValueOf(slices.Clone(headers)), nil
 	case fileHeaderSlice:
+		if len(headers) == 0 {
+			return reflect.Zero(t), nil
+		}
 		result := make([]multipart.FileHeader, len(headers))
 		for i, header := range headers {
 			if header != nil {

@@ -74,6 +74,12 @@ func convertToBufferDepth(buf *bytes.Buffer, val reflect.Value, depth int) (stri
 		if val.IsNil() {
 			return textPlainCharset, nil
 		}
+		if val.Kind() == reflect.Interface {
+			elem := val.Elem()
+			if elem.Kind() == reflect.Pointer && elem.IsNil() {
+				return textPlainCharset, nil
+			}
+		}
 		if val.Type().Implements(responseErrorType) {
 			buf.WriteString(val.Interface().(error).Error())
 			return textPlainCharset, nil

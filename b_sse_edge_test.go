@@ -5,6 +5,7 @@
 package gbl
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -143,6 +144,46 @@ func TestSSEEdgeWriteSSEDataEveryErrorPoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSSEFastFrameMatchesCheckedFrame(t *testing.T) {
+	for _, data := range [][]byte{nil, {}, []byte("plain"), []byte("世界"), []byte("a b c")} {
+		var checked, fast bytes.Buffer
+		frameSSEData(&checked, data)
+		frameSSEDataUnchecked(&fast, data)
+		if !bytes.Equal(checked.Bytes(), fast.Bytes()) {
+			t.Fatalf("fast frame for %q = %q, want %q", data, fast.Bytes(), checked.Bytes())
+		}
+	}
+}
+
+func TestSSESendWriterPanicBecomesStreamFailure(t *testing.T) {
+	for _, operation := range []string{"deadline", "write", "flush"} {
+		t.Run(operation, func(t *testing.T) {
+			writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
+			sseTestStart(t, writer, sink)
+			base := writer.w.(*pooledResponseWriter)
+			writer.w = &sseEdgePanicWriter{
+				pooledResponseWriter: base,
+				operation:            operation,
+				value:                operation + " panic",
+			}
+			err := writer.Send("payload")
+			if err == nil || !strings.Contains(err.Error(), "SSE writer panic") ||
+				!strings.Contains(err.Error(), operation+" panic") {
+				t.Fatalf("Send error = %v, want recovered writer panic", err)
+			}
+		})
+	}
+	t.Run("non-string panic", func(t *testing.T) {
+		writer, sink := sseTestNewWriter(t, time.Second, nil, nil)
+		sseTestStart(t, writer, sink)
+		base := writer.w.(*pooledResponseWriter)
+		writer.w = &sseEdgePanicWriter{pooledResponseWriter: base, operation: "write", value: 42}
+		if err := writer.Send("payload"); err == nil || !strings.Contains(err.Error(), "SSE writer panic: int") {
+			t.Fatalf("Send error = %v, want typed writer panic", err)
+		}
+	})
 }
 
 func TestSSEEdgeBeginSendClosingWithAndWithoutCause(t *testing.T) {
@@ -582,7 +623,7 @@ func TestSSEEdgeHeartbeatPanicBecomesStreamFailure(t *testing.T) {
 			testWait(t, writer.Done(), "heartbeat panic cancellation")
 			stop()
 			got := testWait(t, errorResult, "heartbeat panic error callback")
-			if got == nil || !strings.Contains(got.Error(), "SSE heartbeat panicked") ||
+			if got == nil || !strings.Contains(got.Error(), "SSE writer panic") ||
 				!strings.Contains(got.Error(), operation+" panic") {
 				t.Fatalf("heartbeat panic error = %v, want recovered stream failure", got)
 			}
@@ -733,7 +774,7 @@ func TestSSEEdgeNilPanicUnderPanicNilMode(t *testing.T) {
 		testWait(t, writer.Done(), "nil heartbeat panic cancellation")
 		stop()
 		got := testWait(t, errorResult, "nil heartbeat panic callback")
-		if got == nil || !strings.Contains(got.Error(), "SSE heartbeat panicked") {
+		if got == nil || !strings.Contains(got.Error(), "SSE writer panic") {
 			t.Fatalf("heartbeat nil panic error = %v, want recovered stream failure", got)
 		}
 	})

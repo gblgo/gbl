@@ -291,6 +291,71 @@ func TestBuildDWARFIndexFromDataAbstractOrigin(t *testing.T) {
 	}
 }
 
+func TestBuildDWARFIndexFromDataCrossCUAbstractOrigin(t *testing.T) {
+	targetFile := dwarfTestAbsoluteName(t, "target.go")
+	originFile := dwarfTestAbsoluteName(t, "origin.go")
+	originAttr := dwarfTestAttr{attr: dwarf.AttrAbstractOrigin, form: dwarfTestFormSecOffset, val: int64(0)}
+	concrete := dwarfTestSubprogramWithAttrs([]dwarfTestAttr{
+		{attr: dwarf.AttrDeclFile, form: dwarfTestFormData1, val: int64(1)},
+		{attr: dwarf.AttrDeclLine, form: dwarfTestFormData1, val: int64(10)},
+		originAttr,
+	})
+	abstract := dwarfTestSubprogram(1, 20,
+		dwarfTestParameter(dwarfTestName("first")),
+		dwarfTestParameter(dwarfTestName("second")),
+	)
+	units := []dwarfTestUnit{
+		{version: 4, files: []string{targetFile}, dies: []*dwarfTestDIE{concrete}},
+		{version: 4, files: []string{originFile}, dies: []*dwarfTestDIE{abstract}},
+	}
+
+	reader := dwarfTestData(t, units...).Reader()
+	var origin dwarf.Offset
+	for {
+		entry, err := reader.Next()
+		if err != nil || entry == nil {
+			t.Fatalf("locate cross-CU abstract origin: entry=%v err=%v", entry, err)
+		}
+		if entry.Tag != dwarf.TagSubprogram {
+			continue
+		}
+		for _, field := range entry.Field {
+			if field.Attr == dwarf.AttrDeclLine && field.Val == int64(20) {
+				origin = entry.Offset
+			}
+		}
+		if origin != 0 {
+			break
+		}
+	}
+	concrete.attrs[2].val = int64(origin)
+	data := dwarfTestData(t, units...)
+	key := targetFile + ":10"
+	originKey := originFile + ":20"
+	full := buildDWARFIndexFromData(data, nil)
+	if len(full) != 2 {
+		t.Fatalf("cross-CU full index = %v, want concrete and abstract entries", full)
+	}
+	dwarfTestCheckEntry(t, full, key, []string{"first", "second"}, false)
+	dwarfTestCheckEntry(t, full, originKey, []string{"first", "second"}, false)
+	index := buildDWARFIndexFromData(data, map[string]struct{}{key: {}})
+	if len(index) != 1 {
+		t.Fatalf("cross-CU targeted index = %v, want one entry", index)
+	}
+	dwarfTestCheckEntry(t, index, key, []string{"first", "second"}, false)
+}
+
+func TestDwarfSubprogramOriginValueTypes(t *testing.T) {
+	entry := &dwarf.Entry{Field: []dwarf.Field{{Attr: dwarf.AttrAbstractOrigin, Val: uint64(42)}}}
+	if origin, ok := dwarfSubprogramOrigin(entry); !ok || origin != 42 {
+		t.Fatalf("uint64 origin = (%d, %t), want (42, true)", origin, ok)
+	}
+	entry.Field[0].Val = "invalid"
+	if origin, ok := dwarfSubprogramOrigin(entry); ok || origin != 0 {
+		t.Fatalf("invalid origin = (%d, %t), want (0, false)", origin, ok)
+	}
+}
+
 func TestDwarfSubprogramOriginCyclesAndMissingTargetsAreBounded(t *testing.T) {
 	first := &dwarf.Entry{Field: []dwarf.Field{{Attr: dwarf.AttrAbstractOrigin, Val: dwarf.Offset(1)}}}
 	second := &dwarf.Entry{Field: []dwarf.Field{{Attr: dwarf.AttrAbstractOrigin, Val: dwarf.Offset(0)}}}

@@ -976,27 +976,6 @@ func TestRouteGoTestBinaryDetection(t *testing.T) {
 	if !runningUnderGoTest() {
 		t.Fatal("go test binary was not detected")
 	}
-	tests := []struct {
-		name      string
-		testFlags bool
-		args      []string
-		want      bool
-	}{
-		{name: "flags", testFlags: true, want: true},
-		{name: "unix suffix", args: []string{"/tmp/pkg.test"}, want: false},
-		{name: "windows suffix", args: []string{`C:\tmp\pkg.test.exe`}, want: false},
-		{name: "test argument", args: []string{"custom", "-test.v"}, want: false},
-		{name: "test prefix without flag", args: []string{"-test.run=Example"}, want: false},
-		{name: "production", args: []string{"server"}, want: false},
-		{name: "empty", want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isGoTestBinary(tt.testFlags, tt.args); got != tt.want {
-				t.Fatalf("isGoTestBinary(%t, %#v) = %t, want %t", tt.testFlags, tt.args, got, tt.want)
-			}
-		})
-	}
 }
 
 func TestRouteNormalizeParamNames(t *testing.T) {

@@ -134,70 +134,86 @@ func computeStructBindPlan(t reflect.Type) ([]structField, error) {
 	return fields, nil
 }
 
-// collectBindFieldCandidates walks anonymous structs breadth-first. Active types
-// are tracked per path, which stops recursive embedding without hiding repeated
-// sibling paths that can make a promoted member ambiguous.
+const maxStructBindCandidates = 4096
+
+// collectBindFieldCandidates walks anonymous structs breadth-first. Repeated types
+// at one depth are represented by a duplicate marker instead of every path, so a
+// compact embedding DAG cannot expand into an exponential candidate list.
 func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
-	// bindEmbeddedType is one anonymous-struct path queued for promotion.
 	type bindEmbeddedType struct {
-		// typ is the embedded struct to scan.
-		typ reflect.Type
-		// path identifies this embedding from the validated root.
-		path string
-		// index is the reflected field path from the root.
+		typ   reflect.Type
+		path  string
 		index []int
-		// depth is the number of embedding edges already followed.
 		depth int
-		// active holds the struct types on this embedding path.
-		active []reflect.Type
 	}
 
-	queue := []bindEmbeddedType{{typ: t, active: []reflect.Type{t}}}
+	var current, next []bindEmbeddedType
+	next = append(next, bindEmbeddedType{typ: t})
+	visited := make(map[reflect.Type]bool)
+	alternatePaths := make(map[reflect.Type]string)
+	var count, nextCount map[reflect.Type]int
 	var candidates []bindFieldCandidate
-	for head := 0; head < len(queue); head++ {
-		embedded := queue[head]
-		for i := range embedded.typ.NumField() {
-			field := embedded.typ.Field(i)
-			if !bindableStructField(field) {
+
+	for len(next) > 0 {
+		current, next = next, current[:0]
+		count, nextCount = nextCount, make(map[reflect.Type]int)
+		for _, embedded := range current {
+			if visited[embedded.typ] {
 				continue
 			}
-			fieldType := field.Type
-			if field.Anonymous && fieldType.Kind() == reflect.Pointer {
-				fieldType = fieldType.Elem()
-			}
-			if embedded.depth == 0 && field.Anonymous && !field.IsExported() && field.Type.Kind() == reflect.Pointer {
-				if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
-					return nil, fmt.Errorf("struct %s has an unexported anonymous pointer %s that cannot be allocated", t, field.Name)
-				}
-			}
-			name, tagged := structFieldBindName(field)
-			path := field.Name
-			if embedded.path != empty {
-				path = embedded.path + "." + field.Name
-			}
-			index := append(slices.Clone(embedded.index), i)
-			if field.Anonymous && !tagged && fieldType.Kind() == reflect.Struct {
-				if slices.Contains(embedded.active, fieldType) {
+			visited[embedded.typ] = true
+			for i := range embedded.typ.NumField() {
+				field := embedded.typ.Field(i)
+				if !bindableStructField(field) {
 					continue
 				}
-				active := append(slices.Clone(embedded.active), fieldType)
-				queue = append(queue, bindEmbeddedType{
-					typ:    fieldType,
+				fieldType := field.Type
+				if field.Anonymous && fieldType.Kind() == reflect.Pointer {
+					fieldType = fieldType.Elem()
+				}
+				if embedded.depth == 0 && field.Anonymous && !field.IsExported() && field.Type.Kind() == reflect.Pointer {
+					if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
+						return nil, fmt.Errorf("struct %s has an unexported anonymous pointer %s that cannot be allocated", t, field.Name)
+					}
+				}
+				name, tagged := structFieldBindName(field)
+				path := field.Name
+				if embedded.path != empty {
+					path = embedded.path + "." + field.Name
+				}
+				index := append(slices.Clone(embedded.index), i)
+				if field.Anonymous && !tagged && fieldType.Kind() == reflect.Struct {
+					nextCount[fieldType]++
+					if nextCount[fieldType] == 1 {
+						next = append(next, bindEmbeddedType{
+							typ:   fieldType,
+							path:  path,
+							index: index,
+							depth: embedded.depth + 1,
+						})
+					} else if nextCount[fieldType] == 2 {
+						alternatePaths[fieldType] = path
+					}
+					continue
+				}
+				candidate := bindFieldCandidate{
+					name:   name,
 					path:   path,
 					index:  index,
+					typ:    field.Type,
 					depth:  embedded.depth + 1,
-					active: active,
-				})
-				continue
+					tagged: tagged,
+				}
+				candidates = append(candidates, candidate)
+				if count[embedded.typ] > 1 {
+					duplicate := candidate
+					duplicate.path = alternatePaths[embedded.typ] + "." + field.Name
+					candidates = append(candidates, duplicate)
+				}
+				if len(candidates) > maxStructBindCandidates {
+					return nil, fmt.Errorf("struct %s exceeds %d embedded binding candidates", t, maxStructBindCandidates)
+				}
 			}
-			candidates = append(candidates, bindFieldCandidate{
-				name:   name,
-				path:   path,
-				index:  index,
-				typ:    field.Type,
-				depth:  embedded.depth + 1,
-				tagged: tagged,
-			})
 		}
 	}
 	return candidates, nil
@@ -255,8 +271,9 @@ func uniqueTaggedBindName(candidates []bindFieldCandidate) bool {
 
 // bindFieldConflictError identifies the struct, bind keys and competing paths.
 func bindFieldConflictError(t reflect.Type, candidates []bindFieldCandidate) error {
-	details := make([]string, len(candidates))
-	for i, candidate := range candidates {
+	detailCount := min(len(candidates), 2)
+	details := make([]string, detailCount)
+	for i, candidate := range candidates[:detailCount] {
 		details[i] = fmt.Sprintf("%s (%q)", candidate.path, candidate.name)
 	}
 	duplicate := true

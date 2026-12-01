@@ -59,7 +59,7 @@ func FuzzFilterExactJSONValueNoPanic(f *testing.F) {
 			t.Fatalf("filterExactJSONValue produced invalid JSON for type %v: input=%q output=%q",
 				typ, data, filtered)
 		}
-		if jsonNeedsExactFilter(filtered, typ) {
+		if fuzzJSONNeedsExactFilterOracle(filtered, typ) {
 			t.Fatalf("filterExactJSONValue did not reach an exact-field fixed point: input=%q output=%q",
 				data, filtered)
 		}
@@ -96,7 +96,7 @@ func FuzzJSONExactValidationNoPanic(f *testing.F) {
 			t.Fatalf("scanner accepted invalid JSON for type %v: %q", typ, data)
 		}
 		if standardValid {
-			standardNeeds := jsonNeedsExactFilter(data, typ)
+			standardNeeds := fuzzJSONNeedsExactFilterOracle(data, typ)
 			if needsFilter != standardNeeds {
 				t.Fatalf("filter detection mismatch for type %v: input=%q got=%v want=%v",
 					typ, data, needsFilter, standardNeeds)
@@ -232,6 +232,85 @@ func fuzzJSONFilterOracleNode(value any) any {
 		}
 	}
 	return filtered
+}
+
+func fuzzJSONNeedsExactFilterOracle(data []byte, typ reflect.Type) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	value, err := fuzzJSONDecodeValue(decoder)
+	if err != nil {
+		return false
+	}
+	return fuzzJSONValueNeedsExactFilter(value, typ)
+}
+
+func fuzzJSONValueNeedsExactFilter(value any, typ reflect.Type) bool {
+	for typ.Kind() == reflect.Pointer {
+		if value == nil {
+			return false
+		}
+		typ = typ.Elem()
+	}
+	switch typ {
+	case reflect.TypeFor[fuzzJSONFilterNode]():
+		return fuzzJSONFilterNodeNeedsExact(value)
+	case reflect.TypeFor[[]fuzzJSONFilterNode](), reflect.TypeFor[[2]fuzzJSONFilterNode]():
+		array, ok := value.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range array {
+			if fuzzJSONFilterNodeNeedsExact(item) {
+				return true
+			}
+		}
+	case reflect.TypeFor[map[string]fuzzJSONFilterNode]():
+		object, ok := value.(fuzzJSONObject)
+		if !ok {
+			return false
+		}
+		for _, member := range object {
+			if fuzzJSONFilterNodeNeedsExact(member.value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fuzzJSONFilterNodeNeedsExact(value any) bool {
+	object, ok := value.(fuzzJSONObject)
+	if !ok {
+		return false
+	}
+	for _, member := range object {
+		switch member.key {
+		case "value":
+		case "children":
+			array, ok := member.value.([]any)
+			if !ok {
+				continue
+			}
+			for _, item := range array {
+				if fuzzJSONFilterNodeNeedsExact(item) {
+					return true
+				}
+			}
+		case "lookup":
+			lookup, ok := member.value.(fuzzJSONObject)
+			if !ok {
+				continue
+			}
+			for _, child := range lookup {
+				if fuzzJSONFilterNodeNeedsExact(child.value) {
+					return true
+				}
+			}
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func fuzzJSONMarshalOracle(value any) ([]byte, error) {

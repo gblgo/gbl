@@ -23,13 +23,21 @@ import (
 )
 
 type smokeLogger struct {
-	errors atomic.Int64
+	errors    atomic.Int64
+	listening chan string
 }
 
 func (*smokeLogger) Info(string, ...any)    {}
 func (*smokeLogger) Warn(string, ...any)    {}
 func (l *smokeLogger) Error(string, ...any) { l.errors.Add(1) }
-func (*smokeLogger) Print(string, ...any)   {}
+func (l *smokeLogger) Print(msg string, _ ...any) {
+	for line := range strings.SplitSeq(msg, "\n") {
+		if strings.HasPrefix(line, "  listening  ") {
+			l.listening <- strings.TrimSpace(strings.TrimPrefix(line, "  listening  "))
+			return
+		}
+	}
+}
 
 type smokeUser struct {
 	Id   int    `json:"id"`
@@ -46,6 +54,14 @@ func (u smokeUser) Validate() error {
 type smokeSliceHolder struct {
 	Values []int `json:"values"`
 }
+
+type smokeWriterInterface interface {
+	http.ResponseWriter
+}
+
+type smokeTypedNilError struct{}
+
+func (*smokeTypedNilError) Error() string { panic("typed nil receiver") }
 
 func smokeHealth() string { return "ok" }
 
@@ -90,10 +106,60 @@ func smokeSliceStruct(value smokeSliceHolder) string {
 	return fmt.Sprintf("%v", value.Values)
 }
 
+func smokeQuery(name string) string { return name }
+
+func smokeWriter(w smokeWriterInterface) string {
+	_, flush := w.(http.Flusher)
+	_, hijack := w.(http.Hijacker)
+	_, push := w.(http.Pusher)
+	return fmt.Sprintf("flush=%v hijack=%v push=%v", flush, hijack, push)
+}
+
+func smokeTypedNil() error {
+	var err *smokeTypedNilError
+	return err
+}
+
+func smokeRange416(w http.ResponseWriter) string {
+	w.Header().Set("Content-Range", "bytes */2048")
+	w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	return strings.Repeat("x", 2048)
+}
+
+func smokeAbortJSON(c *gbl.Context) {
+	c.AbortWithStatusJSON(http.StatusInternalServerError, make(chan int))
+}
+
+func smokeFileSliceValues(files []multipart.FileHeader) string {
+	if files == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("len=%d", len(files))
+}
+
+func smokeFileSlicePointers(files []*multipart.FileHeader) string {
+	if files == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("len=%d", len(files))
+}
+
 func smokeGzip() string { return strings.Repeat("gbl-smoke-", 200) }
 
 func smokeEvents(s gbl.SSEWriter) {
 	_ = s.Send(map[string]int{"tick": 1})
+}
+
+func smokeConcurrentEvents(s gbl.SSEWriter) {
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = s.Send(i)
+		}(i)
+	}
+	wg.Wait()
 }
 
 func smokePanic() string { panic("smoke panic") }
@@ -183,44 +249,38 @@ func smokeMultipart(fieldName, filename string, data []byte, note string) ([]byt
 	return buf.Bytes(), writer.FormDataContentType()
 }
 
-func smokeRawSwitch(base, origin string) string {
+func smokeRawSwitch(base, origin string) (string, error) {
 	address := strings.TrimPrefix(base, "http://")
-	conn, err := net.Dial("tcp", address)
+	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
 	if err != nil {
-		panic(err)
+		return "", err
 	}
 	defer conn.Close()
-	_, _ = fmt.Fprintf(conn, "GET /switch HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\nConnection: close\r\n\r\n", address, origin)
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return "", err
+	}
+	request := fmt.Sprintf("GET /switch HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\nConnection: close\r\n\r\n", address, origin)
+	if n, err := io.WriteString(conn, request); err != nil || n != len(request) {
+		return "", fmt.Errorf("write request: n=%d err=%v", n, err)
+	}
 	reader := bufio.NewReader(conn)
 	var out strings.Builder
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			break
+			return "", fmt.Errorf("read response headers: %w", err)
 		}
 		out.WriteString(line)
 		if line == "\r\n" {
-			break
+			return out.String(), nil
 		}
 	}
-	return out.String()
 }
 
-func smokeFreePort() int {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		panic(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	return port
-}
-
-func smokeConfigure(logger *smokeLogger) string {
-	port := smokeFreePort()
+func smokeConfigure(logger *smokeLogger) {
 	gbl.SetLogger(logger)
 	gbl.SetConfig(&gbl.Config{
-		Port:              strconv.Itoa(port),
+		Port:              "0",
 		ReadTimeout:       10 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -266,8 +326,16 @@ func smokeConfigure(logger *smokeLogger) string {
 	gbl.Post("/pointer-count", smokePointerCount)
 	gbl.Get("/slice-top", smokeSliceTop)
 	gbl.Get("/slice-struct", smokeSliceStruct)
+	gbl.Get("/query", smokeQuery)
+	gbl.Get("/writer", smokeWriter)
+	gbl.Get("/typed-nil", smokeTypedNil)
+	gbl.Get("/range416", smokeRange416)
+	gbl.Get("/abort-json", smokeAbortJSON)
+	gbl.Post("/file-slice-values", smokeFileSliceValues)
+	gbl.Post("/file-slice-pointers", smokeFileSlicePointers)
 	gbl.Get("/gzip", smokeGzip)
 	gbl.Get("/events", smokeEvents)
+	gbl.Get("/concurrent-events", smokeConcurrentEvents)
 	gbl.Get("/panic", smokePanic)
 	gbl.Post("/validate", smokeValidate)
 	gbl.Get("/created", smokeCreated)
@@ -277,7 +345,6 @@ func smokeConfigure(logger *smokeLogger) string {
 	gbl.Get("/head", smokeHeadGet)
 	gbl.Head("/head", smokeHeadHead)
 	gbl.Get("/fallback", smokeFallbackGet)
-	return "http://127.0.0.1:" + strconv.Itoa(port)
 }
 
 func smokeWaitReady(client *http.Client, base string) {
@@ -351,11 +418,43 @@ func smokeRunChecks(client *http.Client, base string, logger *smokeLogger) {
 	res = smokeRequest(client, base, http.MethodGet, "/slice-struct", "", nil, nil)
 	smokeCheck("missing struct slice", res.status == 200 && res.body == "nil", fmt.Sprintf("status=%d body=%q", res.status, res.body))
 
+	res = smokeRequest(client, base, http.MethodGet, "/query?name=ok", "", nil, nil)
+	smokeCheck("query binding", res.status == 200 && res.body == "ok", fmt.Sprintf("status=%d body=%q", res.status, res.body))
+	var queryMany strings.Builder
+	queryMany.WriteString("name=hidden")
+	for i := 0; i < 10000; i++ {
+		queryMany.WriteString("&x")
+		queryMany.WriteString(strconv.Itoa(i))
+		queryMany.WriteString("=1")
+	}
+	res = smokeRequest(client, base, http.MethodGet, "/query?"+queryMany.String(), "", nil, nil)
+	smokeCheck("query parameter limit", res.status == http.StatusBadRequest, fmt.Sprintf("status=%d body=%q", res.status, res.body))
+
+	res = smokeRequest(client, base, http.MethodGet, "/writer", "", nil, nil)
+	smokeCheck("custom writer capabilities", res.status == 200 && res.body == "flush=true hijack=true push=false", fmt.Sprintf("status=%d body=%q", res.status, res.body))
+	res = smokeRequest(client, base, http.MethodGet, "/typed-nil", "", nil, nil)
+	smokeCheck("typed nil error", res.status == 200 && res.body == "", fmt.Sprintf("status=%d body=%q", res.status, res.body))
+	res = smokeRequest(client, base, http.MethodGet, "/range416", "", nil, map[string]string{"Accept-Encoding": "gzip"})
+	smokeCheck("compressed 416 metadata", res.status == http.StatusRequestedRangeNotSatisfiable &&
+		res.header.Get("Content-Range") == "bytes */2048" && res.header.Get("Content-Encoding") == "gzip",
+		fmt.Sprintf("status=%d range=%q encoding=%q", res.status, res.header.Get("Content-Range"), res.header.Get("Content-Encoding")))
+	abortErrorsBefore := logger.errors.Load()
+	res = smokeRequest(client, base, http.MethodGet, "/abort-json", "", nil, nil)
+	smokeCheck("abort JSON serialization log", res.status == 500 && res.body == "response serialization failed" &&
+		logger.errors.Load() == abortErrorsBefore+1,
+		fmt.Sprintf("status=%d body=%q error_logs=%d", res.status, res.body, logger.errors.Load()-abortErrorsBefore))
+	res = smokeRequest(client, base, http.MethodPost, "/file-slice-values", "multipart/form-data; boundary=empty", []byte("--empty--\r\n"), nil)
+	smokeCheck("missing file value slice", res.status == 200 && res.body == "nil", fmt.Sprintf("status=%d body=%q", res.status, res.body))
+	res = smokeRequest(client, base, http.MethodPost, "/file-slice-pointers", "multipart/form-data; boundary=empty", []byte("--empty--\r\n"), nil)
+	smokeCheck("missing file pointer slice", res.status == 200 && res.body == "nil", fmt.Sprintf("status=%d body=%q", res.status, res.body))
+
 	res = smokeRequest(client, base, http.MethodGet, "/gzip", "", nil, map[string]string{"Accept-Encoding": "gzip"})
 	smokeCheck("gzip", res.status == 200 && res.header.Get("Content-Encoding") == "gzip", fmt.Sprintf("status=%d encoding=%q", res.status, res.header.Get("Content-Encoding")))
 
 	res = smokeRequest(client, base, http.MethodGet, "/events", "", nil, nil)
 	smokeCheck("SSE", res.status == 200 && strings.Contains(res.body, `data: {"tick":1}`), fmt.Sprintf("status=%d body=%q", res.status, res.body))
+	res = smokeRequest(client, base, http.MethodGet, "/concurrent-events", "", nil, nil)
+	smokeCheck("concurrent SSE", res.status == 200 && strings.Count(res.body, "data:") == 16, fmt.Sprintf("status=%d events=%d", res.status, strings.Count(res.body, "data:")))
 
 	res = smokeRequest(client, base, http.MethodGet, "/panic", "", nil, nil)
 	smokeCheck("panic recovery", res.status == 500 && res.body == "Internal Server Error", fmt.Sprintf("status=%d body=%q", res.status, res.body))
@@ -375,8 +474,9 @@ func smokeRunChecks(client *http.Client, base string, logger *smokeLogger) {
 
 	res = smokeRequest(client, base, http.MethodGet, "/normal", "", nil, map[string]string{"Origin": "https://allowed.example"})
 	smokeCheck("CORS allowed origin", res.header.Get("Access-Control-Allow-Origin") == "https://allowed.example", fmt.Sprintf("allow-origin=%q", res.header.Get("Access-Control-Allow-Origin")))
-	raw := smokeRawSwitch(base, "https://denied.example")
-	smokeCheck("CORS 101 policy", !strings.Contains(strings.ToLower(raw), "access-control-allow-origin: *"), raw)
+	raw, rawErr := smokeRawSwitch(base, "https://denied.example")
+	smokeCheck("CORS 101 policy", rawErr == nil && strings.Contains(raw, " 101 ") &&
+		!strings.Contains(strings.ToLower(raw), "access-control-allow-origin: *"), fmt.Sprintf("err=%v raw=%q", rawErr, raw))
 
 	res = smokeRequest(client, base, http.MethodHead, "/head", "", nil, nil)
 	smokeCheck("explicit HEAD", res.status == 204 && res.header.Get("X-Route") == "explicit-head" && res.body == "", fmt.Sprintf("status=%d route=%q", res.status, res.header.Get("X-Route")))
@@ -409,14 +509,20 @@ func main() {
 	readyFile := flag.String("ready-file", "", "write the listening URL before waiting for a signal")
 	flag.Parse()
 
-	logger := &smokeLogger{}
-	base := smokeConfigure(logger)
+	logger := &smokeLogger{listening: make(chan string, 1)}
+	smokeConfigure(logger)
 	runDone := make(chan struct{})
 	go func() {
 		defer close(runDone)
 		gbl.Run()
 	}()
 
+	var base string
+	select {
+	case base = <-logger.listening:
+	case <-time.After(5 * time.Second):
+		panic("smoke server did not publish its listening address")
+	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	smokeWaitReady(client, base)
 
@@ -424,13 +530,22 @@ func main() {
 		if *readyFile == "" {
 			panic("signal mode requires -ready-file")
 		}
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(signals)
 		if err := os.WriteFile(*readyFile, []byte(base), 0o600); err != nil {
 			panic(err)
 		}
-		signals := make(chan os.Signal, 1)
-		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 		select {
 		case <-signals:
+		case <-runDone:
+			select {
+			case <-signals:
+				fmt.Println("PASS signal shutdown")
+			default:
+				panic("Run exited before shutdown signal")
+			}
+			return
 		case <-time.After(15 * time.Second):
 			panic("timed out waiting for shutdown signal")
 		}
