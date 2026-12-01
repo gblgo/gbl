@@ -26,16 +26,21 @@ const maxPooledJSONFieldKeys = 64
 // force unbounded RawMessage retention and sequential unmarshaling.
 const maxJSONDuplicateValues = 1024
 
+// errJSONDuplicateLimit reports retention of too many values for one JSON key.
 var errJSONDuplicateLimit = errors.New("JSON duplicate key limit exceeded")
 
 // pooledJSONFields owns one request-scoped raw-member map.
 type pooledJSONFields struct {
-	values     map[string]json.RawMessage
+	// values holds the latest raw value selected for each accepted member name.
+	values map[string]json.RawMessage
+	// duplicates holds all raw occurrences for members with repeated names.
 	duplicates map[string][]json.RawMessage
-	large      bool
+	// large reports whether the field map must be discarded instead of pooled.
+	large bool
 }
 
-// jsonFieldsPool reuses maps whose RawMessage values alias the request body only during binding.
+// jsonFieldsPool reuses maps whose RawMessage values alias the request body only
+// during binding.
 var jsonFieldsPool = sync.Pool{
 	New: func() any {
 		return &pooledJSONFields{values: make(map[string]json.RawMessage)}
@@ -70,6 +75,7 @@ func releaseJSONFields(fields *pooledJSONFields) {
 // startup-built map to avoid request-time O(parameters × fields) work.
 const jsonKeyLinearScanLimit = 8
 
+// buildJSONKeyTable builds a name-to-index map when linear scanning would be slower.
 func buildJSONKeyTable(keys []string) map[string]int {
 	if len(keys) <= jsonKeyLinearScanLimit {
 		return nil
@@ -81,6 +87,7 @@ func buildJSONKeyTable(keys []string) map[string]int {
 	return table
 }
 
+// jsonKeyIndexTable finds an unescaped JSON key in a precomputed lookup table.
 func jsonKeyIndexTable(table map[string]int, raw []byte) int {
 	index, ok := table[string(raw)]
 	if !ok {
@@ -89,6 +96,7 @@ func jsonKeyIndexTable(table map[string]int, raw []byte) int {
 	return index
 }
 
+// jsonKeyIndexTableString finds a decoded JSON key in a precomputed lookup table.
 func jsonKeyIndexTableString(table map[string]int, name string) int {
 	index, ok := table[name]
 	if !ok {
@@ -113,6 +121,7 @@ func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 		return nil, errors.New("invalid JSON body: expected an object")
 	}
 
+	// duplicates collects ordered raw occurrences only when a selected key repeats.
 	var duplicates map[string][]json.RawMessage
 	duplicateCount := 0
 	index = skipJSONSpace(body, index+1)
@@ -120,6 +129,7 @@ func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 		keyStart := index
 		index = scanJSONStringEnd(body, index)
 		rawKey := body[keyStart+1 : index-1]
+		// keyIndex identifies the selected parameter associated with this member.
 		var keyIndex int
 		if table != nil {
 			keyIndex = jsonKeyIndexTable(table, rawKey)
@@ -128,6 +138,7 @@ func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 		}
 		if keyIndex < 0 && bytes.IndexByte(rawKey, '\\') >= 0 {
 			// Escaped keys are uncommon; standard decoding preserves exact JSON semantics.
+			// name holds the decoded member name for an escaped key.
 			var name string
 			_ = json.Unmarshal(body[keyStart:index], &name)
 			if table != nil {
@@ -190,6 +201,7 @@ func jsonKeyIndex(keys []string, raw []byte) int {
 	return -1
 }
 
+// jsonKeyIndexString finds a decoded JSON key by scanning the startup key slice.
 func jsonKeyIndexString(keys []string, name string) int {
 	for i, key := range keys {
 		if key == name {
@@ -272,21 +284,32 @@ func decodeJSON(t reflect.Type, data []byte) (reflect.Value, error) {
 	return result.Elem(), nil
 }
 
+// flatExactField describes one scalar field supported by the flat exact decoder.
 type flatExactField struct {
-	name  string
+	// name is the exact JSON member name accepted for the field.
+	name string
+	// index is the direct field path from the containing struct.
 	index []int
-	typ   reflect.Type
+	// typ is the scalar field type used during decoding.
+	typ reflect.Type
 }
 
+// flatExactPlan describes whether and how a struct can use flat exact decoding.
 type flatExactPlan struct {
-	typ    reflect.Type
+	// typ is the struct type decoded by this plan.
+	typ reflect.Type
+	// fields lists supported fields in declaration order.
 	fields []flatExactField
+	// byName maps each exact member name to its index in fields.
 	byName map[string]int
-	ok     bool
+	// ok reports whether the struct supports the flat exact fast path.
+	ok bool
 }
 
+// flatExactPlanCache stores flat exact decoding plans by struct type.
 var flatExactPlanCache sync.Map
 
+// flatExactPlanOf returns the cached flat exact decoding plan for t.
 func flatExactPlanOf(t reflect.Type) *flatExactPlan {
 	if cached, ok := flatExactPlanCache.Load(t); ok {
 		return cached.(*flatExactPlan)
@@ -296,6 +319,8 @@ func flatExactPlanOf(t reflect.Type) *flatExactPlan {
 	return actual.(*flatExactPlan)
 }
 
+// computeFlatExactPlan determines whether t consists only of directly supported
+// scalar fields and builds its flat exact decoding plan.
 func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	plan := &flatExactPlan{typ: t}
 	if t == nil || t.Kind() != reflect.Struct || t.NumField() > 64 {
@@ -311,7 +336,8 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 		if strings.Contains(","+field.Tag.Get("json")+",", ",string,") {
 			return &flatExactPlan{typ: t}
 		}
-		if hasCustomJSONDecoder(field.Type) || reflect.PointerTo(field.Type).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+		if hasCustomJSONDecoder(field.Type) ||
+			reflect.PointerTo(field.Type).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
 			return &flatExactPlan{typ: t}
 		}
 		if field.Type == reflect.TypeFor[json.Number]() {
@@ -336,7 +362,7 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	return plan
 }
 
-// decodeJSONExactStruct applies the binding subsystem's exact member names to a
+// decodeJSONExactStruct applies exact member names from the binding subsystem to a
 // lone business parameter, including structs nested in top-level containers.
 // Valid values are filtered recursively before the standard decoder runs,
 // preserving its pointer, slice, map, optional-field and UnmarshalTypeError
@@ -359,6 +385,7 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	return result.Elem(), nil
 }
 
+// decodeFlatJSONExact decodes a supported flat struct and reports false for standard fallback.
 func decodeFlatJSONExact(plan *flatExactPlan, data []byte) (reflect.Value, bool) {
 	result := reflect.New(plan.typ).Elem()
 	parser := jsonExactParser{data: data}
@@ -374,6 +401,7 @@ func decodeFlatJSONExact(plan *flatExactPlan, data []byte) (reflect.Value, bool)
 	return result, true
 }
 
+// decodeFlatObject decodes one flat object into result within the parser nesting budget.
 func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.Value) bool {
 	if !p.enterContainer() {
 		return false
@@ -387,12 +415,10 @@ func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.V
 	}
 	var seen uint64
 	for {
-		keyStart := p.index
-		valid, escaped := p.validString()
-		if !valid {
+		rawKey, escaped, ok := p.scanValidKey()
+		if !ok {
 			return false
 		}
-		rawKey := p.data[keyStart:p.index]
 		p.index = skipJSONSpace(p.data, p.index)
 		if p.index == len(p.data) || p.data[p.index] != ':' {
 			return false
@@ -447,6 +473,15 @@ func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.V
 	}
 }
 
+// scanValidKey validates a JSON object key and returns its quoted bytes and escape state.
+func (p *jsonExactParser) scanValidKey() (rawKey []byte, escaped, valid bool) {
+	keyStart := p.index
+	valid, escaped = p.validString()
+	rawKey = p.data[keyStart:p.index]
+	return
+}
+
+// decodeFlatScalar decodes a directly supported scalar; null leaves dst zeroed.
 func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bool {
 	if p.index == len(p.data) {
 		return false
@@ -454,7 +489,7 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 	if p.data[p.index] == 'n' {
 		return p.validLiteral("null")
 	}
-	switch t.Kind() {
+	switch kind := t.Kind(); kind {
 	case reflect.String:
 		start := p.index
 		valid, _ := p.validString()
@@ -475,44 +510,41 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 			return true
 		}
 		return false
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
 		start := p.index
 		if !p.validNumber() {
 			return false
 		}
-		value, err := strconv.ParseInt(string(p.data[start:p.index]), 10, t.Bits())
-		if err != nil {
-			return false
+		number := string(p.data[start:p.index])
+		switch kind {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			value, err := strconv.ParseInt(number, 10, t.Bits())
+			if err != nil {
+				return false
+			}
+			dst.SetInt(value)
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			value, err := strconv.ParseUint(number, 10, t.Bits())
+			if err != nil {
+				return false
+			}
+			dst.SetUint(value)
+		default:
+			value, err := strconv.ParseFloat(number, t.Bits())
+			if err != nil {
+				return false
+			}
+			dst.SetFloat(value)
 		}
-		dst.SetInt(value)
-		return true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		start := p.index
-		if !p.validNumber() {
-			return false
-		}
-		value, err := strconv.ParseUint(string(p.data[start:p.index]), 10, t.Bits())
-		if err != nil {
-			return false
-		}
-		dst.SetUint(value)
-		return true
-	case reflect.Float32, reflect.Float64:
-		start := p.index
-		if !p.validNumber() {
-			return false
-		}
-		value, err := strconv.ParseFloat(string(p.data[start:p.index]), t.Bits())
-		if err != nil {
-			return false
-		}
-		dst.SetFloat(value)
 		return true
 	default:
 		return false
 	}
 }
 
+// filterJSONExactForType validates data and removes case-mismatched struct members when needed.
 func filterJSONExactForType(t reflect.Type, data []byte) []byte {
 	terminal, ok := derefType(t)
 	if ok && !hasCustomJSONDecoder(terminal) {
@@ -525,8 +557,10 @@ func filterJSONExactForType(t reflect.Type, data []byte) []byte {
 }
 
 // decodeJSONSequence applies duplicate members in order to one target, matching
-// encoding/json's merge behavior and retaining errors from earlier occurrences.
-func decodeJSONSequence(t reflect.Type, values []json.RawMessage, exact bool) (reflect.Value, error) {
+// encoding/json merge behavior and retaining errors from earlier occurrences.
+func decodeJSONSequence(
+	t reflect.Type, values []json.RawMessage, exact bool,
+) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
 	}
@@ -562,8 +596,10 @@ func jsonValidAndNeedsExactFilter(data []byte, t reflect.Type) (bool, bool) {
 	return parser.index == len(data), parser.changed
 }
 
+// maxJSONNestingDepth bounds recursive descent through JSON containers.
 const maxJSONNestingDepth = 10000
 
+// validValue validates one typed value and marks members that exact filtering would remove.
 func (p *jsonExactParser) validValue(t reflect.Type) bool {
 	if p.index == len(p.data) {
 		return false
@@ -596,6 +632,7 @@ func (p *jsonExactParser) validValue(t reflect.Type) bool {
 	}
 }
 
+// validRawValue validates one arbitrary JSON value without applying field types.
 func (p *jsonExactParser) validRawValue() bool {
 	if p.index >= len(p.data) {
 		return false
@@ -619,6 +656,7 @@ func (p *jsonExactParser) validRawValue() bool {
 	}
 }
 
+// validObject validates one object and balances its nesting-depth charge.
 func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]reflect.Type,
 	filterMembers, typedValues bool) bool {
 	if !p.enterContainer() {
@@ -629,6 +667,8 @@ func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]reflect.
 	return valid
 }
 
+// scanValidObject scans object members after the opening brace, applying
+// optional filtering and value types.
 func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]reflect.Type,
 	filterMembers, typedValues bool) bool {
 	p.index++
@@ -638,12 +678,10 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]refl
 		return true
 	}
 	for {
-		keyStart := p.index
-		valid, escaped := p.validString()
-		if !valid {
+		rawKey, escaped, ok := p.scanValidKey()
+		if !ok {
 			return false
 		}
-		rawKey := p.data[keyStart:p.index]
 		p.index = skipJSONSpace(p.data, p.index)
 		if p.index == len(p.data) || p.data[p.index] != ':' {
 			return false
@@ -681,6 +719,7 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]refl
 	}
 }
 
+// validArray validates one array and balances its nesting-depth charge.
 func (p *jsonExactParser) validArray(elem reflect.Type) bool {
 	if !p.enterContainer() {
 		return false
@@ -690,6 +729,7 @@ func (p *jsonExactParser) validArray(elem reflect.Type) bool {
 	return valid
 }
 
+// scanValidArray scans array elements after the opening bracket using elem as their type.
 func (p *jsonExactParser) scanValidArray(elem reflect.Type) bool {
 	p.index++
 	p.index = skipJSONSpace(p.data, p.index)
@@ -717,6 +757,7 @@ func (p *jsonExactParser) scanValidArray(elem reflect.Type) bool {
 	}
 }
 
+// enterContainer charges one nesting level and rejects input beyond the depth limit.
 func (p *jsonExactParser) enterContainer() bool {
 	p.depth++
 	if p.depth > maxJSONNestingDepth {
@@ -726,6 +767,7 @@ func (p *jsonExactParser) enterContainer() bool {
 	return true
 }
 
+// validString validates the JSON string at the cursor and reports whether it contains escapes.
 func (p *jsonExactParser) validString() (bool, bool) {
 	if p.index == len(p.data) || p.data[p.index] != '"' {
 		return false, false
@@ -767,10 +809,12 @@ func (p *jsonExactParser) validString() (bool, bool) {
 	return false, escaped
 }
 
+// isJSONHexDigit reports whether value is one hexadecimal digit accepted in a JSON escape.
 func isJSONHexDigit(value byte) bool {
 	return value >= '0' && value <= '9' || value >= 'a' && value <= 'f' || value >= 'A' && value <= 'F'
 }
 
+// validLiteral consumes literal only when the input matches every byte.
 func (p *jsonExactParser) validLiteral(literal string) bool {
 	if len(p.data)-p.index < len(literal) {
 		return false
@@ -784,6 +828,7 @@ func (p *jsonExactParser) validLiteral(literal string) bool {
 	return true
 }
 
+// validNumber consumes the JSON number grammar, including fractions and exponents.
 func (p *jsonExactParser) validNumber() bool {
 	if p.data[p.index] == '-' {
 		p.index++
@@ -1051,7 +1096,7 @@ func (p *jsonExactParser) discardRawValue() {
 	p.index = skipJSONValueEnd(p.data, p.index)
 }
 
-// jsonFieldTypeByKey uses the parser's escape flag to avoid rescanning raw keys.
+// jsonFieldTypeByKey uses the parser escape flag to avoid rescanning raw keys.
 func jsonFieldTypeByKey(fields map[string]reflect.Type, rawKey []byte,
 	escaped bool) (reflect.Type, bool) {
 	if !escaped {
@@ -1062,12 +1107,4 @@ func jsonFieldTypeByKey(fields map[string]reflect.Type, rawKey []byte,
 	_ = json.Unmarshal(rawKey, &name)
 	fieldType, exists := fields[name]
 	return fieldType, exists
-}
-
-// wrapPointer boxes a bound element value into a fresh pointer of type t,
-// the shared tail of the pointer branches in the form and text binders.
-func wrapPointer(t reflect.Type, elem reflect.Value) reflect.Value {
-	result := reflect.New(t.Elem())
-	result.Elem().Set(elem)
-	return result
 }
