@@ -2800,6 +2800,83 @@ func TestJSONStructFieldsWithoutTags(t *testing.T) {
 	}
 }
 
+func TestDecodeJSONFieldsIntoStateSinglePassValidation(t *testing.T) {
+	for _, body := range []string{
+		``, `{`, `{}x`, `nullx`, `{"a" 1}`, `{"a":}`, `{"a":01}`, `{"a":[1,]}`,
+		`{"a":"unterminated}`, `{"a":1`, `{"a":1,}`, `{"a":1}x`, `{"a":{"b":}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			fields := make(map[string]json.RawMessage)
+			_, err := decodeJSONFieldsIntoState([]byte(body), []string{"a"}, nil, fields)
+			if err == nil {
+				t.Fatal("invalid JSON succeeded")
+			}
+			var raw json.RawMessage
+			wantErr := json.Unmarshal([]byte(body), &raw)
+			var wantSyntax *json.SyntaxError
+			if !errors.As(wantErr, &wantSyntax) {
+				t.Fatalf("standard error = %v, want *json.SyntaxError", wantErr)
+			}
+			var gotSyntax *json.SyntaxError
+			if !errors.As(err, &gotSyntax) || gotSyntax.Offset != wantSyntax.Offset {
+				t.Fatalf("error = %v, want syntax offset %d", err, wantSyntax.Offset)
+			}
+			if err.Error() != "invalid JSON body: "+wantErr.Error() {
+				t.Fatalf("error = %q, want %q", err, "invalid JSON body: "+wantErr.Error())
+			}
+		})
+	}
+
+	for _, body := range []string{`[]`, `"text"`, `42`, `true`} {
+		t.Run(body, func(t *testing.T) {
+			_, err := decodeJSONFieldsIntoState([]byte(body), []string{"a"}, nil, make(map[string]json.RawMessage))
+			if err == nil || err.Error() != "invalid JSON body: expected an object" {
+				t.Fatalf("error = %v, want expected-object error", err)
+			}
+		})
+	}
+
+	t.Run("null with whitespace", func(t *testing.T) {
+		_, err := decodeJSONFieldsIntoState([]byte(" \nnull\t"), []string{"a"}, nil, make(map[string]json.RawMessage))
+		if !errors.Is(err, multipleRequireError) {
+			t.Fatalf("error = %v, want multipleRequireError", err)
+		}
+	})
+
+	t.Run("selected values and duplicates", func(t *testing.T) {
+		body := []byte(` {"\u0061":1,"nested":{"x":[true,null,"text"]},"a":2} `)
+		fields := make(map[string]json.RawMessage)
+		duplicates, err := decodeJSONFieldsIntoState(body, []string{"a", "nested"}, nil, fields)
+		if err != nil {
+			t.Fatalf("decode JSON fields: %v", err)
+		}
+		if string(fields["a"]) != "2" || string(fields["nested"]) != `{"x":[true,null,"text"]}` {
+			t.Fatalf("selected fields = %#v", fields)
+		}
+		if len(duplicates["a"]) != 2 || string(duplicates["a"][0]) != "1" || string(duplicates["a"][1]) != "2" {
+			t.Fatalf("duplicates = %#v", duplicates)
+		}
+	})
+}
+
+func TestDecodeJSONFieldsIntoStateDuplicateLimitKeepsSyntaxPrecedence(t *testing.T) {
+	valid := strings.Repeat(`"a":1,`, maxJSONDuplicateValues+1) + `"a":1}`
+	_, err := decodeJSONFieldsIntoState([]byte("{"+valid), []string{"a"}, nil, make(map[string]json.RawMessage))
+	if !errors.Is(err, errJSONDuplicateLimit) {
+		t.Fatalf("valid duplicate-heavy JSON error = %v, want duplicate limit", err)
+	}
+
+	invalid := strings.Repeat(`"a":1,`, maxJSONDuplicateValues+1) + `"a":1,}`
+	_, err = decodeJSONFieldsIntoState([]byte("{"+invalid), []string{"a"}, nil, make(map[string]json.RawMessage))
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Fatalf("invalid duplicate-heavy JSON error = %v, want syntax error", err)
+	}
+	if errors.Is(err, errJSONDuplicateLimit) {
+		t.Fatalf("syntax error unexpectedly wraps duplicate limit: %v", err)
+	}
+}
+
 func TestFilterExactJSONValueContainersAndOrder(t *testing.T) {
 	input := []byte(` {"map":{"Key":{"Value":9,"value":1}},"slice":[{"Value":8,"value":2},null],"array":[{"value":3},{"Value":7,"value":4}],"custom":{"Value":5},"bytes":"YQ==","unknown":true} `)
 	typ := reflect.TypeFor[CorrectnessJSONContainers]()

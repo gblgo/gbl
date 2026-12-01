@@ -105,58 +105,81 @@ func jsonKeyIndexTableString(table map[string]int, name string) int {
 	return index
 }
 
-// decodeJSONFieldsIntoState also returns ordered occurrences for duplicate
-// selected keys. The no-duplicate path allocates nothing.
+// decodeJSONFieldsIntoState validates and extracts members in one pass. Invalid
+// input takes a cold standard-library path so syntax error types and offsets stay unchanged.
 func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 	fields map[string]json.RawMessage) (map[string][]json.RawMessage, error) {
-	if !json.Valid(body) {
-		return nil, fmt.Errorf("invalid JSON body: %w", json.Unmarshal(body, &json.RawMessage{}))
-	}
-
 	index := skipJSONSpace(body, 0)
-	if index+4 <= len(body) && bytes.Equal(body[index:index+4], []byte("null")) {
+	if index+4 <= len(body) && bytes.Equal(body[index:index+4], []byte("null")) &&
+		skipJSONSpace(body, index+4) == len(body) {
 		return nil, multipleRequireError
 	}
-	if body[index] != '{' {
+	if index == len(body) || body[index] != '{' {
+		if !json.Valid(body) {
+			return nil, invalidJSONBodyError(body)
+		}
 		return nil, errors.New("invalid JSON body: expected an object")
+	}
+
+	// The root object is validated here; nested values use the same bounded parser
+	// as exact filtering so malformed input never reaches the unchecked skipper.
+	parser := jsonExactParser{data: body, index: index + 1, depth: 1}
+	parser.index = skipJSONSpace(body, parser.index)
+	if parser.index < len(body) && body[parser.index] == '}' {
+		parser.index = skipJSONSpace(body, parser.index+1)
+		if parser.index != len(body) {
+			return nil, invalidJSONBodyError(body)
+		}
+		return nil, nil
 	}
 
 	// duplicates collects ordered raw occurrences only when a selected key repeats.
 	var duplicates map[string][]json.RawMessage
 	duplicateCount := 0
-	index = skipJSONSpace(body, index+1)
-	for body[index] != '}' {
-		keyStart := index
-		index = scanJSONStringEnd(body, index)
-		rawKey := body[keyStart+1 : index-1]
+	for {
+		rawKey, escaped, valid := parser.scanValidKey()
+		if !valid {
+			return nil, invalidJSONBodyError(body)
+		}
+		keyBytes := rawKey[1 : len(rawKey)-1]
 		// keyIndex identifies the selected parameter associated with this member.
 		var keyIndex int
 		if table != nil {
-			keyIndex = jsonKeyIndexTable(table, rawKey)
+			keyIndex = jsonKeyIndexTable(table, keyBytes)
 		} else {
-			keyIndex = jsonKeyIndex(keys, rawKey)
+			keyIndex = jsonKeyIndex(keys, keyBytes)
 		}
-		if keyIndex < 0 && bytes.IndexByte(rawKey, '\\') >= 0 {
+		if keyIndex < 0 && escaped {
 			// Escaped keys are uncommon; standard decoding preserves exact JSON semantics.
 			// name holds the decoded member name for an escaped key.
 			var name string
-			_ = json.Unmarshal(body[keyStart:index], &name)
+			_ = json.Unmarshal(rawKey, &name)
 			if table != nil {
 				keyIndex = jsonKeyIndexTableString(table, name)
 			} else {
 				keyIndex = jsonKeyIndexString(keys, name)
 			}
 		}
-		index = skipJSONSpace(body, index)
-		index = skipJSONSpace(body, index+1)
-		valueStart := index
-		index = skipJSONValueEnd(body, index)
+		parser.index = skipJSONSpace(body, parser.index)
+		if parser.index == len(body) || body[parser.index] != ':' {
+			return nil, invalidJSONBodyError(body)
+		}
+		parser.index = skipJSONSpace(body, parser.index+1)
+		valueStart := parser.index
+		if !parser.validRawValue() {
+			return nil, invalidJSONBodyError(body)
+		}
+		index = parser.index
 		if keyIndex >= 0 {
 			key := keys[keyIndex]
 			raw := body[valueStart:index]
 			if _, exists := fields[key]; exists {
 				duplicateCount++
 				if duplicateCount > maxJSONDuplicateValues {
+					// A later syntax error keeps precedence over the duplicate limit.
+					if !json.Valid(body) {
+						return nil, invalidJSONBodyError(body)
+					}
 					return nil, fmt.Errorf("%w for key %q", errJSONDuplicateLimit, key)
 				}
 				if previous, exists := duplicates[key]; exists {
@@ -171,14 +194,28 @@ func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 			fields[key] = raw
 		}
 		index = skipJSONSpace(body, index)
+		if index == len(body) {
+			return nil, invalidJSONBodyError(body)
+		}
+		parser.index = index
 		switch body[index] {
 		case ',':
-			index = skipJSONSpace(body, index+1)
+			parser.index = skipJSONSpace(body, index+1)
 		case '}':
+			parser.index = skipJSONSpace(body, index+1)
+			if parser.index != len(body) {
+				return nil, invalidJSONBodyError(body)
+			}
 			return duplicates, nil
+		default:
+			return nil, invalidJSONBodyError(body)
 		}
 	}
-	return duplicates, nil
+}
+
+// invalidJSONBodyError preserves encoding/json's concrete syntax error and offset.
+func invalidJSONBodyError(body []byte) error {
+	return fmt.Errorf("invalid JSON body: %w", json.Unmarshal(body, &json.RawMessage{}))
 }
 
 // jsonKeyIndex matches an unescaped JSON key against the startup key slice.
