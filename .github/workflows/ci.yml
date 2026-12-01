@@ -100,7 +100,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           for target in $(go test -list '^Fuzz' | awk '/^Fuzz/'); do
-            go test -run='^$' -fuzz="^${target}$" -fuzztime=5s
+            go test -run='^$' -fuzz="^${target}$" -fuzztime=30s -parallel=2
           done
 
       - name: Run benchmark smoke tests
@@ -131,4 +131,112 @@ jobs:
           name: coverage-${{ matrix.os }}
           path: coverage-${{ matrix.os }}.out
           if-no-files-found: error
+          retention-days: 14
+
+  benchmark:
+    name: Benchmark regression comparison
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout base revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Checkout pull request merge revision
+        uses: actions/checkout@v4
+        with:
+          path: head
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: head/go.mod
+          cache: false
+
+      - name: Install pinned benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+
+      - name: Run base benchmarks
+        working-directory: base
+        run: |
+          go test -run '^$' \
+            -bench '^(BenchmarkFrameworkJSONFieldExtraction|BenchmarkFilterExactJSONValueDeep|BenchmarkFrameworkURLEncodedRequest|BenchmarkFrameworkQuerySelection|BenchmarkSSESendBytes|BenchmarkSSESendCompound|BenchmarkRouteStaticMatch|BenchmarkRouteDynamicMatch|BenchmarkRouteMixedStaticDynamicMatch|BenchmarkBindMultipart|BenchmarkLogLine)$' \
+            -benchmem -benchtime=500ms -count=6 -timeout=10m \
+            | tee "$RUNNER_TEMP/base-bench.txt"
+
+      - name: Run pull request benchmarks
+        working-directory: head
+        run: |
+          go test -run '^$' \
+            -bench '^(BenchmarkFrameworkJSONFieldExtraction|BenchmarkFilterExactJSONValueDeep|BenchmarkFrameworkURLEncodedRequest|BenchmarkFrameworkQuerySelection|BenchmarkSSESendBytes|BenchmarkSSESendCompound|BenchmarkRouteStaticMatch|BenchmarkRouteDynamicMatch|BenchmarkRouteMixedStaticDynamicMatch|BenchmarkBindMultipart|BenchmarkLogLine)$' \
+            -benchmem -benchtime=500ms -count=6 -timeout=10m \
+            | tee "$RUNNER_TEMP/head-bench.txt"
+
+      - name: Compare benchmark results
+        run: |
+          "$(go env GOPATH)/bin/benchstat" -format csv \
+            "$RUNNER_TEMP/base-bench.txt" "$RUNNER_TEMP/head-bench.txt" \
+            > "$RUNNER_TEMP/benchstat.csv"
+          cat "$RUNNER_TEMP/benchstat.csv" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import csv
+          import os
+          import re
+          import sys
+
+          threshold = float(os.environ.get("BENCH_REGRESSION_THRESHOLD", "10"))
+          regressions = []
+          compared_rows = 0
+          header = None
+          with open(os.environ["RUNNER_TEMP"] + "/benchstat.csv", newline="") as source:
+              for row in csv.reader(source):
+                  if not row:
+                      continue
+                  if "vs base" in row:
+                      header = row
+                      continue
+                  if header is None or "vs base" not in header:
+                      continue
+                  record = dict(zip(header, row))
+                  name = record.get("", "")
+                  if "geomean" in name.lower():
+                      continue
+                  compared_rows += 1
+                  delta = record.get("vs base", "")
+                  match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)%", delta)
+                  if match:
+                      change = float(match.group(1))
+                      metric = header[1] if len(header) > 1 else ""
+                      # Higher throughput is better; the other metrics are lower-is-better.
+                      regressed = change < -threshold if metric == "B/s" else change > threshold
+                      if regressed:
+                          regressions.append((name, delta))
+          if compared_rows == 0:
+              print("benchstat CSV contained no comparable benchmark rows")
+              sys.exit(1)
+          if regressions:
+              for name, delta in regressions:
+                  print(f"significant benchmark regression: {name}: {delta}")
+              sys.exit(1)
+          PY
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-comparison
+          path: |
+            ${{ runner.temp }}/base-bench.txt
+            ${{ runner.temp }}/head-bench.txt
+            ${{ runner.temp }}/benchstat.csv
+          if-no-files-found: warn
           retention-days: 14

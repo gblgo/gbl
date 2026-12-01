@@ -14,6 +14,7 @@ import (
 
 // TestJSONNeedsExactFilterAllExactAllocations verifies that index-based change
 // detection consumes the whole value without allocating on the common path.
+// Zero allocations is an intentional hot-path contract, not a portable budget.
 func TestJSONNeedsExactFilterAllExactAllocations(t *testing.T) {
 	data := []byte(` {"map":{"Key":{"value":1}},"slice":[{"value":2},null],"array":[{"value":3},{"value":4}],"custom":{"Value":5},"bytes":"YQ=="} `)
 	typ := reflect.TypeFor[CorrectnessJSONContainers]()
@@ -35,9 +36,9 @@ func TestJSONNeedsExactFilterAllExactAllocations(t *testing.T) {
 	}
 }
 
-// TestFilterExactJSONValueDeepAllocationCount ensures the rewrite itself keeps
-// exactly one shared output-buffer allocation at every depth.
-func TestFilterExactJSONValueDeepAllocationCount(t *testing.T) {
+// TestFilterExactJSONValueDeepAtMostOneAllocation ensures the rewrite itself
+// keeps at most one shared output-buffer allocation at every depth.
+func TestFilterExactJSONValueDeepAtMostOneAllocation(t *testing.T) {
 	typ := reflect.TypeFor[*CorrectnessDeepNode]()
 	_ = jsonStructFieldsOf(reflect.TypeFor[CorrectnessDeepNode]())
 	for _, depth := range []int{64, 512, 1024} {
@@ -51,6 +52,8 @@ func TestFilterExactJSONValueDeepAllocationCount(t *testing.T) {
 	}
 }
 
+// TestDecodeJSONFieldsListIntoAllocations keeps the selected-field fast path
+// allocation-free; this zero-allocation behavior is part of its hot-path contract.
 func TestDecodeJSONFieldsListIntoAllocations(t *testing.T) {
 	body := []byte(`{"id":42,"name":"alice","enabled":true,"noise":"ignored"}`)
 	keys := []string{"id", "name", "enabled"}
@@ -69,6 +72,8 @@ func TestDecodeJSONFieldsListIntoAllocations(t *testing.T) {
 	}
 }
 
+// TestDecodeJSONFieldsTableIntoAllocations keeps the key-table fast path
+// allocation-free; this zero-allocation behavior is part of its hot-path contract.
 func TestDecodeJSONFieldsTableIntoAllocations(t *testing.T) {
 	body := []byte(`{"id":42,"name":"alice","enabled":true,"city":"GZ","country":"CN","email":"a@example.com","phone":"1","status":"ok","role":"user","noise":"ignored"}`)
 	keys := []string{"id", "name", "enabled", "city", "country", "email", "phone", "status", "role"}

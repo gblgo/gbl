@@ -488,27 +488,28 @@ func isMethodExpression(v reflect.Value, t reflect.Type) bool {
 }
 
 // isMethodExpressionName parses a runtime function name independently of its
-// reflected value. Unqualified names, such as a builtin spelling, have no
-// receiver and therefore cannot be method expressions.
+// reflected value. The receiver must match the full package-qualified type
+// identity: comparing only the final component misclassifies ordinary functions
+// from packages whose final import-path element contains a dot.
 func isMethodExpressionName(name string, receiverType reflect.Type) bool {
 	lastDot := strings.LastIndex(name, ".")
 	if lastDot < 0 {
 		return false
 	}
 	prefix := name[:lastDot]
-	receiverDot := strings.LastIndex(prefix, ".")
-	if receiverDot < 0 {
-		return false
-	}
 	receiver, ok := derefType(receiverType)
 	if !ok {
 		return false
 	}
-	runtimeReceiver := prefix[receiverDot+1:]
-	runtimeReceiver = strings.TrimPrefix(runtimeReceiver, "(")
-	runtimeReceiver = strings.TrimSuffix(runtimeReceiver, ")")
-	runtimeReceiver = strings.TrimPrefix(runtimeReceiver, "*")
-	return runtimeReceiver == receiver.Name()
+	identity := receiver.PkgPath() + "." + receiver.Name()
+	pointerIdentity := receiver.PkgPath() + ".(*" + receiver.Name() + ")"
+	return runtimeReceiverHasIdentity(prefix, identity) || runtimeReceiverHasIdentity(prefix, pointerIdentity)
+}
+
+// runtimeReceiverHasIdentity accepts an exact receiver spelling or one with an
+// additional dot-delimited prefix while retaining the complete type identity.
+func runtimeReceiverHasIdentity(runtimeReceiver, identity string) bool {
+	return runtimeReceiver == identity || strings.HasSuffix(runtimeReceiver, "."+identity)
 }
 
 // lookupParamNamesDWARF recovers handler parameter names only from binary DWARF.

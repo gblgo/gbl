@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1121,6 +1122,92 @@ func TestLifecycleShutdownDuringStartupHonorsContext(t *testing.T) {
 			}
 			if e.shutdownDone.Load() {
 				t.Fatal("canceled Shutdown latched shutdownDone")
+			}
+		})
+	}
+}
+
+type lifecycleTestBlockingLogger struct {
+	stage   string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	success atomic.Int32
+}
+
+func (l *lifecycleTestBlockingLogger) Info(msg string, _ ...any) {
+	if msg == startupSuccessMessage {
+		l.success.Add(1)
+	}
+}
+
+func (l *lifecycleTestBlockingLogger) Warn(_ string, _ ...any)  { l.block("warn") }
+func (l *lifecycleTestBlockingLogger) Error(_ string, _ ...any) {}
+func (l *lifecycleTestBlockingLogger) Print(_ string, _ ...any) { l.block("print") }
+
+func (l *lifecycleTestBlockingLogger) block(stage string) {
+	if l.stage != stage {
+		return
+	}
+	l.once.Do(func() {
+		close(l.entered)
+		<-l.release
+	})
+}
+
+func TestLifecycleShutdownClosesListenerDuringBlockedStartupLogger(t *testing.T) {
+	for _, stage := range []string{"print", "warn"} {
+		t.Run(stage, func(t *testing.T) {
+			e := routeTestNewEngine(t)
+			listener := routeTestHoldListener(t)
+			routeTestInjectListener(t, listener)
+			e.cfg.Port = routeTestPort(listener.Addr().String())
+			logger := &lifecycleTestBlockingLogger{
+				stage:   stage,
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			logTestStoreLogger(e, logger)
+
+			runDone := make(chan struct{})
+			var runPanic any
+			go func() {
+				defer close(runDone)
+				runPanic = testCapturePanic(e.run)
+			}()
+			var releaseOnce sync.Once
+			releaseLogger := func() { releaseOnce.Do(func() { close(logger.release) }) }
+			t.Cleanup(func() {
+				releaseLogger()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = e.shutdown(ctx)
+				_ = listener.Close()
+				routeTestWaitDone(t, runDone, "Run blocked in startup Logger")
+			})
+
+			testWait(t, logger.entered, "startup Logger block")
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := e.shutdown(ctx); err != nil {
+				t.Fatalf("Shutdown during blocked startup Logger: %v", err)
+			}
+			if !e.shutdownDone.Load() {
+				t.Fatal("Shutdown did not complete while startup Logger was blocked")
+			}
+			rebound, err := net.Listen("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatalf("startup listener remained bound after Shutdown: %v", err)
+			}
+			_ = rebound.Close()
+
+			releaseLogger()
+			routeTestWaitDone(t, runDone, "Run after startup Logger release")
+			if runPanic != nil {
+				t.Fatalf("Run panicked after startup Shutdown: %v", runPanic)
+			}
+			if got := logger.success.Load(); got != 0 {
+				t.Fatalf("startup success logs after Shutdown = %d, want 0", got)
 			}
 		})
 	}

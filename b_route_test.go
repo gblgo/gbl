@@ -1236,6 +1236,56 @@ type routeTestExtendedWriter interface {
 
 func routeTestCountMismatchHandler(id string, count int) string { return id }
 
+func TestRouteGroupJoinsPathSeparators(t *testing.T) {
+	tests := []struct {
+		prefix string
+		path   string
+		want   string
+	}{
+		{prefix: "", path: "users", want: "users"},
+		{prefix: "/api", path: "users", want: "/api/users"},
+		{prefix: "/api", path: "/users", want: "/api/users"},
+		{prefix: "/api/", path: "/users", want: "/api/users"},
+		{prefix: "/", path: "users", want: "/users"},
+		{prefix: "/api", path: "", want: "/api"},
+		{prefix: "/api/", path: "", want: "/api/"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.prefix+"+"+tt.path, func(t *testing.T) {
+			if got := joinGroupPath(tt.prefix, tt.path); got != tt.want {
+				t.Fatalf("joinGroupPath(%q, %q) = %q, want %q", tt.prefix, tt.path, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRouteGroupVerbsUseJoinedPath(t *testing.T) {
+	tests := []struct {
+		name     string
+		register func(RouteGroup, string, any)
+	}{
+		{name: "GET", register: func(g RouteGroup, path string, fn any) { g.Get(path, fn) }},
+		{name: "HEAD", register: func(g RouteGroup, path string, fn any) { g.Head(path, fn) }},
+		{name: "POST", register: func(g RouteGroup, path string, fn any) { g.Post(path, fn) }},
+		{name: "PUT", register: func(g RouteGroup, path string, fn any) { g.Put(path, fn) }},
+		{name: "PATCH", register: func(g RouteGroup, path string, fn any) { g.Patch(path, fn) }},
+		{name: "DELETE", register: func(g RouteGroup, path string, fn any) { g.Delete(path, fn) }},
+		{name: "OPTIONS", register: func(g RouteGroup, path string, fn any) { g.Options(path, fn) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := routeTestNewEngine(t)
+			tt.register(e.group("/api/"), "users", func() {})
+			if len(e.routeMetaSlice) != 1 {
+				t.Fatalf("queued routes = %d, want 1", len(e.routeMetaSlice))
+			}
+			if got := e.routeMetaSlice[0].path; got != "/api/users" {
+				t.Fatalf("registered path = %q, want /api/users", got)
+			}
+		})
+	}
+}
+
 func TestRouteGenerationRejectsInvalidHandlers(t *testing.T) {
 	receiver := &routeTestMethodReceiver{}
 	tests := []struct {
