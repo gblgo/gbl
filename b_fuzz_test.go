@@ -108,6 +108,52 @@ func FuzzJSONExactValidationNoPanic(f *testing.F) {
 	})
 }
 
+func FuzzDecodeJSONFieldsIntoStateValidation(f *testing.F) {
+	for _, seed := range []string{
+		`{}`, `{"a":1}`, `{"\u0061":1,"a":2}`, `{"a":{"b":[true,null,"x"]}}`,
+		`null`, ` [] `, `{"a":}`, `{"a":01}`, `{"a":[1,]}`, `{"a":1,}`, `{"a":1}x`,
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fields := make(map[string]json.RawMessage)
+		_, err := decodeJSONFieldsIntoState(data, []string{"a"}, nil, fields)
+		if !json.Valid(data) {
+			var raw json.RawMessage
+			wantErr := json.Unmarshal(data, &raw)
+			var wantSyntax *json.SyntaxError
+			if !errors.As(wantErr, &wantSyntax) {
+				t.Fatalf("standard error = %v, want *json.SyntaxError", wantErr)
+			}
+			var gotSyntax *json.SyntaxError
+			if !errors.As(err, &gotSyntax) || gotSyntax.Offset != wantSyntax.Offset {
+				t.Fatalf("error = %v, want syntax offset %d for %q", err, wantSyntax.Offset, data)
+			}
+			return
+		}
+		if err == nil {
+			return
+		}
+		index := skipJSONSpace(data, 0)
+		if index+4 <= len(data) && bytes.Equal(data[index:index+4], []byte("null")) &&
+			skipJSONSpace(data, index+4) == len(data) {
+			if !errors.Is(err, multipleRequireError) {
+				t.Fatalf("null error = %v, want multipleRequireError", err)
+			}
+			return
+		}
+		if index < len(data) && data[index] == '{' {
+			if !errors.Is(err, errJSONDuplicateLimit) {
+				t.Fatalf("valid object error = %v, want duplicate limit", err)
+			}
+			return
+		}
+		if err == nil || err.Error() != "invalid JSON body: expected an object" {
+			t.Fatalf("valid non-object error = %v, want expected-object error", err)
+		}
+	})
+}
+
 // fuzzJSONObject preserves duplicate members and their order so the independent
 // oracle can retain the standard decoder's first-type-error behavior.
 type fuzzJSONObject []fuzzJSONMember
