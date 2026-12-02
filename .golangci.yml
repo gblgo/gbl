@@ -1,0 +1,13 @@
+version: "2"
+
+linters:
+  exclusions:
+    # Test files are exempt from the cleanup categories below until the final
+    # unified test pass removes them; vet keeps running on tests.
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - ineffassign
+          - staticcheck
+          - unused
