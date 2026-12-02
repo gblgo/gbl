@@ -44,6 +44,52 @@ const maxQueryParameters = 10000
 // errQueryParameterLimit reports a query that exceeds the shared parameter limit.
 var errQueryParameterLimit = errors.New("number of URL query parameters exceeded limit")
 
+// errQuerySemicolon reports a semicolon used as a separator. Semicolons are no
+// longer valid query delimiters in Go's net/url, and the framework rejects them
+// consistently for URL queries and urlencoded bodies.
+var errQuerySemicolon = errors.New("invalid semicolon separator in query")
+
+// validPercentEscapes reports whether every '%' starts a two-digit hex escape.
+// It lets the selective query path reject malformed percent escapes in unrelated
+// values without decoding them, preserving the zero-allocation noise fast path.
+func validPercentEscapes(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '%' {
+			continue
+		}
+		if i+2 >= len(raw) || !isHexDigit(raw[i+1]) || !isHexDigit(raw[i+2]) {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+// isHexDigit reports whether b is an ASCII hexadecimal digit.
+func isHexDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+}
+
+// splitStrictQueryPair splits one non-empty raw pair and rejects the malformed
+// syntax that urlencoded bodies have historically refused: semicolons and
+// invalid percent escapes. It validates values for every pair, including ones
+// the selective binding does not want, so query and body parsing agree on what
+// counts as a malformed request.
+func splitStrictQueryPair(part string) (rawKey, rawValue string, err error) {
+	if strings.Contains(part, ";") {
+		return empty, empty, errQuerySemicolon
+	}
+	rawKey, rawValue, _ = strings.Cut(part, "=")
+	if !validPercentEscapes(rawKey) || !validPercentEscapes(rawValue) {
+		// Reuse net/url's exact error text on the cold invalid path.
+		if _, err = url.QueryUnescape(rawKey); err == nil {
+			_, err = url.QueryUnescape(rawValue)
+		}
+		return empty, empty, err
+	}
+	return rawKey, rawValue, nil
+}
+
 // queryWithinParameterLimit applies the shared query limit with a short-input fast path.
 func queryWithinParameterLimit(raw string) bool {
 	if len(raw) < maxQueryParameters {
@@ -61,10 +107,13 @@ func queryMapCapacity(raw string, base int) int {
 }
 
 // parseAllQuery adds every valid query pair to pooled request-scoped storage.
+// This is the Context.Query accessor path, which has no error channel, so it
+// keeps net/http's tolerant pair skipping. Request binding never uses this path:
+// parseQuery/mergeQueryViews/appendQueryValues reject malformed syntax instead.
 func (form *pooledForm) parseAllQuery(raw string) {
 	iterator := queryIterator{raw: raw}
 	for {
-		key, value, ok := iterator.nextDecoded()
+		key, value, ok := iterator.nextDecodedTolerant()
 		if !ok {
 			return
 		}
@@ -72,16 +121,21 @@ func (form *pooledForm) parseAllQuery(raw string) {
 	}
 }
 
-// appendQueryValues decodes every valid query pair into dst unless the limit is exceeded.
-func appendQueryValues(dst url.Values, raw string) {
+// appendQueryValues decodes every query pair into dst unless the limit is
+// exceeded. Malformed pairs return an error so query parameters follow the same
+// strict contract as urlencoded bodies.
+func appendQueryValues(dst url.Values, raw string) error {
 	if !queryWithinParameterLimit(raw) {
-		return
+		return nil
 	}
 	iterator := queryIterator{raw: raw}
 	for {
-		key, value, ok := iterator.nextDecoded()
+		key, value, ok, err := iterator.nextDecodedStrict()
+		if err != nil {
+			return err
+		}
 		if !ok {
-			return
+			return nil
 		}
 		dst[key] = append(dst[key], value)
 	}
@@ -95,16 +149,20 @@ func appendFormValues(dst, src url.Values) {
 }
 
 // mergeQueryViews appends the complete query to the native Form view and only
-// query-only planned keys to the independent binding selection.
-func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, keys requestKeySet) {
+// query-only planned keys to the independent binding selection. Malformed query
+// syntax returns an error so the request is rejected like a urlencoded body.
+func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, keys requestKeySet) error {
 	if !queryWithinParameterLimit(r.URL.RawQuery) {
-		return
+		return nil
 	}
 	iterator := queryIterator{raw: r.URL.RawQuery}
 	for {
-		key, value, ok := iterator.nextDecoded()
+		key, value, ok, err := iterator.nextDecodedStrict()
+		if err != nil {
+			return err
+		}
 		if !ok {
-			return
+			return nil
 		}
 		native[key] = append(native[key], value)
 		if _, wanted := keys[key]; !wanted {
@@ -140,9 +198,11 @@ func (it *queryIterator) next() (string, bool) {
 	return it.raw[start:], true
 }
 
-// nextDecoded skips empty, malformed and semicolon-containing pairs, matching
-// the tolerant behavior of net/http URL query parsing.
-func (it *queryIterator) nextDecoded() (string, string, bool) {
+// nextDecodedTolerant skips empty, malformed and semicolon-containing pairs. It
+// is used only by Context.Query, which has no error channel; the request
+// parameter pipeline uses nextDecodedStrict instead so URL queries and
+// urlencoded bodies reject the same malformed input.
+func (it *queryIterator) nextDecodedTolerant() (string, string, bool) {
 	for {
 		part, ok := it.next()
 		if !ok {
@@ -167,33 +227,63 @@ func (it *queryIterator) nextDecoded() (string, string, bool) {
 	}
 }
 
-// nextSelected returns only decoded pairs present in keys. The key is decoded
-// before lookup, but unrelated values are never decoded.
-func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool) {
+// nextDecodedStrict decodes the next query pair and rejects malformed syntax.
+// It shares splitStrictQueryPair with the urlencoded body parsers, so a
+// semicolon or invalid percent escape yields the same error on both sides.
+func (it *queryIterator) nextDecodedStrict() (string, string, bool, error) {
 	for {
 		part, ok := it.next()
 		if !ok {
-			return empty, empty, false
+			return empty, empty, false, nil
 		}
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, _ := strings.Cut(part, "=")
-		if strings.Contains(part, ";") {
-			continue
+		rawKey, rawValue, err := splitStrictQueryPair(part)
+		if err != nil {
+			return empty, empty, false, err
 		}
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil {
+			return empty, empty, false, err
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			return empty, empty, false, err
+		}
+		return key, value, true, nil
+	}
+}
+
+// nextSelected returns only decoded pairs present in keys and rejects malformed
+// syntax anywhere in the query. Unselected values are validated by
+// validPercentEscapes without being decoded, so strictness does not add an
+// allocation for unrelated escaped noise.
+func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool, error) {
+	for {
+		part, ok := it.next()
+		if !ok {
+			return empty, empty, false, nil
+		}
+		if part == empty {
 			continue
+		}
+		rawKey, rawValue, err := splitStrictQueryPair(part)
+		if err != nil {
+			return empty, empty, false, err
+		}
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			return empty, empty, false, err
 		}
 		if _, wanted := keys[key]; !wanted {
 			continue
 		}
 		value, err := url.QueryUnescape(rawValue)
 		if err != nil {
-			continue
+			return empty, empty, false, err
 		}
-		return key, value, true
+		return key, value, true, nil
 	}
 }
 
@@ -285,16 +375,21 @@ func (form *pooledForm) appendValue(key, value string) {
 	form.values[key] = set.values
 }
 
-// parseQuery selects request query values into the same pool used for form bodies.
-func (form *pooledForm) parseQuery(r *http.Request, keys requestKeySet) {
+// parseQuery selects request query values into the same pool used for form
+// bodies. It uses the strict parser: semicolons and invalid percent escapes are
+// rejected just like the urlencoded body parser.
+func (form *pooledForm) parseQuery(r *http.Request, keys requestKeySet) error {
 	if len(keys) == 0 || r.URL.RawQuery == empty || !queryWithinParameterLimit(r.URL.RawQuery) {
-		return
+		return nil
 	}
 	iterator := queryIterator{raw: r.URL.RawQuery}
 	for {
-		key, value, ok := iterator.nextSelected(keys)
+		key, value, ok, err := iterator.nextSelected(keys)
+		if err != nil {
+			return err
+		}
 		if !ok {
-			return
+			return nil
 		}
 		form.appendValue(key, value)
 	}
@@ -394,9 +489,9 @@ func (form *pooledForm) parseOwned(keys requestKeySet) error {
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, _ := strings.Cut(part, "=")
-		if strings.Contains(part, ";") {
-			return errors.New("invalid semicolon separator in query")
+		rawKey, rawValue, err := splitStrictQueryPair(part)
+		if err != nil {
+			return err
 		}
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil {
@@ -441,9 +536,9 @@ func (form *pooledForm) parseNativeAndSelected(
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, _ := strings.Cut(part, "=")
-		if strings.Contains(part, ";") {
-			return nil, errors.New("invalid semicolon separator in query")
+		rawKey, rawValue, err := splitStrictQueryPair(part)
+		if err != nil {
+			return nil, err
 		}
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil {

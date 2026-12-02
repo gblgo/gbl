@@ -179,6 +179,10 @@ func TestEngineSetConfigRejectsInvalidWithoutPublishing(t *testing.T) {
 	}{
 		{name: "nil config", reason: "gbl: SetConfig requires a non-nil Config"},
 		{name: "empty port", input: &Config{}, reason: "gbl: SetConfig requires a non-empty Port"},
+		{name: "non-numeric port", input: &Config{Port: "http"}, reason: "gbl: SetConfig Port must be a decimal number between 0 and 65535"},
+		{name: "port with whitespace", input: &Config{Port: "80 80"}, reason: "gbl: SetConfig Port must be a decimal number between 0 and 65535"},
+		{name: "port above range", input: &Config{Port: "65536"}, reason: "gbl: SetConfig Port must be a decimal number between 0 and 65535"},
+		{name: "port too many digits", input: &Config{Port: "000000"}, reason: "gbl: SetConfig Port must be a decimal number between 0 and 65535"},
 		{name: "negative read timeout", input: &Config{Port: "8080", ReadTimeout: -time.Nanosecond}, reason: "gbl: SetConfig ReadTimeout must not be negative"},
 		{name: "negative read header timeout", input: &Config{Port: "8080", ReadHeaderTimeout: -time.Nanosecond}, reason: "gbl: SetConfig ReadHeaderTimeout must not be negative"},
 		{name: "negative write timeout", input: &Config{Port: "8080", WriteTimeout: -time.Nanosecond}, reason: "gbl: SetConfig WriteTimeout must not be negative"},
@@ -215,7 +219,7 @@ func TestEngineSetConfigRejectsInvalidWithoutPublishing(t *testing.T) {
 			}
 
 			recovered = configTestPanicValue(func() { e.setConfig(&Config{Port: "9090"}) })
-			if recovered != "gbl.SetConfig may only be called once" {
+			if recovered != "gbl: SetConfig may only be called once" {
 				t.Fatalf("valid SetConfig after invalid call panic = %#v", recovered)
 			}
 			if e.cfg != before || *e.cfg != beforeValue {
@@ -264,7 +268,7 @@ func TestEngineSetConfigClaimsSlotConcurrently(t *testing.T) {
 				}
 				continue
 			}
-			if got.recovered != "gbl.SetConfig may only be called once" {
+			if got.recovered != "gbl: SetConfig may only be called once" {
 				t.Fatalf("concurrent SetConfig panic = %#v", got.recovered)
 			}
 		case <-time.After(2 * time.Second):
@@ -286,7 +290,7 @@ func TestEngineSetConfigChecksFreezeBeforeClaim(t *testing.T) {
 	e.runState.Store(runStateStarting)
 
 	recovered := configTestPanicValue(func() { e.setConfig(nil) })
-	const frozen = "gbl.SetConfig must be called before Run; the engine is read-only while serving"
+	const frozen = "gbl: SetConfig must be called before Run; the engine is read-only while serving"
 	if recovered != frozen {
 		t.Fatalf("frozen SetConfig panic = %#v, want %q", recovered, frozen)
 	}
@@ -331,7 +335,7 @@ func TestSetConfigIsFrozenAfterRunClaim(t *testing.T) {
 	before := e.cfg
 
 	recovered := configTestPanicValue(func() { SetConfig(nil) })
-	const frozen = "gbl.SetConfig must be called before Run; the engine is read-only while serving"
+	const frozen = "gbl: SetConfig must be called before Run; the engine is read-only while serving"
 	if recovered != frozen {
 		t.Fatalf("SetConfig panic = %#v, want %q", recovered, frozen)
 	}
@@ -405,7 +409,7 @@ func TestPublicSizeSettersOnlyOnce(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.set(1)
 			recovered := testRequirePanic(t, func() { tt.set(2) })
-			if recovered != "gbl."+tt.name+" may only be called once" {
+			if recovered != "gbl: "+tt.name+" may only be called once" {
 				t.Fatalf("second %s panic = %#v", tt.name, recovered)
 			}
 		})
@@ -442,8 +446,8 @@ func TestPublicRegistrationConfigurationAndMiddleware(t *testing.T) {
 	})
 	Get("/public/:id", func(id int) string { return strconv.Itoa(id) })
 	Group("/group").Get("/value", func() string { return "group" })
-	RegisterPanicProcessor(func(any) (any, HttpStatus) {
-		return "public panic handled", HttpStatus(http.StatusTeapot)
+	RegisterPanicProcessor(func(any) (any, HTTPStatus) {
+		return "public panic handled", HTTPStatus(http.StatusTeapot)
 	})
 	Get("/panic", func() { panic("public panic") })
 	e.generateRoute()
@@ -489,7 +493,7 @@ func TestPublicRegistrationConfigurationAndMiddleware(t *testing.T) {
 func TestPublicRunAndShutdown(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
 	listener := routeTestHoldListener(t)
-	routeTestInjectListener(t, listener)
+	routeTestInjectListener(t, e, listener)
 	SetConfig(&Config{
 		Port:              routeTestPort(listener.Addr().String()),
 		ReadTimeout:       2 * time.Second,
@@ -648,7 +652,7 @@ func TestPublicSizeSettersRejectNonPositiveValues(t *testing.T) {
 					t.Fatalf("rejected size %d changed limit from %d to %d", size, before, after)
 				}
 				panicValue = testRequirePanic(t, func() { tt.set(1) })
-				if panicValue != "gbl."+tt.api+" may only be called once" {
+				if panicValue != "gbl: "+tt.api+" may only be called once" {
 					t.Fatalf("valid setter after invalid call panic = %#v", panicValue)
 				}
 				if after := tt.current(); after != before {
@@ -661,8 +665,8 @@ func TestPublicSizeSettersRejectNonPositiveValues(t *testing.T) {
 
 func TestPublicPanicProcessorAllowsNil(t *testing.T) {
 	e := publicTestUseDefaultEngine(t)
-	RegisterPanicProcessor(func(any) (any, HttpStatus) {
-		return "temporary", HttpStatus(http.StatusTeapot)
+	RegisterPanicProcessor(func(any) (any, HTTPStatus) {
+		return "temporary", HTTPStatus(http.StatusTeapot)
 	})
 	RegisterPanicProcessor(nil)
 	if e.panicProcessor != nil {
@@ -685,8 +689,8 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 	Use(func(*Context) {})
 	group := Group("/frozen")
 	group.GroupUse(func(*Context) {})
-	RegisterPanicProcessor(func(any) (any, HttpStatus) {
-		return "original", HttpStatus(http.StatusTeapot)
+	RegisterPanicProcessor(func(any) (any, HTTPStatus) {
+		return "original", HTTPStatus(http.StatusTeapot)
 	})
 	Get("/frozen", func() string { return "ok" })
 	SetCorsConfig(&CorsConfig{AllowedOrigins: []string{"https://example.com"}})
@@ -703,17 +707,17 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 		call func()
 		want string
 	}{
-		{"Use", func() { Use(func(*Context) {}) }, "gbl.Use"},
-		{"GroupUse", func() { group.GroupUse(func(*Context) {}) }, "gbl.GroupUse"},
-		{"SetConfig nil", func() { SetConfig(nil) }, "gbl.SetConfig"},
-		{"CORS config", func() { SetCorsConfig(nil) }, "gbl.SetCorsConfig"},
+		{"Use", func() { Use(func(*Context) {}) }, "gbl: Use"},
+		{"GroupUse", func() { group.GroupUse(func(*Context) {}) }, "gbl: GroupUse"},
+		{"SetConfig nil", func() { SetConfig(nil) }, "gbl: SetConfig"},
+		{"CORS config", func() { SetCorsConfig(nil) }, "gbl: SetCorsConfig"},
 		{"panic processor", func() {
-			RegisterPanicProcessor(func(any) (any, HttpStatus) { return "replacement", HttpStatus(http.StatusOK) })
-		}, "gbl.RegisterPanicProcessor"},
-		{"nil panic processor", func() { RegisterPanicProcessor(nil) }, "gbl.RegisterPanicProcessor"},
-		{"body limit", func() { SetMaxBodySize(2048) }, "gbl.SetMaxBodySize"},
-		{"file limit", func() { SetMaxFileSize(1024) }, "gbl.SetMaxFileSize"},
-		{"upload limit", func() { SetMaxUploadFileSize(512) }, "gbl.SetMaxUploadFileSize"},
+			RegisterPanicProcessor(func(any) (any, HTTPStatus) { return "replacement", HTTPStatus(http.StatusOK) })
+		}, "gbl: RegisterPanicProcessor"},
+		{"nil panic processor", func() { RegisterPanicProcessor(nil) }, "gbl: RegisterPanicProcessor"},
+		{"body limit", func() { SetMaxBodySize(2048) }, "gbl: SetMaxBodySize"},
+		{"file limit", func() { SetMaxFileSize(1024) }, "gbl: SetMaxFileSize"},
+		{"upload limit", func() { SetMaxUploadFileSize(512) }, "gbl: SetMaxUploadFileSize"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -740,7 +744,7 @@ func TestPublicAssemblingAPIsFreezeAfterRunClaim(t *testing.T) {
 		t.Fatal("rejected size setter changed a frozen limit")
 	}
 	body, status := e.panicProcessor("panic")
-	if body != "original" || status != HttpStatus(http.StatusTeapot) {
+	if body != "original" || status != HTTPStatus(http.StatusTeapot) {
 		t.Fatalf("frozen panic processor = (%v, %d), want (original, 418)", body, status)
 	}
 }
@@ -823,19 +827,19 @@ func routeTestHoldListener(t *testing.T) net.Listener {
 }
 
 // routeTestInjectListener makes Run serve on an already-held listener. The
-// returned channel closes when Run reaches the netListen seam.
-func routeTestInjectListener(t *testing.T, listener net.Listener) <-chan struct{} {
+// returned channel closes when Run reaches the engine's netListen seam.
+func routeTestInjectListener(t *testing.T, e *engine, listener net.Listener) <-chan struct{} {
 	t.Helper()
 	called := make(chan struct{})
-	original := netListen
-	netListen = func(network, address string) (net.Listener, error) {
+	original := e.netListen
+	e.netListen = func(network, address string) (net.Listener, error) {
 		close(called)
 		if network != "tcp" || address != ":"+routeTestPort(listener.Addr().String()) {
 			return nil, fmt.Errorf("unexpected Listen(%q, %q) for held listener", network, address)
 		}
 		return listener, nil
 	}
-	t.Cleanup(func() { netListen = original })
+	t.Cleanup(func() { e.netListen = original })
 	return called
 }
 
@@ -876,7 +880,7 @@ func routeTestStartServer(t *testing.T, e *engine, listener net.Listener) *route
 	t.Helper()
 	address := listener.Addr().String()
 	e.cfg.Port = routeTestPort(address)
-	routeTestInjectListener(t, listener)
+	routeTestInjectListener(t, e, listener)
 	server := &routeTestStartedServer{engine: e, address: address, done: make(chan struct{})}
 	go func() {
 		defer close(server.done)
@@ -1059,9 +1063,7 @@ func TestLifecycleShutdownObservesCompletionWhileWaiting(t *testing.T) {
 	e.runState.Store(runStateRunning)
 	server, _ := lifecycleTestActiveServer(t)
 	e.server = server
-	previous := shutdownStart
-	shutdownStart = func() { e.shutdownDone.Store(true) }
-	t.Cleanup(func() { shutdownStart = previous })
+	e.shutdownStart = func() { e.shutdownDone.Store(true) }
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -1074,7 +1076,7 @@ func TestLifecycleAssemblingRejectedAfterRunClaim(t *testing.T) {
 	e := routeTestNewEngine(t)
 	e.runState.Store(runStateStarting)
 	panicValue := testRequirePanic(t, func() { e.assertAssembling("SetConfig") })
-	if panicValue != "gbl.SetConfig must be called before Run; the engine is read-only while serving" {
+	if panicValue != "gbl: SetConfig must be called before Run; the engine is read-only while serving" {
 		t.Fatalf("assertAssembling panic = %#v", panicValue)
 	}
 }
@@ -1160,7 +1162,7 @@ func TestLifecycleShutdownClosesListenerDuringBlockedStartupLogger(t *testing.T)
 		t.Run(stage, func(t *testing.T) {
 			e := routeTestNewEngine(t)
 			listener := routeTestHoldListener(t)
-			routeTestInjectListener(t, listener)
+			routeTestInjectListener(t, e, listener)
 			e.cfg.Port = routeTestPort(listener.Addr().String())
 			logger := &lifecycleTestBlockingLogger{
 				stage:   stage,
@@ -1240,7 +1242,7 @@ func TestLifecycleConcurrentRunRejectsAllButOne(t *testing.T) {
 
 	e := routeTestNewEngine(t)
 	listener := routeTestHoldListener(t)
-	routeTestInjectListener(t, listener)
+	routeTestInjectListener(t, e, listener)
 	certPath, keyPath := routeTestWriteTLSKeyPair(t)
 	cfg := *e.cfg
 	cfg.Port = routeTestPort(listener.Addr().String())
@@ -1317,7 +1319,7 @@ func TestLifecycleConcurrentRunRejectsAllButOne(t *testing.T) {
 func TestLifecycleShutdownDuringStartupIsNotLost(t *testing.T) {
 	e := routeTestNewEngine(t)
 	listener := routeTestHoldListener(t)
-	listenerInjected := routeTestInjectListener(t, listener)
+	listenerInjected := routeTestInjectListener(t, e, listener)
 	certPath, keyPath := routeTestWriteTLSKeyPair(t)
 	cfg := *e.cfg
 	cfg.Port = routeTestPort(listener.Addr().String())
@@ -1332,9 +1334,7 @@ func TestLifecycleShutdownDuringStartupIsNotLost(t *testing.T) {
 
 	shutdownEntered := make(chan struct{})
 	var shutdownEnterOnce sync.Once
-	previousShutdownStart := shutdownStart
-	shutdownStart = func() { shutdownEnterOnce.Do(func() { close(shutdownEntered) }) }
-	t.Cleanup(func() { shutdownStart = previousShutdownStart })
+	e.shutdownStart = func() { shutdownEnterOnce.Do(func() { close(shutdownEntered) }) }
 
 	shutdownResult := make(chan error, 1)
 	go func() {
@@ -1625,7 +1625,7 @@ func TestLifecycleShutdownDoneLatchesDuringCall(t *testing.T) {
 			}
 
 			entered := make(chan struct{})
-			coverageSeamReplace(t, &shutdownStart, func() { close(entered) })
+			e.shutdownStart = func() { close(entered) }
 			result := make(chan error, 1)
 			go func() { result <- e.shutdown(ctx) }()
 			select {
@@ -1765,7 +1765,7 @@ func TestLifecycleTLSStartupErrorPanicsBeforePublish(t *testing.T) {
 		t.Fatalf("write invalid key: %v", err)
 	}
 	listener := routeTestHoldListener(t)
-	routeTestInjectListener(t, listener)
+	routeTestInjectListener(t, e, listener)
 	cfg := *e.cfg
 	cfg.Port = routeTestPort(listener.Addr().String())
 	cfg.CertFile = certPath

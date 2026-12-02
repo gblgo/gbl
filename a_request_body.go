@@ -20,9 +20,9 @@ import (
 type ByteSize int
 
 var (
-	// requestBodyTooLargeError is surfaced when an incoming body exceeds the
+	// errRequestBodyTooLarge is surfaced when an incoming body exceeds the
 	// configured cap.
-	requestBodyTooLargeError = errors.New("request body too large")
+	errRequestBodyTooLarge = errors.New("request body too large")
 	// maxBodySize is the live total request body cap, read per request.
 	maxBodySize atomic.Int64
 	// maxFileMemory is the live multipart file-content memory threshold, read per
@@ -106,6 +106,11 @@ func releaseBodyBuffer(buf *bytes.Buffer) {
 	if buf.Cap() > maxPooledBodyCapacity {
 		return
 	}
+	// 归还前清零已写入区间：JSON 体常含密码/令牌，仅 Reset 会让明文一直留在
+	// 池化底层数组里，直到被下一次请求覆盖或 GC。1MiB 上限内 memclr 是线性
+	// 内存带宽操作，相对读取/解析请求体的成本可以忽略；超过上限的缓冲直接
+	// 丢弃，不进入池，因此无需清零。
+	clear(buf.Bytes())
 	buf.Reset()
 	bodyBufferPool.Put(buf)
 }
@@ -121,7 +126,7 @@ func SetMaxBodySize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxBodySize")
 	if !defaultEngine.maxBodySizeSet.CompareAndSwap(false, true) {
 		unlock()
-		defaultEngine.failStartup("gbl.SetMaxBodySize may only be called once")
+		defaultEngine.failStartup("gbl: SetMaxBodySize may only be called once")
 		return
 	}
 	if size <= 0 {
@@ -142,7 +147,7 @@ func SetMaxFileSize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxFileSize")
 	if !defaultEngine.maxFileSizeSet.CompareAndSwap(false, true) {
 		unlock()
-		defaultEngine.failStartup("gbl.SetMaxFileSize may only be called once")
+		defaultEngine.failStartup("gbl: SetMaxFileSize may only be called once")
 		return
 	}
 	if size <= 0 {
@@ -165,7 +170,7 @@ func SetMaxUploadFileSize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxUploadFileSize")
 	if !defaultEngine.maxUploadFileSizeSet.CompareAndSwap(false, true) {
 		unlock()
-		defaultEngine.failStartup("gbl.SetMaxUploadFileSize may only be called once")
+		defaultEngine.failStartup("gbl: SetMaxUploadFileSize may only be called once")
 		return
 	}
 	if size <= 0 {
@@ -307,7 +312,7 @@ func prepareRequestBody(w http.ResponseWriter, r *http.Request) error {
 
 	limit := requestBodyLimit()
 	if r.ContentLength > limit {
-		return requestBodyTooLargeError
+		return errRequestBodyTooLarge
 	}
 	wrapRequestBody(w, r, limit)
 	return nil

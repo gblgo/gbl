@@ -137,8 +137,8 @@ func FuzzDecodeJSONFieldsIntoStateValidation(f *testing.F) {
 		index := skipJSONSpace(data, 0)
 		if index+4 <= len(data) && bytes.Equal(data[index:index+4], []byte("null")) &&
 			skipJSONSpace(data, index+4) == len(data) {
-			if !errors.Is(err, multipleRequireError) {
-				t.Fatalf("null error = %v, want multipleRequireError", err)
+			if !errors.Is(err, errMultipleRequire) {
+				t.Fatalf("null error = %v, want errMultipleRequire", err)
 			}
 			return
 		}

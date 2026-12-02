@@ -15,7 +15,19 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 )
+
+// unsafeBytesString returns a transient string view over b for lookups and
+// parsing inputs. The result must not be retained or stored: the caller only
+// uses it as a map key or as a strconv argument, so the body buffer may be
+// recycled immediately afterwards.
+func unsafeBytesString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
 
 // This file holds JSON field selection and exact struct decoding.
 
@@ -112,7 +124,7 @@ func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 	index := skipJSONSpace(body, 0)
 	if index+4 <= len(body) && bytes.Equal(body[index:index+4], []byte("null")) &&
 		skipJSONSpace(body, index+4) == len(body) {
-		return nil, multipleRequireError
+		return nil, errMultipleRequire
 	}
 	if index == len(body) || body[index] != '{' {
 		if !json.Valid(body) {
@@ -476,7 +488,10 @@ func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.V
 			if !utf8.Valid(raw) {
 				return false
 			}
-			fieldIndex, exists = plan.byName[string(raw)]
+			// 键只作为查表输入，不会保存到结果里；用零拷贝的临时字符串查表，
+			// 避免每个字段都产生一次 string(raw) 分配。该视图不得逃逸出本次
+			// map 查找。
+			fieldIndex, exists = plan.byName[unsafeBytesString(raw)]
 		}
 		if !exists {
 			if !p.validRawValue() {
@@ -529,12 +544,23 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 	switch kind := t.Kind(); kind {
 	case reflect.String:
 		start := p.index
-		valid, _ := p.validString()
+		valid, escaped := p.validString()
 		if !valid {
 			return false
 		}
+		raw := p.data[start:p.index]
+		if !escaped {
+			// 无转义时直接按字节切片构造目标字符串。必须复制：结果会在请求
+			// 结束后继续由调用方持有，而请求体缓冲随后会归还池并被覆写，
+			// 不能用 unsafe.String 别名底层数组。这里仍省掉了 json.Unmarshal
+			// 的接口装箱和反射路径，每次字符串字段只保留一次所有权复制。
+			dst.SetString(string(raw[1 : len(raw)-1]))
+			return true
+		}
 		var value string
-		_ = json.Unmarshal(p.data[start:p.index], &value)
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return false
+		}
 		dst.SetString(value)
 		return true
 	case reflect.Bool:
@@ -554,7 +580,9 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 		if !p.validNumber() {
 			return false
 		}
-		number := string(p.data[start:p.index])
+		// 数字只作为 strconv 的临时输入，函数返回后不再保留，因此可以零拷贝
+		// 转换，避免为每个数字字段分配一个 string。
+		number := unsafeBytesString(p.data[start:p.index])
 		switch kind {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			value, err := strconv.ParseInt(number, 10, t.Bits())

@@ -51,7 +51,8 @@ func writeSSEData(w http.ResponseWriter, data []byte) error {
 }
 
 func buildDWARFIndex() map[string]dwarfParamNames {
-	return buildDWARFIndexFor(nil)
+	index, _ := buildDWARFIndexFor(nil)
+	return index
 }
 
 func jsonNeedsExactFilter(data []byte, t reflect.Type) bool {
@@ -167,7 +168,10 @@ func queryValuesForSet(r *http.Request, keys requestKeySet) url.Values {
 	var values url.Values
 	iterator := queryIterator{raw: r.URL.RawQuery}
 	for {
-		key, value, ok := iterator.nextSelected(keys)
+		key, value, ok, err := iterator.nextSelected(keys)
+		if err != nil {
+			return nil
+		}
 		if !ok {
 			break
 		}

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -46,6 +47,8 @@ type engine struct {
 	configSet atomic.Bool
 	// corsSet records whether SetCORS claimed its single configuration slot.
 	corsSet atomic.Bool
+	// compressSet records whether SetCompress claimed its single policy slot.
+	compressSet atomic.Bool
 	// maxBodySizeSet records whether the body limit was installed.
 	maxBodySizeSet atomic.Bool
 	// maxFileSizeSet records whether the multipart memory limit was installed.
@@ -63,6 +66,10 @@ type engine struct {
 	cors *CorsConfig
 	// dwarfIndex maps file:line positions to parameter names recovered from binary DWARF.
 	dwarfIndex map[string]dwarfParamNames
+	// dwarfIndexErr records why the last DWARF index build failed, so route
+	// generation can report the real cause instead of the generic stripped-DWARF
+	// guidance. It is written and read only during serial route generation.
+	dwarfIndexErr error
 	// handler positions collected before generation so DWARF indexes only relevant entries
 	dwarfTargets map[string]struct{}
 	// paramNameResolver lets tests force the production DWARF path explicitly.
@@ -76,6 +83,16 @@ type engine struct {
 	hijacks *hijackRegistry
 	// cancels streamCtx so long-lived SSE handlers can drain
 	cancelStreams context.CancelFunc
+
+	// Process and network seams are per-engine so tests can inject failures on
+	// an isolated engine instead of mutating process-wide state. newEngine fills
+	// them with the standard library defaults; production never changes them.
+	signalNotify        func(chan<- os.Signal, ...os.Signal)
+	signalStop          func(chan<- os.Signal)
+	netListen           func(network, address string) (net.Listener, error)
+	shutdownGracePeriod time.Duration
+	shutdownStart       func()
+	gzipWriteAndClose   func(io.WriteCloser, []byte) (error, error)
 
 	// sync primitives
 	// assemblyMu serializes the Run claim with every assembling mutation.
@@ -122,14 +139,20 @@ var defaultEngine = newEngine()
 func newEngine() *engine {
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	e := &engine{
-		roots:         make([]*routeNode, methodCount),
-		logger:        newStdLogger(),
-		cfg:           defaultConfig(),
-		hijacks:       newHijackRegistry(),
-		streamCtx:     streamCtx,
-		cancelStreams: cancelStreams,
-		startDone:     make(chan struct{}),
-		shutdownMu:    make(chan struct{}, 1),
+		roots:               make([]*routeNode, methodCount),
+		logger:              newStdLogger(),
+		cfg:                 defaultConfig(),
+		hijacks:             newHijackRegistry(),
+		streamCtx:           streamCtx,
+		cancelStreams:       cancelStreams,
+		signalNotify:        signal.Notify,
+		signalStop:          signal.Stop,
+		netListen:           net.Listen,
+		shutdownGracePeriod: 5 * time.Second,
+		shutdownStart:       func() {},
+		gzipWriteAndClose:   writeGzipAndClose,
+		startDone:           make(chan struct{}),
+		shutdownMu:          make(chan struct{}, 1),
 	}
 	return e
 }
@@ -140,7 +163,10 @@ func newEngine() *engine {
 //
 // On SIGINT or SIGTERM it performs a graceful shutdown instead of exiting
 // abruptly: the listener closes and in-flight requests get a window to finish.
-// Any fatal startup error panics, matching the existing framework contract.
+// Signal delivery is platform-specific: Windows typically raises only SIGINT,
+// from Ctrl+C, and does not deliver SIGTERM, so a Windows service should call
+// Shutdown from its own control handler rather than wait for a signal. Any
+// fatal startup error panics, matching the existing framework contract.
 func Run() { defaultEngine.run() }
 
 // Shutdown gracefully stops the server started by Run, waiting for active
@@ -150,23 +176,9 @@ func Run() { defaultEngine.run() }
 // active connections. Calling it before Run starts returns http.ErrServerClosed.
 // A call during startup waits for the server and listener to be published, then
 // drains that server. A listener that has not reached Serve is closed directly.
+// It is also the portable stop path: on platforms where SIGTERM is not
+// delivered, notably Windows, call it from the process's own shutdown hook.
 func Shutdown(ctx context.Context) error { return defaultEngine.shutdown(ctx) }
-
-// Package-level seams for process and network boundaries used by Run. Tests replace
-// them serially and restore them with t.Cleanup; production keeps the standard
-// library behavior and five-second signal drain.
-var (
-	// signalNotify registers the process signal channel.
-	signalNotify = signal.Notify
-	// signalStop unregisters the process signal channel.
-	signalStop = signal.Stop
-	// netListen creates the server listener.
-	netListen = net.Listen
-	// shutdownGracePeriod bounds signal-triggered graceful shutdown.
-	shutdownGracePeriod = 5 * time.Second
-	// shutdownStart lets lifecycle tests synchronize before the publication lock.
-	shutdownStart = func() {}
-)
 
 // run is the instance-level counterpart of the package-level Run.
 func (e *engine) run() {
@@ -177,7 +189,7 @@ func (e *engine) run() {
 	claimed := e.runState.CompareAndSwap(runStateIdle, runStateStarting)
 	e.assemblyMu.Unlock()
 	if !claimed {
-		e.failStartup("gbl.Run called twice; the engine serves only once")
+		e.failStartup("gbl: Run called twice; the engine serves only once")
 	}
 	defer e.runState.Store(runStateStopped)
 
@@ -192,7 +204,7 @@ func (e *engine) run() {
 			close(e.startDone)
 		}
 		if stop != nil {
-			signalStop(stop)
+			e.signalStop(stop)
 			close(done)
 			<-watcherDone
 		}
@@ -218,7 +230,7 @@ func (e *engine) run() {
 	// Listen outside startMu: callers may hold that publication lock while
 	// waiting for the listener to become observable.
 	addr := colon + cfg.Port
-	ln, err := netListen("tcp", addr)
+	ln, err := e.netListen("tcp", addr)
 	if err != nil {
 		e.failStartup(err)
 	}
@@ -247,14 +259,14 @@ func (e *engine) run() {
 	// Shutdown), while watcherDone lets Run wait for any signal drain already in
 	// progress before it returns.
 	stop = make(chan os.Signal, 1)
-	signalNotify(stop, syscall.SIGINT, syscall.SIGTERM)
+	e.signalNotify(stop, syscall.SIGINT, syscall.SIGTERM)
 	done = make(chan struct{})
 	watcherDone = make(chan struct{})
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-stop:
-			ctx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
+			ctx, cancel := context.WithTimeout(context.Background(), e.shutdownGracePeriod)
 			defer cancel()
 			if err := e.shutdown(ctx); err != nil {
 				e.logger.Warn("graceful shutdown failed; forcing connections closed", "error", err)
@@ -326,7 +338,7 @@ func (e *engine) shutdown(ctx context.Context) error {
 	if e.shutdownDone.Load() {
 		return nil
 	}
-	shutdownStart()
+	e.shutdownStart()
 	// Taking startMu first preserves the before-Run behavior while also waiting
 	// behind a test or integration layer that deliberately holds the publication
 	// lock. Never wait for startDone while holding it: Run needs the lock to publish.
@@ -422,7 +434,7 @@ func (e *engine) assertAssembling(op string) func() {
 // failAssembling records an API-order violation and then panics with the reason.
 // A custom Logger failure terminates the process through its fatal path instead.
 func (e *engine) failAssembling(op string) {
-	reason := "gbl." + op + " must be called before Run; the engine is read-only while serving"
+	reason := "gbl: " + op + " must be called before Run; the engine is read-only while serving"
 	if !e.assemblyFailure.CompareAndSwap(false, true) {
 		panic(reason)
 	}

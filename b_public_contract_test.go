@@ -169,6 +169,7 @@ func publicContractRun(t *testing.T) {
 	gbl.SetMaxBodySize(1 << 20)
 	gbl.SetMaxFileSize(1024)
 	gbl.SetMaxUploadFileSize(4096)
+	gbl.SetCompress(gbl.DefaultCompression)
 
 	t.Run("single-use setters", func(t *testing.T) {
 		cases := []struct {
@@ -181,6 +182,7 @@ func publicContractRun(t *testing.T) {
 			{name: "body size", call: func() { gbl.SetMaxBodySize(2 << 20) }},
 			{name: "file size", call: func() { gbl.SetMaxFileSize(2 << 10) }},
 			{name: "upload size", call: func() { gbl.SetMaxUploadFileSize(8 << 10) }},
+			{name: "compress", call: func() { gbl.SetCompress(gbl.BestSpeed) }},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -198,7 +200,6 @@ func publicContractRun(t *testing.T) {
 	sseCompleted := make(chan struct{}, 1)
 	var sseCompletions atomic.Int32
 
-	gbl.Use(gbl.Compress(gbl.DefaultCompression))
 	gbl.Use(func(c *gbl.Context) {
 		trace.add("global-before")
 		c.Next()
@@ -443,6 +444,7 @@ func publicContractRun(t *testing.T) {
 		publicContractRequirePanic(t, func() { gbl.Get("/late", func() string { return "late" }) })
 		publicContractRequirePanic(t, func() { gbl.SetConfig(&gbl.Config{Port: "2"}) })
 		publicContractRequirePanic(t, func() { gbl.SetLogger(&publicContractLogger{}) })
+		publicContractRequirePanic(t, func() { gbl.SetCompress(gbl.BestSpeed) })
 	})
 
 	t.Run("Shutdown drains active requests", func(t *testing.T) {

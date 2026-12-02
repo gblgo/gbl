@@ -96,6 +96,54 @@ func TestDecodeJSONFieldsTableIntoAllocations(t *testing.T) {
 	}
 }
 
+// TestDecodeFlatJSONExactAllocations keeps the flat exact fast path independent
+// of field count: only the result value (and one owned copy per string field)
+// may allocate. Key lookup and numeric parsing must not add per-field garbage.
+func TestDecodeFlatJSONExactAllocations(t *testing.T) {
+	type flatNumbers struct {
+		A int     `json:"a"`
+		B uint16  `json:"b"`
+		C float64 `json:"c"`
+		D bool    `json:"d"`
+		E int8    `json:"e"`
+		F uint32  `json:"f"`
+		G float32 `json:"g"`
+		H int64   `json:"h"`
+	}
+	var sink reflect.Value
+	for _, tc := range []struct {
+		name   string
+		typ    reflect.Type
+		body   []byte
+		budget float64
+	}{
+		{
+			name:   "numbers only",
+			typ:    reflect.TypeFor[flatNumbers](),
+			body:   []byte(`{"a":1,"b":2,"c":3.5,"d":true,"e":-4,"f":5,"g":6.25,"h":-7}`),
+			budget: 1,
+		},
+		{
+			name:   "one string",
+			typ:    reflect.TypeFor[correctnessFlatExact](),
+			body:   []byte(`{"id":42,"name":"alice","active":true,"score":1.5,"count":7}`),
+			budget: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				sink, _ = decodeJSONExactStruct(tc.typ, tc.body)
+			})
+			if allocs > tc.budget {
+				t.Fatalf("flat exact allocations = %.0f, want at most %.0f", allocs, tc.budget)
+			}
+			if !sink.IsValid() {
+				t.Fatal("flat exact decode returned an invalid value")
+			}
+		})
+	}
+}
+
 func TestContextValidatablePointerModeAvoidsBoxing(t *testing.T) {
 	value := ctxTestValidatable{Name: "value"}
 	addressable := reflect.ValueOf(&value).Elem()

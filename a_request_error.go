@@ -43,7 +43,7 @@ func (e *requestInternalError) Unwrap() error { return e.err }
 // the established 413 and client-safe 400 messages while ensuring internal I/O
 // details never reach the client.
 func requestErrorResponse(err error) (status int, body string) {
-	if errors.Is(err, requestBodyTooLargeError) {
+	if errors.Is(err, errRequestBodyTooLarge) {
 		return http.StatusRequestEntityTooLarge, http.StatusText(http.StatusRequestEntityTooLarge)
 	}
 	if clientError, ok := errors.AsType[*requestClientError](err); ok {
@@ -55,7 +55,7 @@ func requestErrorResponse(err error) (status int, body string) {
 // isRequestBodyTooLarge recognizes framework and net/http body-limit failures.
 func isRequestBodyTooLarge(err error) bool {
 	var maxBytesErr *http.MaxBytesError
-	return errors.Is(err, requestBodyTooLargeError) || errors.As(err, &maxBytesErr)
+	return errors.Is(err, errRequestBodyTooLarge) || errors.As(err, &maxBytesErr)
 }
 
 // closeBodyLimitConnection prevents HTTP/1 connection reuse when the request
@@ -73,11 +73,11 @@ func closeBodyLimitConnection(r *http.Request, w http.ResponseWriter) {
 // classifyBodyReadError separates client truncation and size violations from
 // internal body I/O failures across every request parser.
 func classifyBodyReadError(err error) error {
-	if errors.Is(err, requestBodyTooLargeError) {
-		return requestBodyTooLargeError
+	if errors.Is(err, errRequestBodyTooLarge) {
+		return errRequestBodyTooLarge
 	}
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		return requestBodyTooLargeError
+		return errRequestBodyTooLarge
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return &requestClientError{err: err}

@@ -490,6 +490,14 @@ func TestBindPlanRejectsHiddenAnonymousPointer(t *testing.T) {
 	}
 }
 
+func TestBindCandidatesRejectDeepHiddenAnonymousPointer(t *testing.T) {
+	typ := reflect.TypeFor[correctnessDeepHiddenPointerEmbedding]()
+	if _, err := collectBindFieldCandidates(typ); err == nil ||
+		!strings.Contains(err.Error(), "unexported anonymous pointer") {
+		t.Fatalf("deep hidden anonymous pointer error = %v, want candidate rejection", err)
+	}
+}
+
 func TestBindPlanRejectsEndlessNamedPointerField(t *testing.T) {
 	typ := reflect.TypeFor[correctnessEndlessPointerHolder]()
 	_, err := buildBindPlan(reflect.FuncOf([]reflect.Type{typ}, nil, false))
@@ -1117,8 +1125,8 @@ func TestBindJSONMultipleParameterErrors(t *testing.T) {
 			if err == nil {
 				t.Fatal("injectedParameters() succeeded, want an error")
 			}
-			if tt.name == "null is not an object" && !errors.Is(err, multipleRequireError) {
-				t.Fatalf("null error = %v, want multipleRequireError", err)
+			if tt.name == "null is not an object" && !errors.Is(err, errMultipleRequire) {
+				t.Fatalf("null error = %v, want errMultipleRequire", err)
 			}
 			if tt.name == "wrong member type" {
 				var typeError *json.UnmarshalTypeError
@@ -1605,6 +1613,18 @@ type correctnessHiddenEmbedded struct {
 
 // CorrectnessHiddenPointerEmbedding cannot allocate its unexported embedded pointer.
 type CorrectnessHiddenPointerEmbedding struct {
+	*correctnessHiddenEmbedded
+}
+
+// correctnessDeepHiddenPointerEmbedding reaches the same unexported embedded
+// pointer through another anonymous struct, one level below the candidate root.
+type correctnessDeepHiddenPointerEmbedding struct {
+	correctnessDeepHiddenMiddle
+}
+
+// correctnessDeepHiddenMiddle is the deeper anonymous struct holding the
+// unexported embedded pointer.
+type correctnessDeepHiddenMiddle struct {
 	*correctnessHiddenEmbedded
 }
 
@@ -2838,8 +2858,8 @@ func TestDecodeJSONFieldsIntoStateSinglePassValidation(t *testing.T) {
 
 	t.Run("null with whitespace", func(t *testing.T) {
 		_, err := decodeJSONFieldsIntoState([]byte(" \nnull\t"), []string{"a"}, nil, make(map[string]json.RawMessage))
-		if !errors.Is(err, multipleRequireError) {
-			t.Fatalf("error = %v, want multipleRequireError", err)
+		if !errors.Is(err, errMultipleRequire) {
+			t.Fatalf("error = %v, want errMultipleRequire", err)
 		}
 	})
 

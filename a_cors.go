@@ -7,6 +7,7 @@ package gbl
 import (
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -77,6 +78,12 @@ type CorsConfig struct {
 // caller turns into a logged startup abort instead of being quietly downgraded
 // per request.
 func (cc *CorsConfig) validate() error {
+	// 负的 MaxAge 在 CORS 里没有可表达的含义。旧实现只在 MaxAge > 0 时写头，
+	// 负值因此被静默丢弃，调用方会误以为缓存策略已生效；这里按配置错误在
+	// 启动期明确拒绝，而不是继续吞掉。
+	if cc.MaxAge < 0 {
+		return errors.New("gbl: CORS MaxAge must not be negative")
+	}
 	if cc.AllowCredentials {
 		for _, origin := range cc.AllowedOrigins {
 			if strings.EqualFold(strings.TrimSpace(origin), asterisk) {
@@ -97,6 +104,16 @@ func (cc *CorsConfig) validate() error {
 // security policy (see validate) aborts startup here, before Run. Like every
 // assembling API it panics once Run is claimed: the handler chain is no longer
 // editable.
+//
+// CORS is engine-level, not middleware: buildHandler installs it as the
+// outermost wrapper around the routing engine so it can answer preflight
+// requests before routing and enforce policy headers at the response commit
+// boundary. There is therefore exactly one CORS policy per engine (process-wide
+// for the default engine), and it cannot be scoped to a route group or stacked.
+// It is intentionally not a HandlerFunc: group middleware runs only after
+// routing, too late for preflight, and a per-group policy would break the single
+// outermost policy boundary. Compression, by contrast, is configured once
+// through SetCompress and also applies engine-wide.
 func SetCorsConfig(cc *CorsConfig) {
 	defaultEngine.useCors(cc)
 }
@@ -106,7 +123,7 @@ func (e *engine) useCors(cc *CorsConfig) {
 	unlock := e.assertAssembling("SetCorsConfig")
 	if !e.corsSet.CompareAndSwap(false, true) {
 		unlock()
-		e.failStartup("gbl.SetCorsConfig may only be called once")
+		e.failStartup("gbl: SetCorsConfig may only be called once")
 		return
 	}
 	if cc != nil {
@@ -296,7 +313,9 @@ func (w *corsResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWri
 func newCorsHandler(e *engine, cc *CorsConfig) *corsHandler {
 	var maxAge string
 	if cc.MaxAge > 0 {
-		maxAge = strconv.FormatInt(int64(cc.MaxAge.Seconds()), 10)
+		// 向上取整到整秒：正数亚秒值如果像旧实现一样直接截断会写成 "0"，
+		// 等于静默关闭浏览器预检缓存，与配置意图相反。常规整秒值的输出不变。
+		maxAge = strconv.FormatInt(int64(math.Ceil(cc.MaxAge.Seconds())), 10)
 	}
 	var wildcard bool
 	var originsMap map[string]struct{}

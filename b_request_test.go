@@ -393,7 +393,7 @@ func TestRequestURLEncodedFormAndPostFormKeepIndependentNativeViews(t *testing.T
 
 func TestRequestQuerySelectiveParsing(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/query", nil)
-	r.URL.RawQuery = "id=1&id=2&name=a+b&na%6De=percent&empty=&flag&bad=%zz&semi=1;x=2&other=9&ID=wrong&=novalue&id=3"
+	r.URL.RawQuery = "id=1&id=2&name=a+b&na%6De=percent&empty=&flag&other=9&ID=wrong&=novalue&id=3"
 	keys := []string{"id", "name", "empty", "flag", "bad", "semi"}
 	got := queryValuesFor(r, keys)
 	want := url.Values{
@@ -410,6 +410,44 @@ func TestRequestQuerySelectiveParsing(t *testing.T) {
 	}
 	if got := queryValuesFor(r, nil); got != nil {
 		t.Fatalf("query without selected keys = %#v, want nil", got)
+	}
+
+	// Malformed queries are rejected as a whole, matching urlencoded bodies.
+	for _, raw := range []string{"id=1&bad=%zz", "id=1&semi=1;x=2", "id=1&other=%zz"} {
+		r.URL.RawQuery = raw
+		if got := queryValuesFor(r, keys); got != nil {
+			t.Fatalf("malformed query %q = %#v, want nil", raw, got)
+		}
+		_, _, _, _, err := parseRequestParameters(
+			httptest.NewRecorder(), r, methodGet, newRequestKeySet(keys),
+		)
+		if err == nil {
+			t.Fatalf("malformed query %q was accepted", raw)
+		}
+	}
+}
+
+func TestQueryAndFormBodyRejectSameMalformedSyntax(t *testing.T) {
+	keys := newRequestKeySet([]string{"name"})
+	for _, raw := range []string{"name=one;bad", "name=%zz"} {
+		queryRequest := httptest.NewRequest(http.MethodGet, "/", nil)
+		queryRequest.URL.RawQuery = raw
+		_, _, _, _, queryErr := parseRequestParameters(
+			httptest.NewRecorder(), queryRequest, methodGet, keys,
+		)
+
+		bodyRequest := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(raw))
+		bodyRequest.Header.Set(contentType, xWwwFormUrlencoded)
+		_, _, _, _, bodyErr := parseRequestParameters(
+			httptest.NewRecorder(), bodyRequest, methodPost, keys,
+		)
+
+		if queryErr == nil || bodyErr == nil {
+			t.Fatalf("malformed input %q accepted: query=%v body=%v", raw, queryErr, bodyErr)
+		}
+		if queryErr.Error() != bodyErr.Error() {
+			t.Fatalf("malformed input %q errors differ: query=%v body=%v", raw, queryErr, bodyErr)
+		}
 	}
 }
 
@@ -486,7 +524,7 @@ func TestRequestJSONMediaTypesAndEmptyBody(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "JSON body is empty") {
 				t.Fatalf("empty JSON error = %v", err)
 			}
-			if errors.Is(err, requestBodyTooLargeError) {
+			if errors.Is(err, errRequestBodyTooLarge) {
 				t.Fatalf("empty JSON misclassified as too large: %v", err)
 			}
 		})
@@ -494,7 +532,7 @@ func TestRequestJSONMediaTypesAndEmptyBody(t *testing.T) {
 }
 
 func TestClassifyBodyReadErrorPreservesSizeSentinel(t *testing.T) {
-	if got := classifyBodyReadError(requestBodyTooLargeError); !errors.Is(got, requestBodyTooLargeError) {
+	if got := classifyBodyReadError(errRequestBodyTooLarge); !errors.Is(got, errRequestBodyTooLarge) {
 		t.Fatalf("classifyBodyReadError(sentinel) = %v", got)
 	}
 }
@@ -518,8 +556,8 @@ func TestRequestBodyLimit(t *testing.T) {
 					if size <= limit && err != nil {
 						t.Fatalf("body at or below limit rejected: %v", err)
 					}
-					if size > limit && !errors.Is(err, requestBodyTooLargeError) {
-						t.Fatalf("oversize body error = %v, want requestBodyTooLargeError", err)
+					if size > limit && !errors.Is(err, errRequestBodyTooLarge) {
+						t.Fatalf("oversize body error = %v, want errRequestBodyTooLarge", err)
 					}
 				})
 			}
@@ -531,7 +569,7 @@ func TestRequestBodyLimit(t *testing.T) {
 		r.Header.Set(contentType, xWwwFormUrlencoded)
 		r.ContentLength = -1
 		_, _, _, _, err := requestTestParse(t, r, nil)
-		if !errors.Is(err, requestBodyTooLargeError) {
+		if !errors.Is(err, errRequestBodyTooLarge) {
 			t.Fatalf("unknown-length oversize body error = %v", err)
 		}
 	})
@@ -547,7 +585,7 @@ func TestRequestBodyLimit(t *testing.T) {
 		r, _ = testNewMultipart(t, "/limit", nil, testUpload{field: "upload", filename: "a.txt", body: []byte("abc")})
 		maxBodySize.Store(int64(len(payload) - 1))
 		_, _, _, _, err = requestTestParse(t, r, nil)
-		if !errors.Is(err, requestBodyTooLargeError) {
+		if !errors.Is(err, errRequestBodyTooLarge) {
 			t.Fatalf("multipart body over limit error = %v", err)
 		}
 	})
@@ -709,8 +747,8 @@ func TestRequestUnsupportedMediaHonorsBodyLimit(t *testing.T) {
 	r.Header.Set(contentType, "text/plain")
 	r.ContentLength = -1
 	form, files, body, jsonMedia, err := requestTestParse(t, r, []string{"name"})
-	if !errors.Is(err, requestBodyTooLargeError) {
-		t.Fatalf("unsupported-media oversize error = %v, want requestBodyTooLargeError (form=%#v files=%#v body=%v json=%v)", err, form, files, body, jsonMedia)
+	if !errors.Is(err, errRequestBodyTooLarge) {
+		t.Fatalf("unsupported-media oversize error = %v, want errRequestBodyTooLarge (form=%#v files=%#v body=%v json=%v)", err, form, files, body, jsonMedia)
 	}
 }
 
@@ -818,8 +856,8 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 			field: "upload", filename: "large.txt", body: []byte("123456789"),
 		})
 		_, _, _, _, err := requestTestParse(t, r, nil)
-		if !errors.Is(err, requestBodyTooLargeError) {
-			t.Fatalf("per-file pre-scan error = %v, want requestBodyTooLargeError", err)
+		if !errors.Is(err, errRequestBodyTooLarge) {
+			t.Fatalf("per-file pre-scan error = %v, want errRequestBodyTooLarge", err)
 		}
 		requestTestAssertTempDirEmpty(t, tempDir)
 	})
@@ -834,8 +872,8 @@ func TestRequestMultipartFileLimitCleansSpilledFiles(t *testing.T) {
 			}
 		})
 		_, _, _, _, err := requestTestParse(t, r, nil)
-		if !errors.Is(err, requestBodyTooLargeError) {
-			t.Fatalf("per-file oversize error = %v, want requestBodyTooLargeError", err)
+		if !errors.Is(err, errRequestBodyTooLarge) {
+			t.Fatalf("per-file oversize error = %v, want errRequestBodyTooLarge", err)
 		}
 		requestTestAssertTempDirEmpty(t, tempDir)
 	})
@@ -887,8 +925,8 @@ func TestRequestMultipartProbeDoesNotTrustContentLength(t *testing.T) {
 	})
 	r.ContentLength = 1
 	_, _, _, _, err := requestTestParse(t, r, nil)
-	if !errors.Is(err, requestBodyTooLargeError) {
-		t.Fatalf("undersized ContentLength error = %v, want requestBodyTooLargeError", err)
+	if !errors.Is(err, errRequestBodyTooLarge) {
+		t.Fatalf("undersized ContentLength error = %v, want errRequestBodyTooLarge", err)
 	}
 }
 
@@ -1087,7 +1125,7 @@ func TestMultipartReadTrackerRestoresPreparedBody(t *testing.T) {
 	releasePooledForm(form)
 }
 
-func TestMultipartMalformedQueryDoesNotRejectUpload(t *testing.T) {
+func TestMultipartMalformedQueryRejectsUpload(t *testing.T) {
 	testWithLimits(t, 4096, 128, 128)
 	r, _ := testNewMultipart(t, "/upload", url.Values{"name": {"body"}}, testUpload{
 		field: "file", filename: "a.txt", body: []byte("content"),
@@ -1095,11 +1133,11 @@ func TestMultipartMalformedQueryDoesNotRejectUpload(t *testing.T) {
 	r.URL.RawQuery = "unrelated=%zz"
 	r.RequestURI = "/upload?unrelated=%zz"
 	form, files, _, _, err := requestTestParse(t, r, []string{"name", "file"})
-	if err != nil {
-		t.Fatalf("multipart with malformed unrelated query: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "invalid URL escape") {
+		t.Fatalf("multipart with malformed unrelated query error = %v", err)
 	}
-	if form.Get("name") != "body" || len(files["file"]) != 1 {
-		t.Fatalf("multipart form/files = (%#v, %#v), want body field and upload", form, files)
+	if form != nil || files != nil {
+		t.Fatalf("rejected multipart form/files = (%#v, %#v), want nil", form, files)
 	}
 }
 
@@ -1182,7 +1220,7 @@ func TestRequestParseErrorClassification(t *testing.T) {
 			if err == nil {
 				t.Fatal("parseRequestParameters() succeeded, want an error")
 			}
-			if errors.Is(err, requestBodyTooLargeError) {
+			if errors.Is(err, errRequestBodyTooLarge) {
 				t.Fatalf("malformed request misclassified as too large: %v", err)
 			}
 		})
@@ -1271,7 +1309,7 @@ func TestRequestBodyLimitFallback(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/limit", strings.NewReader(payload))
 	r.Header.Set(contentType, xWwwFormUrlencoded)
 	_, _, _, _, err := requestTestParse(t, r, nil)
-	if !errors.Is(err, requestBodyTooLargeError) {
+	if !errors.Is(err, errRequestBodyTooLarge) {
 		t.Fatalf("corrupt body limit fallback error = %v", err)
 	}
 }
@@ -1311,8 +1349,8 @@ func TestPrepareRequestBodyAcceptsOnlyCanonicalBodyMethods(t *testing.T) {
 			r := httptest.NewRequest(method, "/", body)
 			r.ContentLength = 5
 			err := prepareRequestBody(httptest.NewRecorder(), r)
-			if !errors.Is(err, requestBodyTooLargeError) {
-				t.Fatalf("prepareRequestBody error = %v, want requestBodyTooLargeError", err)
+			if !errors.Is(err, errRequestBodyTooLarge) {
+				t.Fatalf("prepareRequestBody error = %v, want errRequestBodyTooLarge", err)
 			}
 			if body.reads != 0 {
 				t.Fatalf("body reads = %d, want 0 before rejection", body.reads)
@@ -1581,8 +1619,8 @@ func TestUnsupportedMediaLimitAndReplay(t *testing.T) {
 		r.Header.Set(contentType, "text/plain")
 		r.ContentLength = -1
 		_, _, _, _, err := requestTestParse(t, r, nil)
-		if !errors.Is(err, requestBodyTooLargeError) {
-			t.Fatalf("unsupported-media error = %v, want requestBodyTooLargeError", err)
+		if !errors.Is(err, errRequestBodyTooLarge) {
+			t.Fatalf("unsupported-media error = %v, want errRequestBodyTooLarge", err)
 		}
 	})
 
@@ -1763,7 +1801,7 @@ func TestMultipartFailureRestoresBoundedBody(t *testing.T) {
 		testUpload{field: "upload", filename: "a.txt", body: []byte("123456789")})
 	r.ContentLength = -1
 	_, _, _, _, err := parseRequestParameters(httptest.NewRecorder(), r, methodPost, newRequestKeySet([]string{"upload"}))
-	if !errors.Is(err, requestBodyTooLargeError) {
+	if !errors.Is(err, errRequestBodyTooLarge) {
 		t.Fatalf("multipart parse error = %v, want body limit", err)
 	}
 	prepared, ok := r.Body.(*preparedRequestBody)
@@ -2427,8 +2465,8 @@ func TestRequestResponseEdgeErrorsAndReplayBody(t *testing.T) {
 		{name: "internal", err: internal, status: http.StatusInternalServerError, body: "Internal Server Error"},
 		{name: "client", err: client, status: http.StatusBadRequest, body: cause.Error()},
 		{name: "wrapped client", err: fmt.Errorf("outer: %w", client), status: http.StatusBadRequest, body: cause.Error()},
-		{name: "too large", err: requestBodyTooLargeError, status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
-		{name: "wrapped too large", err: fmt.Errorf("outer: %w", requestBodyTooLargeError), status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
+		{name: "too large", err: errRequestBodyTooLarge, status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
+		{name: "wrapped too large", err: fmt.Errorf("outer: %w", errRequestBodyTooLarge), status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status, body := requestErrorResponse(tc.err)
@@ -2470,7 +2508,7 @@ func TestRequestResponseEdgePrepareRequestBody(t *testing.T) {
 		{name: "non body method", method: http.MethodGet, contentLength: 99, steps: []rrEdgeReadStep{{data: []byte("data")}}, limit: 4},
 		{name: "nil body", method: http.MethodPost, nilBody: true, limit: 4},
 		{name: "known no body", method: http.MethodPost, noBody: true, limit: 4},
-		{name: "known oversize", method: http.MethodPost, contentLength: 5, steps: []rrEdgeReadStep{{data: []byte("data")}}, limit: 4, wantErr: requestBodyTooLargeError},
+		{name: "known oversize", method: http.MethodPost, contentLength: 5, steps: []rrEdgeReadStep{{data: []byte("data")}}, limit: 4, wantErr: errRequestBodyTooLarge},
 		{name: "known exact", method: http.MethodPut, contentLength: 4, steps: []rrEdgeReadStep{{data: []byte("data")}}, limit: 4, wantData: "data"},
 		{name: "unknown length", method: http.MethodPatch, contentLength: -1, steps: []rrEdgeReadStep{{data: []byte("data")}}, limit: 4, wantData: "data"},
 		{name: "zero with body", method: http.MethodPost, steps: []rrEdgeReadStep{{data: []byte("data")}}, limit: 4, wantData: "data"},
@@ -2547,11 +2585,11 @@ func TestRequestResponseEdgeQueryAndKeySources(t *testing.T) {
 		{name: "single pair", query: "name=one", keys: keys, want: url.Values{"name": {"one"}}},
 		{name: "repeated and unrelated", query: "name=one&tag=a&tag=b&other=x", keys: keys, want: url.Values{"name": {"one"}, "tag": {"a", "b"}}},
 		{name: "empty parts", query: "&&name=one&&", keys: keys, want: url.Values{"name": {"one"}}},
-		{name: "semicolon rejected", query: "name=one;bad&tag=ok", keys: keys, want: url.Values{"tag": {"ok"}}},
-		{name: "malformed key", query: "%zz=bad&name=ok", keys: keys, want: url.Values{"name": {"ok"}}},
-		{name: "malformed value", query: "name=%zz&tag=ok", keys: keys, want: url.Values{"tag": {"ok"}}},
+		{name: "semicolon rejected", query: "name=one;bad&tag=ok", keys: keys},
+		{name: "malformed key", query: "%zz=bad&name=ok", keys: keys},
+		{name: "malformed value", query: "name=%zz&tag=ok", keys: keys},
 		{name: "unselected key", query: "other=x&name=ok", keys: keys, want: url.Values{"name": {"ok"}}},
-		{name: "unselected malformed value", query: "other=%zz&name=ok", keys: keys, want: url.Values{"name": {"ok"}}},
+		{name: "unselected malformed value", query: "other=%zz&name=ok", keys: keys},
 		{name: "escaped key", query: "na%6de=ok&name=second", keys: keys, want: url.Values{"name": {"ok", "second"}}},
 		{name: "decoding", query: "name=a+b&name=c%20d", keys: keys, want: url.Values{"name": {"a b", "c d"}}},
 	} {
@@ -2564,8 +2602,8 @@ func TestRequestResponseEdgeQueryAndKeySources(t *testing.T) {
 	}
 
 	iterator := queryIterator{raw: "&&name=ok"}
-	if key, value, ok := iterator.nextDecoded(); !ok || key != "name" || value != "ok" {
-		t.Fatalf("nextDecoded with empty parts = (%q, %q, %t), want name ok true", key, value, ok)
+	if key, value, ok := iterator.nextDecodedTolerant(); !ok || key != "name" || value != "ok" {
+		t.Fatalf("nextDecodedTolerant with empty parts = (%q, %q, %t), want name ok true", key, value, ok)
 	}
 
 	count, set, selected := requestKeySource(keys)
@@ -2651,10 +2689,15 @@ func TestQueryParameterLimitIsShared(t *testing.T) {
 	}
 
 	native := url.Values{"name": {"body"}}
-	appendQueryValues(native, overLimit)
+	if err := appendQueryValues(native, overLimit); err != nil {
+		t.Fatalf("over-limit native query error: %v", err)
+	}
 	form := acquirePooledForm(len(keys))
 	form.appendValue("name", "body")
-	mergeQueryViews(r, native, form, keys)
+	if err := mergeQueryViews(r, native, form, keys); err != nil {
+		releasePooledForm(form)
+		t.Fatalf("over-limit merge error: %v", err)
+	}
 	if !reflect.DeepEqual(native, url.Values{"name": {"body"}}) ||
 		!reflect.DeepEqual(form.values, url.Values{"name": {"body"}}) {
 		t.Fatalf("over-limit query changed body views: native=%#v selected=%#v", native, form.values)
@@ -2715,8 +2758,8 @@ func TestRequestResponseEdgeParseInputErrors(t *testing.T) {
 				r.Header.Set(contentType, mediaType)
 				_, _, _, _, err := rrEdgeRunParse(t, r)
 				if tc.wantTooLarge {
-					if !errors.Is(err, requestBodyTooLargeError) {
-						t.Fatalf("parse error = %v, want requestBodyTooLargeError", err)
+					if !errors.Is(err, errRequestBodyTooLarge) {
+						t.Fatalf("parse error = %v, want errRequestBodyTooLarge", err)
 					}
 				} else if tc.wantClient {
 					var client *requestClientError
@@ -2822,28 +2865,57 @@ func TestRequestResponseEdgeSelectedFormParserBranches(t *testing.T) {
 
 func TestPooledQuerySelectionBranches(t *testing.T) {
 	emptyNative := make(url.Values)
-	appendQueryValues(emptyNative, empty)
+	if err := appendQueryValues(emptyNative, empty); err != nil {
+		t.Fatalf("empty native query error: %v", err)
+	}
 	if len(emptyNative) != 0 {
 		t.Fatalf("empty native query = %#v, want empty", emptyNative)
 	}
 	nativeQuery := make(url.Values)
-	appendQueryValues(nativeQuery, "name=alice&name=bob&bad;key=x&%zz=x&other=y")
+	if err := appendQueryValues(nativeQuery, "name=alice&name=bob&other=y"); err != nil {
+		t.Fatalf("native query error: %v", err)
+	}
 	if want := (url.Values{"name": {"alice", "bob"}, "other": {"y"}}); !reflect.DeepEqual(nativeQuery, want) {
 		t.Fatalf("native query = %#v, want %#v", nativeQuery, want)
 	}
+	for _, raw := range []string{"name=alice&bad;key=x", "name=alice&%zz=x"} {
+		if err := appendQueryValues(make(url.Values), raw); err == nil {
+			t.Fatalf("malformed native query %q was accepted", raw)
+		}
+	}
 	keys := requestKeySet{"name": {}}
-	r := &http.Request{URL: &url.URL{RawQuery: "&&name=alice&bad;key=x&%zz=x&name=%zz&other=x"}}
+	r := &http.Request{URL: &url.URL{RawQuery: "&&name=alice&other=x"}}
 	form := acquirePooledForm(len(keys))
-	form.parseQuery(r, keys)
+	if err := form.parseQuery(r, keys); err != nil {
+		releasePooledForm(form)
+		t.Fatalf("selected query error: %v", err)
+	}
 	if !reflect.DeepEqual(form.values, url.Values{"name": {"alice"}}) {
 		releasePooledForm(form)
-		t.Fatalf("selected query = %#v, want only valid name", form.values)
+		t.Fatalf("selected query = %#v, want only selected name", form.values)
 	}
 	releasePooledForm(form)
 
 	form = acquirePooledForm(len(keys))
-	form.parseQuery(&http.Request{URL: &url.URL{}}, keys)
-	form.parseQuery(r, nil)
+	for _, raw := range []string{"&&name=alice&bad;key=x", "name=alice&%zz=x", "name=alice&name=%zz"} {
+		r.URL.RawQuery = raw
+		if err := form.parseQuery(r, keys); err == nil {
+			releasePooledForm(form)
+			t.Fatalf("malformed selected query %q was accepted", raw)
+		}
+		clear(form.values)
+	}
+	releasePooledForm(form)
+
+	form = acquirePooledForm(len(keys))
+	if err := form.parseQuery(&http.Request{URL: &url.URL{}}, keys); err != nil {
+		releasePooledForm(form)
+		t.Fatalf("empty query selection error: %v", err)
+	}
+	if err := form.parseQuery(r, nil); err != nil {
+		releasePooledForm(form)
+		t.Fatalf("nil selected keys error: %v", err)
+	}
 	if len(form.values) != 0 {
 		releasePooledForm(form)
 		t.Fatalf("empty query selection = %#v, want empty", form.values)
@@ -2856,7 +2928,10 @@ func TestPooledQuerySelectionBranches(t *testing.T) {
 	}
 	queryRequest := &http.Request{URL: &url.URL{RawQuery: "name=query&queryOnly=yes&other=x"}}
 	native := make(url.Values)
-	mergeQueryViews(queryRequest, native, body, requestKeySet{"name": {}, "queryOnly": {}})
+	if err := mergeQueryViews(queryRequest, native, body, requestKeySet{"name": {}, "queryOnly": {}}); err != nil {
+		releasePooledForm(body)
+		t.Fatalf("merge valid query error: %v", err)
+	}
 	want := url.Values{"name": {"body"}, "queryOnly": {"yes"}}
 	if !reflect.DeepEqual(body.values, want) {
 		releasePooledForm(body)
@@ -2870,7 +2945,10 @@ func TestPooledQuerySelectionBranches(t *testing.T) {
 
 	form = acquirePooledForm(len(keys))
 	native = make(url.Values)
-	mergeQueryViews(&http.Request{URL: &url.URL{RawQuery: "other=x"}}, native, form, keys)
+	if err := mergeQueryViews(&http.Request{URL: &url.URL{RawQuery: "other=x"}}, native, form, keys); err != nil {
+		releasePooledForm(form)
+		t.Fatalf("merge unselected query error: %v", err)
+	}
 	if len(form.values) != 0 {
 		releasePooledForm(form)
 		t.Fatalf("invalid query value was retained: %#v", form.values)
@@ -2942,8 +3020,8 @@ func TestRequestResponseEdgeMultipartBranches(t *testing.T) {
 			_, _, _, _, err := rrEdgeRunParse(t, r)
 			switch {
 			case tc.wantTooLarge:
-				if !errors.Is(err, requestBodyTooLargeError) {
-					t.Fatalf("multipart error = %v, want requestBodyTooLargeError", err)
+				if !errors.Is(err, errRequestBodyTooLarge) {
+					t.Fatalf("multipart error = %v, want errRequestBodyTooLarge", err)
 				}
 			case tc.wantClient:
 				var client *requestClientError
@@ -2968,8 +3046,8 @@ func TestRequestResponseEdgeMultipartBranches(t *testing.T) {
 		r.ContentLength = int64(len(malformed))
 		r.Header.Set(contentType, multipartFormData+"; boundary="+boundary)
 		_, _, _, _, err := rrEdgeRunParse(t, r)
-		if !errors.Is(err, requestBodyTooLargeError) {
-			t.Fatalf("masked MaxBytes error = %T %v, want requestBodyTooLargeError", err, err)
+		if !errors.Is(err, errRequestBodyTooLarge) {
+			t.Fatalf("masked MaxBytes error = %T %v, want errRequestBodyTooLarge", err, err)
 		}
 	})
 
@@ -2999,6 +3077,18 @@ func TestRequestResponseEdgeMultipartBranches(t *testing.T) {
 			t.Fatal("rejected MultipartForm was not cleared")
 		}
 	})
+}
+
+func TestReleaseBodyBufferZeroesPooledContent(t *testing.T) {
+	buf := bytes.NewBuffer(make([]byte, 0, 64))
+	_, _ = buf.WriteString("secret-token")
+	used := buf.Bytes()
+	releaseBodyBuffer(buf)
+	for i, current := range used {
+		if current != 0 {
+			t.Fatalf("pooled body byte %d = %d, want zeroed", i, current)
+		}
+	}
 }
 
 func TestRequestResponseEdgePoolAndCleanup(t *testing.T) {
@@ -3101,8 +3191,8 @@ func TestRequestResponseEdgeJSONDecodeAndScanners(t *testing.T) {
 	if err != nil || fields == nil || len(fields) != 0 {
 		t.Fatalf("empty object decode = (%#v, %v)", fields, err)
 	}
-	if _, err = decodeJSONFieldsSet([]byte(`null`), nil); !errors.Is(err, multipleRequireError) {
-		t.Fatalf("null decode error = %v, want multipleRequireError", err)
+	if _, err = decodeJSONFieldsSet([]byte(`null`), nil); !errors.Is(err, errMultipleRequire) {
+		t.Fatalf("null decode error = %v, want errMultipleRequire", err)
 	}
 	if _, err = decodeJSONFieldsSet([]byte(`[]`), nil); err == nil {
 		t.Fatal("array decode succeeded, want object error")
@@ -3645,57 +3735,34 @@ func TestRequestResponseEdgeContextPendingAndSSE(t *testing.T) {
 }
 
 func TestRequestResponseEdgeWriteRequestError(t *testing.T) {
-	oldLogger := defaultEngine.logger
-	oldCustom := defaultEngine.loggerCustom.Load()
-	defer func() {
-		defaultEngine.logger = oldLogger
-		defaultEngine.loggerCustom.Store(oldCustom)
-	}()
-	fallback := &rrEdgeLogger{}
-	logTestStoreLogger(defaultEngine, fallback)
 	client := &requestClientError{err: errors.New("bad input")}
 	internal := &requestInternalError{err: errors.New("private I/O detail")}
 	for _, tc := range []struct {
-		name             string
-		err              error
-		loggerMode       string
-		defaultNil       bool
-		status           int
-		body             string
-		wantProvidedLogs int
-		wantFallbackLogs int
+		name      string
+		err       error
+		nilLogger bool
+		status    int
+		body      string
+		wantLogs  int
 	}{
-		{name: "body sentinel", err: requestBodyTooLargeError, loggerMode: "provided", status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
-		{name: "MaxBytes", err: &http.MaxBytesError{Limit: 10}, loggerMode: "provided", status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
-		{name: "client", err: client, loggerMode: "provided", status: http.StatusBadRequest, body: "bad input"},
-		{name: "provided internal logger", err: internal, loggerMode: "provided", status: http.StatusInternalServerError, body: "Internal Server Error", wantProvidedLogs: 1},
-		{name: "nil logger falls back", err: internal, loggerMode: "nil", status: http.StatusInternalServerError, body: "Internal Server Error", wantFallbackLogs: 1},
-		{name: "default internal logger", err: internal, status: http.StatusInternalServerError, body: "Internal Server Error", wantFallbackLogs: 1},
-		{name: "nil default logger", err: internal, defaultNil: true, status: http.StatusInternalServerError, body: "Internal Server Error"},
+		{name: "body sentinel", err: errRequestBodyTooLarge, status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
+		{name: "MaxBytes", err: &http.MaxBytesError{Limit: 10}, status: http.StatusRequestEntityTooLarge, body: "Request Entity Too Large"},
+		{name: "client", err: client, status: http.StatusBadRequest, body: "bad input"},
+		{name: "internal logger", err: internal, status: http.StatusInternalServerError, body: "Internal Server Error", wantLogs: 1},
+		{name: "nil logger", err: internal, nilLogger: true, status: http.StatusInternalServerError, body: "Internal Server Error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provided := &rrEdgeLogger{}
-			fallback := &rrEdgeLogger{}
-			logTestStoreLogger(defaultEngine, fallback)
-			if tc.defaultNil {
-				logTestStoreLogger(defaultEngine, nil)
+			var logger Logger = provided
+			if tc.nilLogger {
+				logger = nil
 			}
-			var loggers []Logger
-			switch tc.loggerMode {
-			case "provided":
-				loggers = []Logger{provided}
-			case "nil":
-				loggers = []Logger{nil}
-			}
-			halt := rrEdgeAbort(t, func() { writeRequestError(tc.err, loggers...) })
+			halt := rrEdgeAbort(t, func() { writeRequestError(tc.err, logger) })
 			if halt.status != tc.status || halt.body != tc.body {
 				t.Fatalf("writeRequestError abort = (%d, %q), want (%d, %q)", halt.status, halt.body, tc.status, tc.body)
 			}
-			if got := len(provided.snapshot()); got != tc.wantProvidedLogs {
-				t.Fatalf("provided logger entries = %d, want %d", got, tc.wantProvidedLogs)
-			}
-			if got := len(fallback.snapshot()); got != tc.wantFallbackLogs {
-				t.Fatalf("fallback logger entries = %d, want %d", got, tc.wantFallbackLogs)
+			if got := len(provided.snapshot()); got != tc.wantLogs {
+				t.Fatalf("provided logger entries = %d, want %d", got, tc.wantLogs)
 			}
 		})
 	}
@@ -3907,7 +3974,10 @@ func BenchmarkFrameworkQuerySelection(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		form := acquirePooledForm(len(keys))
-		form.parseQuery(r, keys)
+		if err := form.parseQuery(r, keys); err != nil {
+			releasePooledForm(form)
+			b.Fatalf("select query: %v", err)
+		}
 		if form.values.Get("id") != "42" || len(form.values) != len(keys) {
 			releasePooledForm(form)
 			b.Fatalf("unexpected selected query: %#v", form.values)
@@ -3927,7 +3997,10 @@ func BenchmarkFrameworkQueryEscapedNoise(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		form := acquirePooledForm(len(keys))
-		form.parseQuery(r, keys)
+		if err := form.parseQuery(r, keys); err != nil {
+			releasePooledForm(form)
+			b.Fatalf("select query: %v", err)
+		}
 		if form.values.Get("id") != "42" || len(form.values) != len(keys) {
 			releasePooledForm(form)
 			b.Fatalf("unexpected selected query: %#v", form.values)

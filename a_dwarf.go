@@ -9,7 +9,9 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"slices"
@@ -26,14 +28,10 @@ type dwarfParamNames struct {
 	ambiguous bool
 }
 
-// buildDWARFIndex recovers parameter names from DWARF in the running binary
-// debug information, keyed by the source position the runtime reports for each
-// function as file:line. It is the compatibility entry point for callers that
-// need a complete index; route generation uses buildDWARFIndexFor below so
-// unrelated functions are never retained in memory.
-//
-// This is the production half of name binding. The Go compiler discards parameter
-// names from the runtime type metadata. It still emits them into the binary DWARF
+// Parameter names are recovered from DWARF in the running binary, keyed by the
+// source position the runtime reports for each function as file:line. This is
+// the production half of name binding. The Go compiler discards parameter names
+// from the runtime type metadata. It still emits them into the binary DWARF
 // section by default, and -trimpath does not strip that section. So even a
 // sourceless production binary — a multi-stage image, a bare executable — carries
 // every function parameter name. The section also records each declaration file
@@ -42,9 +40,9 @@ type dwarfParamNames struct {
 // and are immune to the merging and renaming of identical literals introduced in
 // Go 1.27.
 //
-// It returns nil when the binary has no readable DWARF. This happens most
-// commonly when linker flags -w or -s strip debug information. The caller treats
-// nil as an unrecoverable name set and fails startup for a handler that binds by
+// A nil index means the binary has no usable DWARF. This happens most commonly
+// when linker flags -w or -s strip debug information. The caller treats nil as
+// an unrecoverable name set and fails startup for a handler that binds by
 // name, pointing the user at struct binding instead.
 //
 // Only input parameters are retained. Go marks result pseudo-parameters with
@@ -57,7 +55,9 @@ type dwarfParamNames struct {
 var (
 	// osExecutable resolves the running binary path.
 	osExecutable = os.Executable
-	// selfDWARFLoader opens DWARF data from an executable path.
+	// selfDWARFLoader opens DWARF data from an executable path. A nil error with
+	// nil data means the path is not a supported executable container; any other
+	// error reports an unexpected read failure.
 	selfDWARFLoader = openSelfDWARF
 )
 
@@ -65,14 +65,19 @@ var (
 // first pass scans every compilation unit to find targets and build the cross-unit
 // AbstractOrigin graph; only subprograms needed by that graph retain parameter
 // metadata for the second pass. A nil target set requests the full index.
-func buildDWARFIndexFor(targets map[string]struct{}) map[string]dwarfParamNames {
+//
+// The error reports an environment or DWARF read failure; nil data with a nil
+// error means the binary simply carries no readable DWARF. Route generation
+// passes the error into its startup diagnostic so the real cause is not hidden
+// behind the generic stripped-DWARF message.
+func buildDWARFIndexFor(targets map[string]struct{}) (map[string]dwarfParamNames, error) {
 	exe, err := osExecutable()
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	data := selfDWARFLoader(exe)
+	data, err := selfDWARFLoader(exe)
 	if data == nil {
-		return nil
+		return nil, err
 	}
 	return buildDWARFIndexFromData(data, targets)
 }
@@ -171,16 +176,21 @@ func dwarfSubprogramNames(info *dwarfSubprogramInfo,
 // buildDWARFIndexFromData parses an already loaded DWARF data set. Keeping the
 // container-specific executable lookup separate lets callers and tests supply
 // debug data directly without depending on build flags of the running test binary.
+//
+// A non-nil error means the DWARF stream is truncated or malformed. The partial
+// index built so far is discarded: a silently shortened name table would turn a
+// read failure into a misleading parameter-count error.
 func buildDWARFIndexFromData(data *dwarf.Data,
-	targets map[string]struct{}) map[string]dwarfParamNames {
+	targets map[string]struct{}) (map[string]dwarfParamNames, error) {
 	if data == nil {
-		return nil
+		return nil, nil
 	}
 
 	index := make(map[string]dwarfParamNames, len(targets))
 	var infos []*dwarfSubprogramInfo
+	var err error
 	if targets == nil {
-		infos = collectDWARFSubprogramInfos(data, nil)
+		infos, err = collectDWARFSubprogramInfos(data, nil)
 	} else {
 		targetFiles := make(map[string]struct{})
 		for key := range targets {
@@ -188,7 +198,12 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 				targetFiles[key[:separator]] = struct{}{}
 			}
 		}
-		needed, origins := scanDWARFTargetOrigins(data, targetFiles)
+		var needed map[dwarf.Offset]struct{}
+		var origins map[dwarf.Offset]dwarf.Offset
+		needed, origins, err = scanDWARFTargetOrigins(data, targetFiles)
+		if err != nil {
+			return nil, err
+		}
 		for range 15 {
 			changed := false
 			for offset, origin := range origins {
@@ -204,7 +219,10 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 				break
 			}
 		}
-		infos = collectDWARFSubprogramInfos(data, needed)
+		infos, err = collectDWARFSubprogramInfos(data, needed)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	byOffset := make(map[dwarf.Offset]*dwarfSubprogramInfo, len(infos))
@@ -231,14 +249,14 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 		}
 	}
 
-	return index
+	return index, nil
 }
 
 // scanDWARFTargetOrigins records target subprogram offsets and the abstract-origin
 // graph without retaining unrelated parameter names.
 func scanDWARFTargetOrigins(
 	data *dwarf.Data, targetFiles map[string]struct{},
-) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset) {
+) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset, error) {
 	needed := make(map[dwarf.Offset]struct{})
 	origins := make(map[dwarf.Offset]dwarf.Offset)
 	reader := data.Reader()
@@ -246,8 +264,13 @@ func scanDWARFTargetOrigins(
 	targetUnit := false
 
 	for {
+		// Reader.Next reports a clean end of data as (nil, nil) and a truncated
+		// stream as a non-nil error, so only the latter aborts the scan.
 		entry, err := reader.Next()
-		if err != nil || entry == nil {
+		if err != nil {
+			return nil, nil, err
+		}
+		if entry == nil {
 			break
 		}
 		if entry.Tag == 0 {
@@ -278,14 +301,14 @@ func scanDWARFTargetOrigins(
 			}
 		}
 	}
-	return needed, origins
+	return needed, origins, nil
 }
 
 // collectDWARFSubprogramInfos retains direct input names only for needed offsets.
 // A nil needed set collects the complete index.
 func collectDWARFSubprogramInfos(
 	data *dwarf.Data, needed map[dwarf.Offset]struct{},
-) []*dwarfSubprogramInfo {
+) ([]*dwarfSubprogramInfo, error) {
 	reader := data.Reader()
 	var files []*dwarf.LineFile
 	var infos []*dwarfSubprogramInfo
@@ -293,8 +316,13 @@ func collectDWARFSubprogramInfos(
 	var depth, subprogramDepth int
 
 	for {
+		// Reader.Next reports a clean end of data as (nil, nil); a non-nil error
+		// means the stream is truncated, and the partial index must be dropped.
 		entry, err := reader.Next()
-		if err != nil || entry == nil {
+		if err != nil {
+			return nil, err
+		}
+		if entry == nil {
 			break
 		}
 		if entry.Tag == 0 {
@@ -346,7 +374,7 @@ func collectDWARFSubprogramInfos(
 			depth++
 		}
 	}
-	return infos
+	return infos, nil
 }
 
 // dwarfFile is the shape the three platform container formats share: pe.File,
@@ -437,30 +465,53 @@ func machoCPUForArch(arch string) (macho.Cpu, bool) {
 	}
 }
 
+// isDwarfFormatMismatch reports whether err means the file simply is not the
+// probed executable container format. Those misses are expected because one path
+// is tried as PE, ELF and Mach-O in turn; every other open error (permissions,
+// I/O) is worth surfacing.
+func isDwarfFormatMismatch(err error) bool {
+	// A file shorter than the container header fails with EOF before the magic
+	// can be checked; it cannot be a supported executable image either.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var peErr *pe.FormatError
+	var elfErr *elf.FormatError
+	var machoErr *macho.FormatError
+	return errors.As(err, &peErr) || errors.As(err, &elfErr) || errors.As(err, &machoErr)
+}
+
 // openSelfDWARF reads the DWARF section from the executable at path, trying each
 // platform format. The debug sections are loaded into memory by the call, so
-// closing the file afterward is safe. It returns nil for an unknown format, for a
-// binary with no DWARF (e.g. built with -w / -s), or when the DWARF data cannot
-// be read — none of these leave a usable result behind.
-func openSelfDWARF(path string) *dwarf.Data {
+// closing the file afterward is safe.
+//
+// It returns nil data with a nil error when no container format matches, and a
+// nil data with an error when the path cannot be opened for a non-format reason
+// or when a matched container has no readable DWARF data (for example, a binary
+// built with -w / -s). The caller passes that error into the startup diagnostic
+// instead of reporting every failure as missing DWARF.
+func openSelfDWARF(path string) (*dwarf.Data, error) {
 	openers := []dwarfOpener{
 		func(p string) (dwarfFile, error) { return pe.Open(p) },
 		func(p string) (dwarfFile, error) { return elf.Open(p) },
 		func(p string) (dwarfFile, error) { return openMachO(p) },
 	}
+	var firstErr error
 	for _, open := range openers {
 		f, err := open(path)
 		if err != nil {
-			// The file uses a different container format.
+			if !isDwarfFormatMismatch(err) && firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		data, dErr := f.DWARF()
 		_ = f.Close()
 		if dErr != nil {
 			// The container matched but has no readable DWARF data.
-			return nil
+			return nil, dErr
 		}
-		return data
+		return data, nil
 	}
-	return nil
+	return nil, firstErr
 }

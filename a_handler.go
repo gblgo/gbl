@@ -205,22 +205,15 @@ func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, pat
 
 // writeRequestError maps a request failure to a client-safe response. Explicit
 // client parse failures retain their useful 400 message, while internal failures
-// are logged through the supplied engine logger (or the default) and hidden
-// behind a fixed 500.
-func writeRequestError(err error, loggers ...Logger) {
+// are logged through logger and hidden behind a fixed 500.
+func writeRequestError(err error, logger Logger) {
 	if isRequestBodyTooLarge(err) {
 		abort(http.StatusRequestEntityTooLarge, http.StatusText(http.StatusRequestEntityTooLarge))
 		return
 	}
 	status, body := requestErrorResponse(err)
-	if status == http.StatusInternalServerError {
-		logger := defaultEngine.logger
-		if len(loggers) > 0 && loggers[0] != nil {
-			logger = loggers[0]
-		}
-		if logger != nil {
-			logger.Error("request parsing failed", "error", err)
-		}
+	if status == http.StatusInternalServerError && logger != nil {
+		logger.Error("request parsing failed", "error", err)
 	}
 	abort(status, body)
 }

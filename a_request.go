@@ -88,7 +88,10 @@ func parseRequestParameters(
 			return nil, nil, nil, false, nil
 		}
 		form := acquirePooledForm(keyCount)
-		form.parseQuery(r, keySet)
+		if err := form.parseQuery(r, keySet); err != nil {
+			releasePooledForm(form)
+			return nil, nil, nil, false, &requestClientError{err: err}
+		}
 		if len(form.values) == 0 {
 			releasePooledForm(form)
 			return nil, nil, nil, false, nil
@@ -191,9 +194,12 @@ func parseRequestParameters(
 		if selective {
 			form = acquirePooledForm(keyCount)
 			form.appendSelectedValues(r.PostForm, keySet)
-			mergeQueryViews(r, r.Form, form, keySet)
-		} else {
-			appendQueryValues(r.Form, r.URL.RawQuery)
+			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
+				releasePooledForm(form)
+				return nil, nil, nil, false, &requestClientError{err: err}
+			}
+		} else if err := appendQueryValues(r.Form, r.URL.RawQuery); err != nil {
+			return nil, nil, nil, false, &requestClientError{err: err}
 		}
 		appendFormValues(r.Form, r.PostForm)
 		if !selective {
@@ -220,9 +226,15 @@ func parseRequestParameters(
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(postForm)))
 		appendFormValues(r.Form, postForm)
 		if selective {
-			mergeQueryViews(r, r.Form, form, keySet)
+			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
+				releasePooledForm(form)
+				return nil, nil, nil, false, &requestClientError{err: err}
+			}
 		} else {
-			appendQueryValues(r.Form, r.URL.RawQuery)
+			if err := appendQueryValues(r.Form, r.URL.RawQuery); err != nil {
+				releasePooledForm(form)
+				return nil, nil, nil, false, &requestClientError{err: err}
+			}
 			form.values = r.Form
 			form.valuesExternal = true
 		}
@@ -237,7 +249,10 @@ func parseRequestParameters(
 		}
 		if keyCount > 0 {
 			form = acquirePooledForm(keyCount)
-			form.parseQuery(r, keySet)
+			if err := form.parseQuery(r, keySet); err != nil {
+				releasePooledForm(form)
+				return nil, nil, nil, false, &requestClientError{err: err}
+			}
 			if len(form.values) == 0 {
 				releasePooledForm(form)
 				form = nil
@@ -296,7 +311,7 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 		}
 		if boundary != empty {
 			if err := validateMultipartFileSizes(buf.Bytes(), boundary, maxUpload); err != nil {
-				if errors.Is(err, requestBodyTooLargeError) {
+				if errors.Is(err, errRequestBodyTooLarge) {
 					return err
 				}
 				return classifyMultipartParseError(err)
@@ -336,7 +351,7 @@ func validateMultipartFileSizes(body []byte, boundary string, maxUpload int64) e
 			if err == nil {
 				_, err = io.CopyN(io.Discard, part, 1)
 				if err == nil {
-					return requestBodyTooLargeError
+					return errRequestBodyTooLarge
 				}
 			}
 			if err == io.EOF {
