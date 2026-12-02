@@ -28,6 +28,10 @@ const (
 	// sseMaxHeartbeatInterval caps idle heartbeats when WriteTimeout is disabled
 	// or much longer than the interval.
 	sseMaxHeartbeatInterval = 15 * time.Second
+	// sseMinHeartbeatInterval 是心跳间隔下限。WriteTimeout 被误配成纳秒/毫秒级时，
+	// 旧的 writeTimeout/2 会趋近 0 甚至返回 1ns，心跳 goroutine 近似忙循环；
+	// 100ms 是按审查报告采用的保守下限，正常秒级 WriteTimeout 的节奏不受影响。
+	sseMinHeartbeatInterval = 100 * time.Millisecond
 	// sseDefaultWriteTimeout bounds writes when the server has no write timeout.
 	sseDefaultWriteTimeout = 30 * time.Second
 )
@@ -139,11 +143,10 @@ func sseHeartbeatInterval(writeTimeout time.Duration) time.Duration {
 	if writeTimeout <= 0 {
 		return sseMaxHeartbeatInterval
 	}
-	interval := min(writeTimeout/2, sseMaxHeartbeatInterval)
-	if interval <= 0 {
-		return time.Nanosecond
-	}
-	return interval
+	// 在 writeTimeout/2 与上限之间取值后，再抬到下限。WriteTimeout 小于 200ms 时
+	// 心跳可能不再严格领先写超时，但这类配置本身已病态；相比纳秒级重试，固定
+	// 100ms 下限更可控，也不会改变正常配置下的心跳节奏。
+	return max(min(writeTimeout/2, sseMaxHeartbeatInterval), sseMinHeartbeatInterval)
 }
 
 // Send converts one value with the same rules as a normal handler result, then
