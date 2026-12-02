@@ -68,7 +68,8 @@ type engine struct {
 	// paramNameResolver lets tests force the production DWARF path explicitly.
 	paramNameResolver func(reflect.Value) ([]string, bool, string)
 	// server and startupListener are published by Run before startup logging;
-	// startupListener keeps the bound listener visible to Shutdown until Run exits.
+	// startupListener keeps the bound listener visible to the Shutdown method
+	// until Run exits.
 	server          *http.Server
 	startupListener net.Listener
 	// owns connections removed from net/http by Hijack
