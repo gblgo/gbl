@@ -243,6 +243,43 @@ func normalizePathBytes(dst []byte, segments []string) []byte {
 	return dst
 }
 
+// pathNeedsNormalization 判断路径是否需要归一化，并统一段数上限规则。
+// 请求匹配（matchRequestNode）和 404/405 的 Allow 探测（matchNode）共用它，
+// 避免两套实现对手写路径、根路径和段数上限给出不同判断：
+//   - 超限路径在归一化前就报错，即使它本身已经是规范形式；这样请求层仍返回 414，
+//     不会因为跳过归一化而退化成 404。
+//   - "/" 和已规范路径直接返回 false，调用方无需再申请分段或拼接缓冲。
+func pathNeedsNormalization(path string) (bool, error) {
+	// 保持原有检查顺序：先判段数上限，再判是否已归一化。
+	if len(path) > maxRoutePathSegments*2 && pathExceedsSegmentLimit(path) {
+		return false, errRequestPathTooManySegments
+	}
+	if path == slash || isNormalized(path) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// appendNormalizedPath 把已经通过 pathNeedsNormalization 的路径写入 dst 并返回实际切片。
+// 调用方必须先完成段数上限检查，因此这里不再重复判断：超限路径会在进入本函数前
+// 返回错误，splitPathIntoLimited 不会产生被截断的结果。
+// 返回 []byte 而不是 string，是为了让 matchNode 能用 statics[string(normalized)]
+// 直接查表，保留编译器对 map 查询的零分配优化。
+func appendNormalizedPath(dst []byte, path string) []byte {
+	dst = dst[:0]
+	// 与请求归一化共用同一组池，避免全量分段和字符串拼接产生额外分配。
+	bufPool := segmentPool.Get().(*[]string)
+	segments, _ := splitPathIntoLimited((*bufPool)[:0], path)
+	dst = normalizePathBytes(dst, segments)
+	if len(dst) == 0 {
+		// 全部分隔符的路径归一化为 "/"；这类路径在注册期已被拒绝，
+		// 但请求侧仍可能收到 "///"，需要得到确定结果。
+		dst = append(dst, '/')
+	}
+	releaseSegments(bufPool, segments)
+	return dst
+}
+
 // normalizeRequestPath gives routing and middleware the same path view while
 // preserving RequestURI as the original request target for logging. The boolean
 // reports whether the input was already normalized.
@@ -250,24 +287,21 @@ func normalizeRequestPath(r *http.Request) (bool, error) {
 	if hasEncodedPathSlash(r.URL.RawPath) {
 		return false, errRequestPathEncodedSlash
 	}
-	if len(r.URL.Path) > maxRoutePathSegments*2 && pathExceedsSegmentLimit(r.URL.Path) {
-		return false, errRequestPathTooManySegments
+
+	// 编码斜杠只有 request 层能判断；路径字符串的归一化统一走上面的公共规则，
+	// 保证请求匹配与 allowFor 的探测结果一致。
+	needs, err := pathNeedsNormalization(r.URL.Path)
+	if err != nil {
+		return false, err
 	}
-	if r.URL.Path == slash || isNormalized(r.URL.Path) {
+	if !needs {
 		return true, nil
 	}
 
-	bufPool := segmentPool.Get().(*[]string)
-	segments, _ := splitPathIntoLimited((*bufPool)[:0], r.URL.Path)
 	pathBuf := pathBufPool.Get().(*[]byte)
-	normalized := normalizePathBytes((*pathBuf)[:0], segments)
-	if len(normalized) == 0 {
-		normalized = append(normalized, '/')
-	}
-	path := string(normalized)
+	normalized := appendNormalizedPath((*pathBuf)[:0], r.URL.Path)
+	r.URL.Path = string(normalized)
 	releasePathBytes(pathBuf, normalized)
-	releaseSegments(bufPool, segments)
-	r.URL.Path = path
 	r.URL.RawPath = empty
 	return false, nil
 }
@@ -384,20 +418,24 @@ func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
 		return handler
 	}
 
-	if len(statics) > 0 && !isNormalized(path) {
-		segmentBuf := segmentPool.Get().(*[]string)
-		segments, ok := splitPathIntoLimited((*segmentBuf)[:0], path)
-		if !ok {
-			releaseSegments(segmentBuf, segments)
+	if len(statics) > 0 {
+		// 与请求归一化共用 pathNeedsNormalization/appendNormalizedPath：手写路径
+		// （重复或末尾分隔符）先归一化再重查静态表，避免变量路由抢在静态路由之前匹配。
+		needs, err := pathNeedsNormalization(path)
+		if err != nil {
+			// matchNode 只服务于 allowFor 的 404/405 探测，没有错误通道；
+			// 超限路径与原来一样视为不可匹配。
 			return nil
 		}
-		pathBuf := pathBufPool.Get().(*[]byte)
-		normalized := normalizePathBytes((*pathBuf)[:0], segments)
-		handler, ok := statics[string(normalized)]
-		releasePathBytes(pathBuf, normalized)
-		releaseSegments(segmentBuf, segments)
-		if ok {
-			return handler
+		if needs {
+			pathBuf := pathBufPool.Get().(*[]byte)
+			normalized := appendNormalizedPath((*pathBuf)[:0], path)
+			// string(normalized) 只用于 map 查询，编译器不会为它分配新字符串。
+			handler, ok := statics[string(normalized)]
+			releasePathBytes(pathBuf, normalized)
+			if ok {
+				return handler
+			}
 		}
 	}
 
