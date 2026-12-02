@@ -426,6 +426,12 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 		}
 		handler.paramNames = normalizeParamNames(names, t.NumIn())
 		if !resolved {
+			if err := e.dwarfIndexErr; err != nil {
+				e.failStartup(fmt.Errorf("gbl: handler for %s %s binds parameters by name, "+
+					"but reading DWARF from the executable failed: %w; rebuild without "+
+					"`-ldflags \"-w\"` or `\"-s\"`, or bind through a struct / *struct "+
+					"parameter whose field names come from reflection", methodName, path, err))
+			}
 			e.failStartup(fmt.Errorf("gbl: handler for %s %s binds parameters by name, "+
 				"but the binary has no usable DWARF parameter names and test source recovery "+
 				"is unavailable. Production builds with `-ldflags \"-w\"` or `\"-s\"` are "+
@@ -453,6 +459,12 @@ func (e *engine) freezeRouteChain(groupMiddleware []HandlerFunc) []HandlerFunc {
 }
 
 // insertCompiledRoute publishes a static route or delegates dynamic insertion to the segment tree.
+//
+// 静态路由只写入 staticRoutes，不进入动态树；匹配时先查静态 map，所以静态与动态
+// 无论注册顺序都能共存，且静态路由始终优先（TestRouteStaticAndDynamicPriority
+// 覆盖两种注册顺序）。这是有意的契约：纯静态路径不必在树中维护节点，匹配也走
+// O(1) 的 map 快路径；动态树内的 findOverlappingRoute 只负责动态 VS 动态的结构
+// 重叠。因此这里不做静态 VS 动态冲突检查，不存在注册顺序决定的成败差异。
 func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 	segmentMetas []segmentMeta, handler *routeHandler) {
 	for _, seg := range segmentMetas {
@@ -520,10 +532,12 @@ func runtimeReceiverHasIdentity(runtimeReceiver, identity string) bool {
 // duplicate positions whose handler identity is ambiguous.
 func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string) {
 	if e.dwarfIndex == nil {
-		index := buildDWARFIndexFor(e.dwarfTargets)
+		index, err := buildDWARFIndexFor(e.dwarfTargets)
+		e.dwarfIndexErr = err
 		if index == nil {
 			// No readable DWARF: cache an empty map so later handlers do not reparse
-			// a binary that will never yield names.
+			// a binary that will never yield names. The reason stays in
+			// dwarfIndexErr for the startup diagnostic.
 			index = map[string]dwarfParamNames{}
 		}
 		e.dwarfIndex = index

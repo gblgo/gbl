@@ -598,20 +598,20 @@ func TestCoverageSeamRunClosedListener(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatalf("close listener fixture: %v", err)
 	}
-	coverageSeamReplace(t, &netListen, func(string, string) (net.Listener, error) {
+	e := routeTestNewEngine(t)
+	e.netListen = func(string, string) (net.Listener, error) {
 		return listener, nil
-	})
+	}
 
 	registered := make(chan chan<- os.Signal, 1)
 	notified := make(chan []os.Signal, 1)
 	stopped := make(chan chan<- os.Signal, 1)
-	coverageSeamReplace(t, &signalNotify, func(stop chan<- os.Signal, sig ...os.Signal) {
+	e.signalNotify = func(stop chan<- os.Signal, sig ...os.Signal) {
 		registered <- stop
 		notified <- append([]os.Signal(nil), sig...)
-	})
-	coverageSeamReplace(t, &signalStop, func(stop chan<- os.Signal) { stopped <- stop })
+	}
+	e.signalStop = func(stop chan<- os.Signal) { stopped <- stop }
 
-	e := routeTestNewEngine(t)
 	e.cfg.Port = routeTestPort(address)
 	panicValue := testRequirePanic(t, e.run)
 	serveErr, ok := panicValue.(error)
@@ -660,20 +660,20 @@ func TestCoverageSeamRunClosedListener(t *testing.T) {
 }
 
 func TestCoverageSeamRunSignalShutdownTimeoutForcesClose(t *testing.T) {
-	coverageSeamReplace(t, &shutdownGracePeriod, 20*time.Millisecond)
+	e := routeTestNewEngine(t)
+	e.shutdownGracePeriod = 20 * time.Millisecond
 	registered := make(chan chan<- os.Signal, 1)
 	notified := make(chan []os.Signal, 1)
 	stopped := make(chan chan<- os.Signal, 1)
-	coverageSeamReplace(t, &signalNotify, func(stop chan<- os.Signal, sig ...os.Signal) {
+	e.signalNotify = func(stop chan<- os.Signal, sig ...os.Signal) {
 		registered <- stop
 		notified <- append([]os.Signal(nil), sig...)
-	})
-	coverageSeamReplace(t, &signalStop, func(stop chan<- os.Signal) { stopped <- stop })
+	}
+	e.signalStop = func(stop chan<- os.Signal) { stopped <- stop }
 
 	listener := routeTestHoldListener(t)
-	routeTestInjectListener(t, listener)
+	routeTestInjectListener(t, e, listener)
 
-	e := routeTestNewEngine(t)
 	e.cfg.Port = routeTestPort(listener.Addr().String())
 	logger := &logTestCaptureLogger{}
 	logTestStoreLogger(e, logger)
@@ -798,12 +798,12 @@ func TestCoverageSeamDWARFExecutableError(t *testing.T) {
 	coverageSeamReplace(t, &osExecutable, func() (string, error) {
 		return "", executableFailure
 	})
-	coverageSeamReplace(t, &selfDWARFLoader, func(string) *dwarf.Data {
+	coverageSeamReplace(t, &selfDWARFLoader, func(string) (*dwarf.Data, error) {
 		loaderCalled = true
-		return nil
+		return nil, nil
 	})
-	if got := buildDWARFIndexFor(nil); got != nil {
-		t.Fatalf("DWARF index after executable error = %v, want nil", got)
+	if got, err := buildDWARFIndexFor(nil); got != nil || !errors.Is(err, executableFailure) {
+		t.Fatalf("DWARF index after executable error = (%v, %v), want (nil, %v)", got, err, executableFailure)
 	}
 	if loaderCalled {
 		t.Fatal("DWARF loader ran after executable lookup failed")
@@ -816,15 +816,29 @@ func TestCoverageSeamDWARFLoaderNil(t *testing.T) {
 	coverageSeamReplace(t, &osExecutable, func() (string, error) {
 		return executable, nil
 	})
-	coverageSeamReplace(t, &selfDWARFLoader, func(path string) *dwarf.Data {
+	coverageSeamReplace(t, &selfDWARFLoader, func(path string) (*dwarf.Data, error) {
 		loadedPath = path
-		return nil
+		return nil, nil
 	})
-	if got := buildDWARFIndexFor(nil); got != nil {
-		t.Fatalf("DWARF index without loader data = %v, want nil", got)
+	if got, err := buildDWARFIndexFor(nil); got != nil || err != nil {
+		t.Fatalf("DWARF index without loader data = (%v, %v), want (nil, nil)", got, err)
 	}
 	if loadedPath != executable {
 		t.Fatalf("DWARF loader path = %q, want %q", loadedPath, executable)
+	}
+}
+
+func TestCoverageSeamDWARFLoaderError(t *testing.T) {
+	const executable = "coverage-seam-executable"
+	loadErr := errors.New("DWARF read failed")
+	coverageSeamReplace(t, &osExecutable, func() (string, error) {
+		return executable, nil
+	})
+	coverageSeamReplace(t, &selfDWARFLoader, func(path string) (*dwarf.Data, error) {
+		return nil, loadErr
+	})
+	if got, err := buildDWARFIndexFor(nil); got != nil || !errors.Is(err, loadErr) {
+		t.Fatalf("DWARF index after loader error = (%v, %v), want (nil, %v)", got, err, loadErr)
 	}
 }
 
@@ -836,11 +850,14 @@ func TestCoverageSeamDWARFLoaderData(t *testing.T) {
 	coverageSeamReplace(t, &osExecutable, func() (string, error) {
 		return executable, nil
 	})
-	coverageSeamReplace(t, &selfDWARFLoader, func(path string) *dwarf.Data {
+	coverageSeamReplace(t, &selfDWARFLoader, func(path string) (*dwarf.Data, error) {
 		loadedPath = path
-		return data
+		return data, nil
 	})
-	index := buildDWARFIndexFor(map[string]struct{}{key: {}})
+	index, err := buildDWARFIndexFor(map[string]struct{}{key: {}})
+	if err != nil {
+		t.Fatalf("targeted DWARF index error = %v, want nil", err)
+	}
 	if loadedPath != executable {
 		t.Fatalf("DWARF loader path = %q, want %q", loadedPath, executable)
 	}
@@ -852,10 +869,9 @@ func TestCoverageSeamDWARFLoaderData(t *testing.T) {
 
 func TestCoverageSeamCompressWriteFailure(t *testing.T) {
 	failure := errors.New("injected gzip failure")
-	coverageSeamReplace(t, &gzipWriteAndClose,
-		func(io.WriteCloser, []byte) (error, error) { return failure, nil })
+	writeAndClose := func(io.WriteCloser, []byte) (error, error) { return failure, nil }
 	body := strings.Repeat("compressible failure payload", 100)
-	e := mwTestNewEngine(t, func() string { return body }, Compress(DefaultCompression))
+	e := mwTestNewEngine(t, func() string { return body }, compress(DefaultCompression, writeAndClose))
 	recorder := mwTestGzipResponse(e, encodingGzip)
 	mwTestRequirePlainBody(t, recorder, []byte(body))
 	if got := recorder.Header().Get(contentEncoding); got != empty {

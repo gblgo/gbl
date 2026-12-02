@@ -954,8 +954,8 @@ func TestResponsePipelineErrorsOverrideExplicitContentType(t *testing.T) {
 	t.Run("panic processor", func(t *testing.T) {
 		e := testNewEngine(t)
 		e.setLogger(&responseTestLogger{})
-		e.setPanicProcessor(func(any) (any, HttpStatus) {
-			return map[string]string{"error": "handled"}, HttpStatus(http.StatusConflict)
+		e.setPanicProcessor(func(any) (any, HTTPStatus) {
+			return map[string]string{"error": "handled"}, HTTPStatus(http.StatusConflict)
 		})
 		e.register(methodGet, "/responseTest", func(w http.ResponseWriter) string {
 			w.Header().Set(contentType, "image/png")
@@ -1927,8 +1927,8 @@ func TestResponseWriteFailureLogging(t *testing.T) {
 		e := testNewEngine(t)
 		logger := &responseTestLogger{}
 		e.setLogger(logger)
-		e.setPanicProcessor(func(any) (any, HttpStatus) {
-			return "custom", HttpStatus(http.StatusTeapot)
+		e.setPanicProcessor(func(any) (any, HTTPStatus) {
+			return "custom", HTTPStatus(http.StatusTeapot)
 		})
 		sink := responseTestNewWriter()
 		sink.writeErr = writeErr
@@ -2374,7 +2374,7 @@ func TestResponsePanicProcessorPanicRetainsOriginalCause(t *testing.T) {
 	e := testNewEngine(t)
 	logger := &responseTestLogger{}
 	e.setLogger(logger)
-	e.setPanicProcessor(func(any) (any, HttpStatus) { panic("render boom") })
+	e.setPanicProcessor(func(any) (any, HTTPStatus) { panic("render boom") })
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
 	escaped := responseTestCatchPanic(e, rw, func() { panic("original boom") })
@@ -2398,7 +2398,7 @@ func TestResponsePanicProcessorPanicRetainsOriginalCause(t *testing.T) {
 func TestResponsePanicProcessorPanicIsContained(t *testing.T) {
 	e := testNewEngine(t)
 	e.setLogger(&responseTestLogger{})
-	e.setPanicProcessor(func(any) (any, HttpStatus) { panic("processor boom") })
+	e.setPanicProcessor(func(any) (any, HTTPStatus) { panic("processor boom") })
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
 	escaped := responseTestCatchPanic(e, rw, func() { panic("original panic") })
@@ -2413,8 +2413,8 @@ func TestResponsePanicProcessorPanicIsContained(t *testing.T) {
 func TestResponsePanicProcessorPayloadPanicIsContained(t *testing.T) {
 	e := testNewEngine(t)
 	e.setLogger(&responseTestLogger{})
-	e.setPanicProcessor(func(any) (any, HttpStatus) {
-		return responseTestPanicJSON{}, HttpStatus(http.StatusBadRequest)
+	e.setPanicProcessor(func(any) (any, HTTPStatus) {
+		return responseTestPanicJSON{}, HTTPStatus(http.StatusBadRequest)
 	})
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
@@ -2438,7 +2438,7 @@ func TestResponsePanicNilSecondaryUnderPanicNilMode(t *testing.T) {
 		t.Run("processor", func(t *testing.T) {
 			e := testNewEngine(t)
 			e.setLogger(&responseTestLogger{})
-			e.setPanicProcessor(func(any) (any, HttpStatus) { panic(nil) })
+			e.setPanicProcessor(func(any) (any, HTTPStatus) { panic(nil) })
 			sink := responseTestNewWriter()
 			rw := &pooledResponseWriter{w: sink}
 			escaped := responseTestCatchPanic(e, rw, func() { panic("original") })
@@ -2450,8 +2450,8 @@ func TestResponsePanicNilSecondaryUnderPanicNilMode(t *testing.T) {
 		t.Run("payload error", func(t *testing.T) {
 			e := testNewEngine(t)
 			e.setLogger(&responseTestLogger{})
-			e.setPanicProcessor(func(any) (any, HttpStatus) {
-				return responseTestNilPanicError{}, HttpStatus(http.StatusBadRequest)
+			e.setPanicProcessor(func(any) (any, HTTPStatus) {
+				return responseTestNilPanicError{}, HTTPStatus(http.StatusBadRequest)
 			})
 			sink := responseTestNewWriter()
 			rw := &pooledResponseWriter{w: sink}
@@ -2464,8 +2464,8 @@ func TestResponsePanicNilSecondaryUnderPanicNilMode(t *testing.T) {
 		t.Run("payload json", func(t *testing.T) {
 			e := testNewEngine(t)
 			e.setLogger(&responseTestLogger{})
-			e.setPanicProcessor(func(any) (any, HttpStatus) {
-				return responseTestNilPanicJSON{}, HttpStatus(http.StatusBadRequest)
+			e.setPanicProcessor(func(any) (any, HTTPStatus) {
+				return responseTestNilPanicJSON{}, HTTPStatus(http.StatusBadRequest)
 			})
 			sink := responseTestNewWriter()
 			rw := &pooledResponseWriter{w: sink}
@@ -2623,25 +2623,25 @@ func TestResponsePanicProcessor(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		payload   any
-		status    HttpStatus
+		status    HTTPStatus
 		body      string
 		mediaType string
 	}{
-		{name: "string", payload: "denied", status: HttpStatus(http.StatusTeapot), body: "denied", mediaType: textPlainCharset},
-		{name: "error", payload: errors.New("processor error"), status: HttpStatus(http.StatusConflict), body: "processor error", mediaType: textPlainCharset},
-		{name: "struct", payload: responseTestPayload{Name: "alpha", Count: 2}, status: HttpStatus(http.StatusBadRequest), body: `{"name":"alpha","count":2}`, mediaType: applicationJsonCharset},
-		{name: "map", payload: map[string]int{"a": 1}, status: HttpStatus(http.StatusOK), body: `{"a":1}`, mediaType: applicationJsonCharset},
-		{name: "nil", payload: nil, status: HttpStatus(http.StatusNoContent), body: "", mediaType: textPlainCharset},
-		{name: "no content", payload: "hidden", status: HttpStatus(http.StatusNoContent), body: "", mediaType: textPlainCharset},
-		{name: "reset content", payload: "hidden", status: HttpStatus(http.StatusResetContent), body: "", mediaType: textPlainCharset},
-		{name: "not modified", payload: "hidden", status: HttpStatus(http.StatusNotModified), body: "", mediaType: textPlainCharset},
-		{name: "no content skips bad JSON", payload: responseTestPanicJSON{}, status: HttpStatus(http.StatusNoContent), body: "", mediaType: applicationJsonCharset},
+		{name: "string", payload: "denied", status: HTTPStatus(http.StatusTeapot), body: "denied", mediaType: textPlainCharset},
+		{name: "error", payload: errors.New("processor error"), status: HTTPStatus(http.StatusConflict), body: "processor error", mediaType: textPlainCharset},
+		{name: "struct", payload: responseTestPayload{Name: "alpha", Count: 2}, status: HTTPStatus(http.StatusBadRequest), body: `{"name":"alpha","count":2}`, mediaType: applicationJsonCharset},
+		{name: "map", payload: map[string]int{"a": 1}, status: HTTPStatus(http.StatusOK), body: `{"a":1}`, mediaType: applicationJsonCharset},
+		{name: "nil", payload: nil, status: HTTPStatus(http.StatusNoContent), body: "", mediaType: textPlainCharset},
+		{name: "no content", payload: "hidden", status: HTTPStatus(http.StatusNoContent), body: "", mediaType: textPlainCharset},
+		{name: "reset content", payload: "hidden", status: HTTPStatus(http.StatusResetContent), body: "", mediaType: textPlainCharset},
+		{name: "not modified", payload: "hidden", status: HTTPStatus(http.StatusNotModified), body: "", mediaType: textPlainCharset},
+		{name: "no content skips bad JSON", payload: responseTestPanicJSON{}, status: HTTPStatus(http.StatusNoContent), body: "", mediaType: applicationJsonCharset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewEngine(t)
 			calls := 0
 			var recovered any
-			e.setPanicProcessor(func(value any) (any, HttpStatus) {
+			e.setPanicProcessor(func(value any) (any, HTTPStatus) {
 				calls++
 				recovered = value
 				return tc.payload, tc.status
@@ -2665,10 +2665,10 @@ func TestResponsePanicProcessor(t *testing.T) {
 }
 
 func TestResponsePanicProcessorSanitizesStatus(t *testing.T) {
-	for _, status := range []HttpStatus{0, 99, 100, 199, 200, 999, 1000} {
+	for _, status := range []HTTPStatus{0, 99, 100, 199, 200, 999, 1000} {
 		t.Run(fmt.Sprint(int(status)), func(t *testing.T) {
 			e := testNewEngine(t)
-			e.setPanicProcessor(func(any) (any, HttpStatus) { return "processor", status })
+			e.setPanicProcessor(func(any) (any, HTTPStatus) { return "processor", status })
 			sink := responseTestNewWriter()
 			rw := &pooledResponseWriter{w: sink}
 			escaped := responseTestCatchPanic(e, rw, func() { panic("original") })
@@ -2689,9 +2689,9 @@ func TestResponsePanicProcessorSanitizesStatus(t *testing.T) {
 func TestResponsePanicProcessorOwnsFrameworkAborts(t *testing.T) {
 	e := testNewEngine(t)
 	var recovered any
-	e.setPanicProcessor(func(value any) (any, HttpStatus) {
+	e.setPanicProcessor(func(value any) (any, HTTPStatus) {
 		recovered = value
-		return "processor abort", HttpStatus(http.StatusConflict)
+		return "processor abort", HTTPStatus(http.StatusConflict)
 	})
 	sink := responseTestNewWriter()
 	rw := &pooledResponseWriter{w: sink}
@@ -2712,9 +2712,9 @@ func TestResponsePanicProcessorSkippedAfterCommit(t *testing.T) {
 			logger := &responseTestLogger{}
 			e.setLogger(logger)
 			calls := 0
-			e.setPanicProcessor(func(any) (any, HttpStatus) {
+			e.setPanicProcessor(func(any) (any, HTTPStatus) {
 				calls++
-				return "replacement", HttpStatus(http.StatusTeapot)
+				return "replacement", HTTPStatus(http.StatusTeapot)
 			})
 			sink := responseTestNewWriter()
 			rw := &pooledResponseWriter{w: sink}
@@ -2741,9 +2741,9 @@ func TestResponsePanicProcessorSkippedAfterCommit(t *testing.T) {
 func TestResponseExplicitAbortSkipsPanicProcessor(t *testing.T) {
 	e := testNewEngine(t)
 	calls := 0
-	e.setPanicProcessor(func(any) (any, HttpStatus) {
+	e.setPanicProcessor(func(any) (any, HTTPStatus) {
 		calls++
-		return "replacement", HttpStatus(http.StatusTeapot)
+		return "replacement", HTTPStatus(http.StatusTeapot)
 	})
 	e.register(methodGet, "/responseTest", func(c *Context) {
 		c.AbortWithStatusString(http.StatusConflict, "explicit")
@@ -2822,11 +2822,11 @@ func TestResponsePipelinePanicHandling(t *testing.T) {
 
 	t.Run("processor renders recovered panic", func(t *testing.T) {
 		e := testNewEngine(t)
-		e.setPanicProcessor(func(value any) (any, HttpStatus) {
+		e.setPanicProcessor(func(value any) (any, HTTPStatus) {
 			if value != "ctxTest processor input" {
 				t.Errorf("processor input = %v", value)
 			}
-			return map[string]string{"error": "handled"}, HttpStatus(http.StatusConflict)
+			return map[string]string{"error": "handled"}, HTTPStatus(http.StatusConflict)
 		})
 		e.register(methodGet, "/responseTest", func() string {
 			panic("ctxTest processor input")

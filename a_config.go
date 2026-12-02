@@ -16,7 +16,8 @@ import "time"
 // useTLS is derived, not set directly: CertFile and KeyFile must both be set
 // or both be empty.
 type Config struct {
-	// listen port, without the leading colon
+	// listen port, without the leading colon; a decimal number from 0 to 65535
+	// (0 asks the operating system for a free port)
 	Port string
 	// TLS certificate file path
 	CertFile string
@@ -50,9 +51,10 @@ func defaultConfig() *Config {
 // SetConfig replaces the default engine runtime configuration in code. It may
 // be called only once; the single-use slot is claimed before validation, so an
 // invalid first call still prevents a later replacement. Passing nil, leaving
-// Port empty, setting a negative timeout, or providing only one of CertFile and
-// KeyFile aborts startup. Zero timeouts are valid and disable the corresponding
-// server deadline.
+// Port empty or setting a Port that is not a decimal number in 0..65535, setting
+// a negative timeout, or providing only one of CertFile and KeyFile aborts
+// startup. Port 0 asks the operating system for a free port. Zero timeouts are
+// valid and disable the corresponding server deadline.
 //
 // The engine keeps a private copy, so later edits to the configuration argument
 // cannot change the running server. useTLS is derived from the copied certificate and
@@ -64,47 +66,70 @@ func SetConfig(cfg *Config) { defaultEngine.setConfig(cfg) }
 func (e *engine) setConfig(cfg *Config) {
 	unlock := e.assertAssembling("SetConfig")
 	if !e.configSet.CompareAndSwap(false, true) {
-		unlock()
-		e.failStartup("gbl.SetConfig may only be called once")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig may only be called once")
 		return
 	}
 	if cfg == nil {
-		unlock()
-		e.failStartup("gbl: SetConfig requires a non-nil Config")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig requires a non-nil Config")
 		return
 	}
 	next := *cfg
 	if next.Port == empty {
-		unlock()
-		e.failStartup("gbl: SetConfig requires a non-empty Port")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig requires a non-empty Port")
+		return
+	}
+	if !validListenPort(next.Port) {
+		e.rejectConfigStartup(unlock, "gbl: SetConfig Port must be a decimal number between 0 and 65535")
 		return
 	}
 	if next.ReadTimeout < 0 {
-		unlock()
-		e.failStartup("gbl: SetConfig ReadTimeout must not be negative")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig ReadTimeout must not be negative")
 		return
 	}
 	if next.ReadHeaderTimeout < 0 {
-		unlock()
-		e.failStartup("gbl: SetConfig ReadHeaderTimeout must not be negative")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig ReadHeaderTimeout must not be negative")
 		return
 	}
 	if next.WriteTimeout < 0 {
-		unlock()
-		e.failStartup("gbl: SetConfig WriteTimeout must not be negative")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig WriteTimeout must not be negative")
 		return
 	}
 	if next.IdleTimeout < 0 {
-		unlock()
-		e.failStartup("gbl: SetConfig IdleTimeout must not be negative")
+		e.rejectConfigStartup(unlock, "gbl: SetConfig IdleTimeout must not be negative")
 		return
 	}
 	if (next.CertFile == empty) != (next.KeyFile == empty) {
-		unlock()
-		e.failStartup("gbl: CertFile and KeyFile must both be set or both be empty")
+		e.rejectConfigStartup(unlock, "gbl: CertFile and KeyFile must both be set or both be empty")
 		return
 	}
 	next.useTLS = next.CertFile != empty && next.KeyFile != empty
 	e.cfg = &next
 	unlock()
+}
+
+// rejectConfigStartup releases the assembling lock before failing, so a custom
+// Logger or a panicking hook cannot deadlock by re-entering an assembling API
+// while the lock is held.
+func (e *engine) rejectConfigStartup(unlock func(), reason string) {
+	unlock()
+	e.failStartup(reason)
+}
+
+// validListenPort reports whether port is a decimal number in 0..65535. Port 0
+// asks the operating system for a free port. Service names are rejected so a
+// typo fails at assembly time instead of surfacing later as a platform-specific
+// listen error when Run starts.
+func validListenPort(port string) bool {
+	if port == empty || len(port) > 5 {
+		return false
+	}
+	value := 0
+	for i := range len(port) {
+		digit := port[i]
+		if digit < '0' || digit > '9' {
+			return false
+		}
+		value = value*10 + int(digit-'0')
+	}
+	return value <= 65535
 }

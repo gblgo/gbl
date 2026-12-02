@@ -112,7 +112,7 @@ const (
 
 var (
 	// several handler parameters need one JSON object to share the body
-	multipleRequireError = errors.New("multiple handler parameters require a JSON object")
+	errMultipleRequire = errors.New("multiple handler parameters require a JSON object")
 	// raw request type rejected at startup in favor of *Context accessors
 	requestType = reflect.TypeFor[*http.Request]()
 	// type whose custom JSON decoder owns its exact field-matching semantics

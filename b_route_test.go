@@ -1092,12 +1092,12 @@ func TestRouteDWARFLookupCachesUnavailableDWARF(t *testing.T) {
 	coverageSeamReplace(t, &osExecutable, func() (string, error) {
 		return executable, nil
 	})
-	coverageSeamReplace(t, &selfDWARFLoader, func(path string) *dwarf.Data {
+	coverageSeamReplace(t, &selfDWARFLoader, func(path string) (*dwarf.Data, error) {
 		if path != executable {
 			t.Fatalf("DWARF loader path = %q, want %q", path, executable)
 		}
 		loads++
-		return nil
+		return nil, nil
 	})
 
 	e := routeTestNewEngine(t)
@@ -1114,6 +1114,38 @@ func TestRouteDWARFLookupCachesUnavailableDWARF(t *testing.T) {
 	}
 	if e.dwarfIndex == nil || len(e.dwarfIndex) != 0 {
 		t.Fatalf("cached DWARF index = %#v, want a non-nil empty map", e.dwarfIndex)
+	}
+	if e.dwarfIndexErr != nil {
+		t.Fatalf("cached DWARF index error = %v, want nil for an absent container", e.dwarfIndexErr)
+	}
+}
+
+func TestRouteDWARFLookupCachesReadError(t *testing.T) {
+	const executable = "route-test-executable"
+	loadErr := errors.New("DWARF read failed")
+	loads := 0
+	coverageSeamReplace(t, &osExecutable, func() (string, error) {
+		return executable, nil
+	})
+	coverageSeamReplace(t, &selfDWARFLoader, func(string) (*dwarf.Data, error) {
+		loads++
+		return nil, loadErr
+	})
+
+	e := routeTestNewEngine(t)
+	value := reflect.ValueOf(routeTestDWARFNamed)
+	for range 2 {
+		names, resolved, ambiguous := e.lookupParamNamesDWARF(value)
+		if names != nil || resolved || ambiguous != empty {
+			t.Fatalf("DWARF lookup after read error = (%v, %t, %q), want (nil, false, empty)",
+				names, resolved, ambiguous)
+		}
+	}
+	if loads != 1 {
+		t.Fatalf("DWARF loader calls = %d, want 1 cached failed lookup", loads)
+	}
+	if !errors.Is(e.dwarfIndexErr, loadErr) {
+		t.Fatalf("cached DWARF index error = %v, want %v", e.dwarfIndexErr, loadErr)
 	}
 }
 
@@ -1137,15 +1169,15 @@ func TestRouteDWARFIndexFromTestBinary(t *testing.T) {
 }
 
 func TestRouteOpenSelfDWARFRejectsUnreadableFiles(t *testing.T) {
-	if got := openSelfDWARF(t.TempDir() + string(os.PathSeparator) + "missing.exe"); got != nil {
-		t.Fatal("missing executable unexpectedly produced DWARF data")
+	if got, err := openSelfDWARF(t.TempDir() + string(os.PathSeparator) + "missing.exe"); got != nil || err == nil {
+		t.Fatalf("missing executable = (%v, %v), want nil data and a read error", got, err)
 	}
 	path := t.TempDir() + string(os.PathSeparator) + "not-an-executable"
 	if err := os.WriteFile(path, []byte("not an executable"), 0o600); err != nil {
 		t.Fatalf("write malformed executable fixture: %v", err)
 	}
-	if got := openSelfDWARF(path); got != nil {
-		t.Fatal("malformed executable unexpectedly produced DWARF data")
+	if got, err := openSelfDWARF(path); got != nil || err != nil {
+		t.Fatalf("malformed executable = (%v, %v), want (nil, nil) for an unknown container", got, err)
 	}
 }
 
@@ -1514,6 +1546,15 @@ func TestRouteGenerationRejectsUnreliableParameterNames(t *testing.T) {
 				e.dwarfIndex = map[string]dwarfParamNames{}
 			},
 			want: "no usable DWARF parameter names",
+		},
+		{
+			name: "DWARF read error",
+			fn:   routeTestCountMismatchHandler,
+			setup: func(t *testing.T, e *engine, fn any) {
+				e.dwarfIndex = map[string]dwarfParamNames{}
+				e.dwarfIndexErr = errors.New("DWARF read failed")
+			},
+			want: "reading DWARF from the executable failed: DWARF read failed",
 		},
 		{
 			name: "DWARF entry missing",

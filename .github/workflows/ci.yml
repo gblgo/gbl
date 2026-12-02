@@ -50,6 +50,12 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
+      - name: Run golangci-lint
+        if: matrix.os == 'ubuntu-latest'
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
       - name: Build all packages
         run: go build ./...
 
@@ -169,7 +175,7 @@ jobs:
         working-directory: base
         run: |
           go test -run '^$' \
-            -bench '^(BenchmarkFrameworkJSONFieldExtraction|BenchmarkFilterExactJSONValueDeep|BenchmarkFrameworkURLEncodedRequest|BenchmarkFrameworkQuerySelection|BenchmarkSSESendBytes|BenchmarkSSESendCompound|BenchmarkRouteStaticMatch|BenchmarkRouteDynamicMatch|BenchmarkRouteMixedStaticDynamicMatch|BenchmarkBindMultipart|BenchmarkLogLine)$' \
+            -bench '^(BenchmarkFrameworkJSONFieldExtraction|BenchmarkFrameworkJSONPipeline|BenchmarkFilterExactJSONValueDeep|BenchmarkFrameworkURLEncodedRequest|BenchmarkFrameworkQuerySelection|BenchmarkSSESendBytes|BenchmarkSSESendCompound|BenchmarkRouteStaticMatch|BenchmarkRouteDynamicMatch|BenchmarkRouteMixedStaticDynamicMatch|BenchmarkBindMultipart|BenchmarkLogLine)$' \
             -benchmem -benchtime=500ms -count=6 -timeout=10m \
             | tee "$RUNNER_TEMP/base-bench.txt"
 
@@ -177,7 +183,7 @@ jobs:
         working-directory: head
         run: |
           go test -run '^$' \
-            -bench '^(BenchmarkFrameworkJSONFieldExtraction|BenchmarkFilterExactJSONValueDeep|BenchmarkFrameworkURLEncodedRequest|BenchmarkFrameworkQuerySelection|BenchmarkSSESendBytes|BenchmarkSSESendCompound|BenchmarkRouteStaticMatch|BenchmarkRouteDynamicMatch|BenchmarkRouteMixedStaticDynamicMatch|BenchmarkBindMultipart|BenchmarkLogLine)$' \
+            -bench '^(BenchmarkFrameworkJSONFieldExtraction|BenchmarkFrameworkJSONPipeline|BenchmarkFilterExactJSONValueDeep|BenchmarkFrameworkURLEncodedRequest|BenchmarkFrameworkQuerySelection|BenchmarkSSESendBytes|BenchmarkSSESendCompound|BenchmarkRouteStaticMatch|BenchmarkRouteDynamicMatch|BenchmarkRouteMixedStaticDynamicMatch|BenchmarkBindMultipart|BenchmarkLogLine)$' \
             -benchmem -benchtime=500ms -count=6 -timeout=10m \
             | tee "$RUNNER_TEMP/head-bench.txt"
 

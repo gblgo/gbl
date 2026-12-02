@@ -28,6 +28,16 @@ import (
 	"time"
 )
 
+// dwarfTestIndex builds an index from fixture data and fails on a parse error.
+func dwarfTestIndex(t *testing.T, data *dwarf.Data, targets map[string]struct{}) map[string]dwarfParamNames {
+	t.Helper()
+	index, err := buildDWARFIndexFromData(data, targets)
+	if err != nil {
+		t.Fatalf("build DWARF index: %v", err)
+	}
+	return index
+}
+
 const dwarfFixtureSource = `package main
 
 //go:noinline
@@ -69,12 +79,18 @@ func TestBuildDWARFIndexCompatibilityEntryPoints(t *testing.T) {
 	// sections may be stripped, so only consistency is asserted here; the real
 	// fixture tests below validate parsing independently of the test binary.
 	full := buildDWARFIndex()
-	targeted := buildDWARFIndexFor(map[string]struct{}{"not-a-position": {}})
+	targeted, err := buildDWARFIndexFor(map[string]struct{}{"not-a-position": {}})
 	if full == nil {
 		if targeted != nil {
 			t.Fatalf("targeted index = %v, want nil when the test binary has no DWARF", targeted)
 		}
+		if err == nil {
+			t.Fatal("test binary without DWARF reported no read error")
+		}
 		return
+	}
+	if err != nil {
+		t.Fatalf("targeted DWARF index error = %v, want nil", err)
 	}
 	if targeted == nil || len(targeted) != 0 {
 		t.Fatalf("targeted index = %v, want a non-nil empty map", targeted)
@@ -85,7 +101,7 @@ func TestBuildDWARFIndexFromDataFixture(t *testing.T) {
 	data, positions := dwarfTestBuildFixture(t)
 
 	t.Run("full index", func(t *testing.T) {
-		index := buildDWARFIndexFromData(data, nil)
+		index := dwarfTestIndex(t, data, nil)
 		dwarfTestCheckEntry(t, index, positions.functions["named"], []string{"first", "", "third"}, false)
 		dwarfTestCheckEntry(t, index, positions.functions["unnamed"], []string{"", ""}, false)
 		dwarfTestCheckEntry(t, index, positions.functions["blank"], []string{"", "count"}, false)
@@ -101,7 +117,7 @@ func TestBuildDWARFIndexFromDataFixture(t *testing.T) {
 			positions.literals["closure"][0]:   {},
 			positions.literals["duplicate"][0]: {},
 		}
-		index := buildDWARFIndexFromData(data, targets)
+		index := dwarfTestIndex(t, data, targets)
 		if len(index) != len(targets) {
 			t.Fatalf("targeted index has %d entries, want %d: %v", len(index), len(targets), index)
 		}
@@ -116,7 +132,7 @@ func TestBuildDWARFIndexFromDataFixture(t *testing.T) {
 
 	t.Run("subprogram skip", func(t *testing.T) {
 		key := positions.functions["named"]
-		index := buildDWARFIndexFromData(data, map[string]struct{}{key: {}})
+		index := dwarfTestIndex(t, data, map[string]struct{}{key: {}})
 		if len(index) != 1 {
 			t.Fatalf("single-target index has %d entries, want 1: %v", len(index), index)
 		}
@@ -125,14 +141,14 @@ func TestBuildDWARFIndexFromDataFixture(t *testing.T) {
 
 	t.Run("compile unit skip", func(t *testing.T) {
 		key := filepath.Join(t.TempDir(), "not-in-the-fixture.go") + ":1"
-		index := buildDWARFIndexFromData(data, map[string]struct{}{key: {}})
+		index := dwarfTestIndex(t, data, map[string]struct{}{key: {}})
 		if index == nil || len(index) != 0 {
 			t.Fatalf("missing-file target index = %v, want a non-nil empty map", index)
 		}
 	})
 
 	t.Run("target without file separator", func(t *testing.T) {
-		index := buildDWARFIndexFromData(data, map[string]struct{}{"not-a-position": {}})
+		index := dwarfTestIndex(t, data, map[string]struct{}{"not-a-position": {}})
 		if index == nil || len(index) != 0 {
 			t.Fatalf("malformed-target index = %v, want a non-nil empty map", index)
 		}
@@ -158,13 +174,13 @@ func TestBuildDWARFIndexFromDataDWARFFileIndexes(t *testing.T) {
 				},
 			})
 			key := file + ":42"
-			index := buildDWARFIndexFromData(data, nil)
+			index := dwarfTestIndex(t, data, nil)
 			if len(index) != 1 {
 				t.Fatalf("full index has %d entries, want only the valid file slot: %v", len(index), index)
 			}
 			dwarfTestCheckEntry(t, index, key, []string{"value"}, false)
 
-			index = buildDWARFIndexFromData(data, map[string]struct{}{key: {}})
+			index = dwarfTestIndex(t, data, map[string]struct{}{key: {}})
 			if len(index) != 1 {
 				t.Fatalf("targeted index has %d entries, want 1: %v", len(index), index)
 			}
@@ -213,7 +229,7 @@ func TestBuildDWARFIndexFromDataScopesAndDuplicates(t *testing.T) {
 	})
 
 	key := file + ":10"
-	index := buildDWARFIndexFromData(data, nil)
+	index := dwarfTestIndex(t, data, nil)
 	dwarfTestCheckEntry(t, index, key, nil, true)
 	dwarfTestCheckEntry(t, index, file+":11", []string{"other"}, false)
 
@@ -223,19 +239,19 @@ func TestBuildDWARFIndexFromDataScopesAndDuplicates(t *testing.T) {
 		files:   []string{file},
 		dies:    []*dwarfTestDIE{outer},
 	})
-	index = buildDWARFIndexFromData(slotData, nil)
+	index = dwarfTestIndex(t, slotData, nil)
 	dwarfTestCheckEntry(t, index, key, []string{
 		"direct", "", "", "", "falseResult", "wrongVarParamType", "",
 	}, false)
 
-	index = buildDWARFIndexFromData(data, map[string]struct{}{key: {}})
+	index = dwarfTestIndex(t, data, map[string]struct{}{key: {}})
 	if len(index) != 1 {
 		t.Fatalf("duplicate-target index has %d entries, want 1: %v", len(index), index)
 	}
 	dwarfTestCheckEntry(t, index, key, nil, true)
 
 	otherKey := file + ":11"
-	index = buildDWARFIndexFromData(data, map[string]struct{}{otherKey: {}})
+	index = dwarfTestIndex(t, data, map[string]struct{}{otherKey: {}})
 	if len(index) != 1 {
 		t.Fatalf("single-target index has %d entries, want 1: %v", len(index), index)
 	}
@@ -283,7 +299,7 @@ func TestBuildDWARFIndexFromDataAbstractOrigin(t *testing.T) {
 	data := dwarfTestData(t, unit)
 	key := file + ":20"
 	for _, targets := range []map[string]struct{}{nil, {key: {}}} {
-		index := buildDWARFIndexFromData(data, targets)
+		index := dwarfTestIndex(t, data, targets)
 		if len(index) != 1 {
 			t.Fatalf("abstract-origin index = %v, want one deduplicated entry", index)
 		}
@@ -332,13 +348,13 @@ func TestBuildDWARFIndexFromDataCrossCUAbstractOrigin(t *testing.T) {
 	data := dwarfTestData(t, units...)
 	key := targetFile + ":10"
 	originKey := originFile + ":20"
-	full := buildDWARFIndexFromData(data, nil)
+	full := dwarfTestIndex(t, data, nil)
 	if len(full) != 2 {
 		t.Fatalf("cross-CU full index = %v, want concrete and abstract entries", full)
 	}
 	dwarfTestCheckEntry(t, full, key, []string{"first", "second"}, false)
 	dwarfTestCheckEntry(t, full, originKey, []string{"first", "second"}, false)
-	index := buildDWARFIndexFromData(data, map[string]struct{}{key: {}})
+	index := dwarfTestIndex(t, data, map[string]struct{}{key: {}})
 	if len(index) != 1 {
 		t.Fatalf("cross-CU targeted index = %v, want one entry", index)
 	}
@@ -434,30 +450,42 @@ func TestBuildDWARFIndexFromDataMalformed(t *testing.T) {
 		nil,
 		{file + ":20": {}},
 	} {
-		index := buildDWARFIndexFromData(data, targets)
+		index := dwarfTestIndex(t, data, targets)
 		if index == nil || len(index) != 0 {
 			t.Fatalf("malformed DWARF index = %v, want a non-nil empty map", index)
 		}
 	}
 
 	t.Run("nil data", func(t *testing.T) {
-		if index := buildDWARFIndexFromData(nil, nil); index != nil {
-			t.Fatalf("nil DWARF index = %v, want nil", index)
+		index, err := buildDWARFIndexFromData(nil, nil)
+		if index != nil || err != nil {
+			t.Fatalf("nil DWARF index = (%v, %v), want (nil, nil)", index, err)
 		}
 	})
 
 	t.Run("reader decode error", func(t *testing.T) {
 		// The unit header is valid enough for dwarf.New, but its first DIE uses
-		// an undefined abbreviation code and makes Reader.Next fail.
+		// an undefined abbreviation code and makes Reader.Next fail. The truncated
+		// index is discarded so the caller reports the read error instead of a
+		// misleading missing-name failure.
 		info := []byte{8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8, 0x7f}
 		abbrev := []byte{1, byte(dwarf.TagCompileUnit), 0, 0, 0, 0}
 		malformed, err := dwarf.New(abbrev, nil, nil, info, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("construct malformed DWARF data: %v", err)
 		}
-		index := buildDWARFIndexFromData(malformed, nil)
-		if index == nil || len(index) != 0 {
-			t.Fatalf("decode-error index = %v, want a non-nil empty map", index)
+		index, parseErr := buildDWARFIndexFromData(malformed, nil)
+		if index != nil {
+			t.Fatalf("decode-error index = %v, want nil after discarding the partial index", index)
+		}
+		if parseErr == nil {
+			t.Fatal("decode-error parse returned a nil error")
+		}
+
+		targeted, targetedErr := buildDWARFIndexFromData(malformed,
+			map[string]struct{}{"decode-error.go:1": {}})
+		if targeted != nil || targetedErr == nil {
+			t.Fatalf("decode-error targeted index = (%v, %v), want (nil, error)", targeted, targetedErr)
 		}
 	})
 }
@@ -550,16 +578,16 @@ func TestOpenMachOForArchRejectsUnsupportedAndMissingSlices(t *testing.T) {
 func TestOpenSelfDWARFContainerErrors(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing.exe")
-	if data := openSelfDWARF(missing); data != nil {
-		t.Fatal("missing executable unexpectedly produced DWARF data")
+	if data, err := openSelfDWARF(missing); data != nil || err == nil {
+		t.Fatalf("missing executable = (%v, %v), want nil data and a read error", data, err)
 	}
 
 	malformed := filepath.Join(dir, "malformed.exe")
 	if err := os.WriteFile(malformed, []byte("not an executable"), 0o600); err != nil {
 		t.Fatalf("write malformed executable: %v", err)
 	}
-	if data := openSelfDWARF(malformed); data != nil {
-		t.Fatal("malformed executable unexpectedly produced DWARF data")
+	if data, err := openSelfDWARF(malformed); data != nil || err != nil {
+		t.Fatalf("malformed executable = (%v, %v), want (nil, nil) for an unknown container", data, err)
 	}
 
 	containers := []struct {
@@ -576,8 +604,12 @@ func TestOpenSelfDWARFContainerErrors(t *testing.T) {
 			if err := os.WriteFile(path, container.data, 0o600); err != nil {
 				t.Fatalf("write container fixture: %v", err)
 			}
-			if data := openSelfDWARF(path); data != nil {
+			data, err := openSelfDWARF(path)
+			if data != nil {
 				t.Fatal("valid container without debug_info unexpectedly produced DWARF data")
+			}
+			if err == nil {
+				t.Fatal("valid container without debug_info returned no diagnostic")
 			}
 		})
 	}
@@ -639,7 +671,10 @@ func dwarfTestBuildFixtureData(ctx context.Context) (*dwarf.Data, dwarfFixturePo
 		}
 		return nil, dwarfFixturePositions{}, fmt.Errorf("build Go fixture: %w\n%s", err, output)
 	}
-	data := openSelfDWARF(executable)
+	data, err := openSelfDWARF(executable)
+	if err != nil {
+		return nil, dwarfFixturePositions{}, fmt.Errorf("read Go fixture DWARF: %w", err)
+	}
 	if data == nil {
 		return nil, dwarfFixturePositions{}, errors.New("Go fixture has no readable DWARF")
 	}

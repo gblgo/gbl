@@ -14,7 +14,7 @@ import (
 	"sync"
 )
 
-// Compression levels for the Compress middleware. These mirror the constants
+// Compression levels for SetCompress. These mirror the constants
 // of compress/gzip but are re-exported so callers do not need to import that
 // package directly.
 const (
@@ -47,33 +47,62 @@ const (
 	encodingXGzip = "x-gzip"
 )
 
-// Compress returns a middleware that gzip-compresses the response body when
-// beneficial. It checks four conditions before compressing:
+// SetCompress installs gzip compression for the default engine. Compression is
+// a single engine-wide policy: it is not middleware, cannot be scoped to a
+// route group, and cannot be stacked. A second policy would only repeat the
+// same negotiation and response rewrite, so SetCompress may be called once and
+// before Run.
+//
+// Compression applies to the response body when beneficial. It checks:
 //
 //  1. The client sent Accept-Encoding: gzip (a q=0 refusal is honored)
 //  2. The response Content-Type is compressible (text, JSON, XML, etc.)
 //  3. The response body is at least minCompressSize bytes
 //  4. The response is not a 206 Partial Content representation
 //
-// Compression happens after c.Next() returns, so the handler has already
-// produced its result. The middleware replaces c.bytes only when the compressed
-// data is smaller and sets Content-Encoding: gzip. A successful replacement also
-// removes length, digest and range metadata tied to the plaintext bytes and
-// weakens a strong Etag. NoCompression explicitly requests store-only gzip and
-// keeps that behavior. Every response passing through also gains
-// Vary: Accept-Encoding, whether compressed or not: whether a cached
-// representation fits depends on the client encoding, so caches must key
-// on it. An invalid level yields a middleware that never compresses.
+// Compression happens after the handler has produced its result. It replaces
+// the body only when the compressed data is smaller and sets Content-Encoding:
+// gzip. A successful replacement also removes length, digest and range metadata
+// tied to the plaintext bytes and weakens a strong Etag. NoCompression
+// explicitly requests store-only gzip and keeps that behavior. Every response
+// passing through also gains Vary: Accept-Encoding, whether compressed or not:
+// whether a cached representation fits depends on the client encoding, so
+// caches must key on it.
 //
 // Usage:
 //
-//	gbl.Use(gbl.Compress(gbl.DefaultCompression))
+//	gbl.SetCompress(gbl.DefaultCompression)
 //
-// Or for a specific group:
-//
-//	api := gbl.Group("/api")
-//	api.GroupUse(gbl.Compress(gbl.BestSpeed))
-func Compress(level int) HandlerFunc {
+// SetCompress panics on a level outside HuffmanOnly..BestCompression, on a
+// second call, and once Run is claimed.
+func SetCompress(level int) {
+	defaultEngine.setCompress(level)
+}
+
+// setCompress is the instance-level counterpart of SetCompress and follows the
+// same single-use rule as the other engine-wide setters.
+func (e *engine) setCompress(level int) {
+	unlock := e.assertAssembling("SetCompress")
+	if !e.compressSet.CompareAndSwap(false, true) {
+		unlock()
+		e.failStartup("gbl: SetCompress may only be called once")
+		return
+	}
+	if level < gzip.HuffmanOnly || level > gzip.BestCompression {
+		unlock()
+		e.failStartup("gbl: compression level must be between HuffmanOnly and BestCompression")
+		return
+	}
+	e.middlewares = append(e.middlewares, compress(level, e.gzipWriteAndClose))
+	unlock()
+}
+
+// compress builds the compression middleware installed by SetCompress. It
+// stays unexported so compression cannot be injected with Use or GroupUse:
+// making it a normal middleware argument would permit stacking and per-group
+// policies that the engine-wide contract excludes. writeAndClose is the
+// engine-owned gzip fault-injection seam captured when the middleware is built.
+func compress(level int, writeAndClose func(io.WriteCloser, []byte) (error, error)) HandlerFunc {
 	// Validate the level once here rather than per request, and let the pool
 	// below create writers at the same known-valid level. These bounds match
 	// gzip.NewWriterLevel, so the pool constructor can ignore its error.
@@ -136,7 +165,7 @@ func Compress(level int) HandlerFunc {
 		gw := writerPool.Get().(*gzip.Writer)
 		gw.Reset(buf)
 
-		writeErr, closeErr := gzipWriteAndClose(gw, c.bytes)
+		writeErr, closeErr := writeAndClose(gw, c.bytes)
 		// Drop the output reference before pooling so the writer cannot pin a
 		// response buffer that the response pool has already released or dropped.
 		gw.Reset(io.Discard)
@@ -185,9 +214,6 @@ func writeGzipAndClose(gw io.WriteCloser, data []byte) (error, error) {
 	closeErr := gw.Close()
 	return writeErr, closeErr
 }
-
-// gzipWriteAndClose lets serial fault-injection tests exercise middleware cleanup.
-var gzipWriteAndClose = writeGzipAndClose
 
 // ensureVaryHeader adds one cache-key field once, preserving other Vary tokens
 // and recognizing combined or repeated field lines.

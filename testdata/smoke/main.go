@@ -349,7 +349,7 @@ func smokeConfigure(logger *smokeLogger) {
 		}
 		c.Next()
 	})
-	gbl.Use(gbl.Compress(gbl.BestSpeed))
+	gbl.SetCompress(gbl.BestSpeed)
 
 	api := gbl.Group("/api")
 	api.GroupUse(func(c *gbl.Context) {

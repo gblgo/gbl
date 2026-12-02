@@ -182,8 +182,13 @@ func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 				if field.Anonymous && fieldType.Kind() == reflect.Pointer {
 					fieldType = fieldType.Elem()
 				}
-				if embedded.depth == 0 && field.Anonymous &&
-					!field.IsExported() && field.Type.Kind() == reflect.Pointer {
+				// 任意深度都必须拒绝无法分配的未导出匿名指针：请求期 fieldByIndex
+				// 需要为 nil 的嵌入指针执行 Set，而该字段带只读标记，Set 会直接 panic。
+				// 原守卫只检查 depth == 0，是因为假设更深层的结构体会被 prewarmNestedStructs
+				// 单独以 depth 0 校验；但候选遍历本身应当自洽，不能依赖调用方先做预热，
+				// 因此这里去掉深度条件，避免深层嵌入绕过校验后进入候选 index 路径。
+				if field.Anonymous && !field.IsExported() &&
+					field.Type.Kind() == reflect.Pointer {
 					if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
 						return nil, fmt.Errorf(
 							"struct %s has an unexported anonymous pointer %s that cannot be allocated",

@@ -27,6 +27,13 @@ func mwTestNewEngine(t *testing.T, handler any, middleware ...HandlerFunc) *engi
 	return e
 }
 
+// mwTestCompress builds the production compression middleware with its default
+// gzip seam. Tests that need to inject a gzip failure use compress directly with
+// the engine seam they want to exercise.
+func mwTestCompress(level int) HandlerFunc {
+	return compress(level, writeGzipAndClose)
+}
+
 func mwTestGzipResponse(e http.Handler, encodings ...string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/test", nil)
 	for _, encoding := range encodings {
@@ -106,7 +113,7 @@ func mwTestCompressResponse(level int, stagedType, wireType string, body []byte,
 	if wireType != empty {
 		rw.Header().Set(contentType, wireType)
 	}
-	Compress(level)(c)
+	mwTestCompress(level)(c)
 	if bodyAllowedForStatus(rw.status()) {
 		rw.writeHeader()
 		_, _ = rw.Write(c.bytes)
@@ -213,7 +220,7 @@ func TestCompressQualityLevels(t *testing.T) {
 	}
 	for _, tt := range valid {
 		t.Run(tt.name, func(t *testing.T) {
-			e := mwTestNewEngine(t, func() string { return string(body) }, Compress(tt.level))
+			e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(tt.level))
 			rec := mwTestGzipResponse(e, "gzip")
 			mwTestRequireGzipBody(t, rec, body)
 			mwTestRequireVary(t, rec.Header(), acceptEncoding)
@@ -225,11 +232,63 @@ func TestCompressQualityLevels(t *testing.T) {
 
 	for _, level := range []int{HuffmanOnly - 1, BestCompression + 1} {
 		t.Run(fmt.Sprintf("invalid level %d", level), func(t *testing.T) {
-			e := mwTestNewEngine(t, func() string { return string(body) }, Compress(level))
+			e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(level))
 			rec := mwTestGzipResponse(e, "gzip")
 			mwTestRequirePlainBody(t, rec, body)
 		})
 	}
+}
+
+func TestSetCompressInstallsGlobalPolicy(t *testing.T) {
+	body := []byte(strings.Repeat("compressible payload\n", 80))
+	e := testNewEngine(t)
+	e.setCompress(DefaultCompression)
+	e.register(methodGet, "/test", func() string { return string(body) })
+	e.generateRoute()
+
+	rec := mwTestGzipResponse(e, "gzip")
+	mwTestRequireGzipBody(t, rec, body)
+	mwTestRequireVary(t, rec.Header(), acceptEncoding)
+}
+
+func TestSetCompressUsesEngineGzipSeam(t *testing.T) {
+	calls := 0
+	e := testNewEngine(t)
+	e.gzipWriteAndClose = func(io.WriteCloser, []byte) (error, error) {
+		calls++
+		return nil, nil
+	}
+	e.setCompress(DefaultCompression)
+	e.register(methodGet, "/test", func() string { return strings.Repeat("compressible payload\n", 80) })
+	e.generateRoute()
+
+	_ = mwTestGzipResponse(e, encodingGzip)
+	if calls != 1 {
+		t.Fatalf("engine gzip seam calls = %d, want 1", calls)
+	}
+}
+
+func TestPublicSetCompressInstallsPolicy(t *testing.T) {
+	e := publicTestUseDefaultEngine(t)
+	SetCompress(DefaultCompression)
+	body := []byte(strings.Repeat("compressible payload\n", 80))
+	Get("/test", func() string { return string(body) })
+	e.generateRoute()
+
+	rec := mwTestGzipResponse(e, "gzip")
+	mwTestRequireGzipBody(t, rec, body)
+	testRequirePanic(t, func() { SetCompress(BestSpeed) })
+}
+
+func TestSetCompressRejectsSecondCall(t *testing.T) {
+	e := testNewEngine(t)
+	e.setCompress(DefaultCompression)
+	testRequirePanic(t, func() { e.setCompress(BestSpeed) })
+}
+
+func TestSetCompressRejectsInvalidLevel(t *testing.T) {
+	e := testNewEngine(t)
+	testRequirePanic(t, func() { e.setCompress(BestCompression + 1) })
 }
 
 func TestCompressNoCompressionKeepsGzipForLargerOutput(t *testing.T) {
@@ -239,7 +298,7 @@ func TestCompressNoCompressionKeepsGzipForLargerOutput(t *testing.T) {
 		state = state*1664525 + 1013904223
 		body[i] = byte(state >> 24)
 	}
-	e := mwTestNewEngine(t, func() string { return string(body) }, Compress(NoCompression))
+	e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(NoCompression))
 	rec := mwTestGzipResponse(e, "gzip")
 	mwTestRequireGzipBody(t, rec, body)
 }
@@ -248,7 +307,7 @@ func TestCompressThreshold(t *testing.T) {
 	for _, size := range []int{minCompressSize - 1, minCompressSize, minCompressSize + 1} {
 		t.Run(fmt.Sprintf("body size %d", size), func(t *testing.T) {
 			body := bytes.Repeat([]byte("x"), size)
-			e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression))
+			e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(DefaultCompression))
 			rec := mwTestGzipResponse(e, "gzip")
 			mwTestRequireVary(t, rec.Header(), acceptEncoding)
 			if size < minCompressSize {
@@ -267,7 +326,7 @@ func TestCompressSkipsLargerOutput(t *testing.T) {
 		state = state*1664525 + 1013904223
 		body[i] = byte(state >> 24)
 	}
-	e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression))
+	e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(DefaultCompression))
 	rec := mwTestGzipResponse(e, "gzip")
 	mwTestRequirePlainBody(t, rec, body)
 	mwTestRequireVary(t, rec.Header(), acceptEncoding)
@@ -278,7 +337,7 @@ func TestCompressWeakensStrongETag(t *testing.T) {
 	e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
 		w.Header().Set("Etag", `"strong"`)
 		return string(body)
-	}, Compress(DefaultCompression))
+	}, mwTestCompress(DefaultCompression))
 	rec := mwTestGzipResponse(e, "gzip")
 	mwTestRequireGzipBody(t, rec, body)
 	if got := rec.Header().Get("Etag"); got != `W/"strong"` {
@@ -301,7 +360,7 @@ func TestCompressClearsPlaintextRepresentationHeaders(t *testing.T) {
 			w.Header().Set(name, "plaintext-bound-value")
 		}
 		return string(body)
-	}, Compress(DefaultCompression))
+	}, mwTestCompress(DefaultCompression))
 	rec := mwTestGzipResponse(e, "gzip")
 	mwTestRequireGzipBody(t, rec, body)
 	for _, name := range headers {
@@ -317,7 +376,7 @@ func TestCompressPreservesContentRangeForRequestedRangeNotSatisfiable(t *testing
 		w.Header().Set("Content-Range", "bytes */2048")
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return string(body)
-	}, Compress(DefaultCompression))
+	}, mwTestCompress(DefaultCompression))
 	rec := mwTestGzipResponse(e, "gzip")
 	mwTestRequireGzipBody(t, rec, body)
 	if got := rec.Header().Get("Content-Range"); got != "bytes */2048" {
@@ -331,7 +390,7 @@ func TestCompressSkipsPartialContent(t *testing.T) {
 		w.Header().Set("Content-Range", "bytes 0-1023/2048")
 		w.WriteHeader(http.StatusPartialContent)
 		return body
-	}, Compress(DefaultCompression))
+	}, mwTestCompress(DefaultCompression))
 	rec := mwTestGzipResponse(e, "gzip")
 	if rec.Code != http.StatusPartialContent || rec.Body.String() != body {
 		t.Fatalf("partial content response = (%d, %d bytes), want uncompressed 206 body", rec.Code, rec.Body.Len())
@@ -399,7 +458,7 @@ func TestCompressUsesActualResponseMIME(t *testing.T) {
 			c.Next()
 			c.writer.Header().Set(contentType, "image/png")
 		}
-		e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression), setBinary)
+		e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(DefaultCompression), setBinary)
 		rec := mwTestGzipResponse(e, "gzip")
 		if got := rec.Header().Get(contentType); got != "image/png" {
 			t.Fatalf("Content-Type = %q, want image/png", got)
@@ -416,13 +475,13 @@ func TestCompressUsesActualResponseMIME(t *testing.T) {
 func TestCompressVary(t *testing.T) {
 	body := []byte(strings.Repeat("vary", 400))
 	t.Run("present for small response", func(t *testing.T) {
-		e := mwTestNewEngine(t, func() string { return "small" }, Compress(DefaultCompression))
+		e := mwTestNewEngine(t, func() string { return "small" }, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		mwTestRequireVary(t, rec.Header(), acceptEncoding)
 	})
 
 	t.Run("present when gzip refused", func(t *testing.T) {
-		e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression))
+		e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip;q=0")
 		mwTestRequireVary(t, rec.Header(), acceptEncoding)
 		mwTestRequirePlainBody(t, rec, body)
@@ -433,7 +492,7 @@ func TestCompressVary(t *testing.T) {
 			c.Next()
 			c.writer.Header().Add(vary, headerOrigin)
 		}
-		e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression), addVary)
+		e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(DefaultCompression), addVary)
 		rec := mwTestGzipResponse(e, "gzip")
 		mwTestRequireVary(t, rec.Header(), acceptEncoding, headerOrigin)
 	})
@@ -442,7 +501,7 @@ func TestCompressVary(t *testing.T) {
 		e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
 			w.Header().Set(vary, headerOrigin)
 			return string(body)
-		}, Compress(DefaultCompression))
+		}, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		mwTestRequireVary(t, rec.Header(), acceptEncoding, headerOrigin)
 	})
@@ -451,7 +510,7 @@ func TestCompressVary(t *testing.T) {
 func TestCompressStackedMiddleware(t *testing.T) {
 	body := []byte(strings.Repeat("stacked gzip\n", 100))
 	e := mwTestNewEngine(t, func() string { return string(body) },
-		Compress(DefaultCompression), Compress(BestSpeed))
+		mwTestCompress(DefaultCompression), mwTestCompress(BestSpeed))
 	rec := mwTestGzipResponse(e, "gzip")
 	mwTestRequireGzipBody(t, rec, body)
 	if got := rec.Header().Values(contentEncoding); len(got) != 1 || got[0] != encodingGzip {
@@ -467,7 +526,7 @@ func TestCompressSkipsIneligibleResponses(t *testing.T) {
 			e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
 				w.WriteHeader(status)
 				return string(body)
-			}, Compress(DefaultCompression))
+			}, mwTestCompress(DefaultCompression))
 			rec := mwTestGzipResponse(e, "gzip")
 			if rec.Code != status {
 				t.Fatalf("status = %d, want %d", rec.Code, status)
@@ -486,7 +545,7 @@ func TestCompressSkipsIneligibleResponses(t *testing.T) {
 		e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
 			w.Header().Set(contentEncoding, "br")
 			return string(body)
-		}, Compress(DefaultCompression))
+		}, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		if got := rec.Body.Bytes(); !bytes.Equal(got, body) {
 			t.Fatalf("body differs: got %d bytes, want %d", len(got), len(body))
@@ -499,7 +558,7 @@ func TestCompressSkipsIneligibleResponses(t *testing.T) {
 	t.Run("direct write", func(t *testing.T) {
 		e := mwTestNewEngine(t, func(w http.ResponseWriter) {
 			_, _ = w.Write(body)
-		}, Compress(DefaultCompression))
+		}, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		mwTestRequirePlainBody(t, rec, body)
 	})
@@ -508,13 +567,13 @@ func TestCompressSkipsIneligibleResponses(t *testing.T) {
 		e := mwTestNewEngine(t, func(w http.ResponseWriter) string {
 			w.(http.Flusher).Flush()
 			return string(body)
-		}, Compress(DefaultCompression))
+		}, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		mwTestRequirePlainBody(t, rec, body)
 	})
 
 	t.Run("aborted handler", func(t *testing.T) {
-		e := mwTestNewEngine(t, func(c *Context) { c.AbortWithStatusString(http.StatusNoContent, "") }, Compress(DefaultCompression))
+		e := mwTestNewEngine(t, func(c *Context) { c.AbortWithStatusString(http.StatusNoContent, "") }, mwTestCompress(DefaultCompression))
 		rec := mwTestGzipResponse(e, "gzip")
 		if got := rec.Header().Get(contentEncoding); got != empty {
 			t.Errorf("Content-Encoding = %q, want no encoding", got)
@@ -541,7 +600,7 @@ func TestCompressMultiLineAcceptEncoding(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression))
+			e := mwTestNewEngine(t, func() string { return string(body) }, mwTestCompress(DefaultCompression))
 			rec := mwTestGzipResponse(e, tt.encodings...)
 			mwTestRequireVary(t, rec.Header(), acceptEncoding)
 			if tt.wantGzip {
@@ -1265,8 +1324,8 @@ func TestCORSPreflightAllowLists(t *testing.T) {
 			if got, want := rec.Header().Get(accessControlAllowHeaders), strings.Join(headers, ", "); got != want {
 				t.Errorf("Allow-Headers = %q, want %q", got, want)
 			}
-			if got := rec.Header().Get(accessControlMaxAge); got != "1" {
-				t.Errorf("Max-Age = %q, want truncated seconds 1", got)
+			if got := rec.Header().Get(accessControlMaxAge); got != "2" {
+				t.Errorf("Max-Age = %q, want rounded-up seconds 2", got)
 			}
 			mwTestRequireVary(t, rec.Header(), headerOrigin, accessControlRequestMethod, accessControlRequestHeaders)
 		})
@@ -1465,7 +1524,7 @@ func TestMiddlewareEdgeNilMiddlewareRejectedAtomically(t *testing.T) {
 			before = len(chain())
 			e.runState.Store(runStateStarting)
 			recovered = logTestPanicValue(func() { add(nil) })
-			frozen := "gbl." + tt.name + " must be called before Run; the engine is read-only while serving"
+			frozen := "gbl: " + tt.name + " must be called before Run; the engine is read-only while serving"
 			if recovered != frozen {
 				t.Fatalf("frozen nil middleware panic = %#v, want %q", recovered, frozen)
 			}
@@ -1478,14 +1537,12 @@ func TestMiddlewareEdgeNilMiddlewareRejectedAtomically(t *testing.T) {
 
 func TestMiddlewareEdgeCompressSkipsAbortedResult(t *testing.T) {
 	calls := 0
-	old := gzipWriteAndClose
-	gzipWriteAndClose = func(io.WriteCloser, []byte) (error, error) {
+	writeAndClose := func(io.WriteCloser, []byte) (error, error) {
 		calls++
 		return nil, nil
 	}
-	t.Cleanup(func() { gzipWriteAndClose = old })
 	e := mwTestNewEngine(t, func() string { return strings.Repeat("compressible", 200) },
-		Compress(DefaultCompression), func(c *Context) {
+		compress(DefaultCompression, writeAndClose), func(c *Context) {
 			c.Next()
 			c.stopChain()
 		})
@@ -1500,14 +1557,12 @@ func TestMiddlewareEdgeCompressSkipsAbortedResult(t *testing.T) {
 
 func TestMiddlewareEdgeCompressDoesNotRetryFailedAttempt(t *testing.T) {
 	calls := 0
-	old := gzipWriteAndClose
-	gzipWriteAndClose = func(io.WriteCloser, []byte) (error, error) {
+	writeAndClose := func(io.WriteCloser, []byte) (error, error) {
 		calls++
 		return errors.New("injected gzip failure"), nil
 	}
-	t.Cleanup(func() { gzipWriteAndClose = old })
 	e := mwTestNewEngine(t, func() string { return strings.Repeat("compressible", 200) },
-		Compress(DefaultCompression), Compress(DefaultCompression))
+		compress(DefaultCompression, writeAndClose), compress(DefaultCompression, writeAndClose))
 	rec := mwTestGzipResponse(e, encodingGzip)
 	if calls != 1 {
 		t.Fatalf("gzip calls = %d, want one shared attempt", calls)
@@ -1530,7 +1585,7 @@ func TestMiddlewareEdgeCompressSequentialResponsesStayIsolated(t *testing.T) {
 		body := bodies[calls]
 		calls++
 		return string(body)
-	}, Compress(BestSpeed))
+	}, mwTestCompress(BestSpeed))
 
 	for request, body := range bodies {
 		rec := mwTestGzipResponse(e, encodingGzip)
@@ -1550,16 +1605,16 @@ func TestMiddlewareEdgeCompressSequentialResponsesStayIsolated(t *testing.T) {
 func TestMiddlewareEdgeCompressResetsWriterBeforePooling(t *testing.T) {
 	var captured *gzip.Writer
 	var staged []byte
-	coverageSeamReplace(t, &gzipWriteAndClose, func(w io.WriteCloser, data []byte) (error, error) {
+	writeAndClose := func(w io.WriteCloser, data []byte) (error, error) {
 		captured = w.(*gzip.Writer)
 		return writeGzipAndClose(w, data)
-	})
+	}
 	e := mwTestNewEngine(t, func() string { return strings.Repeat("compressible reset payload\n", 128) },
 		func(c *Context) {
 			c.Next()
 			staged = c.bytes
 		},
-		Compress(DefaultCompression),
+		compress(DefaultCompression, writeAndClose),
 	)
 	rec := mwTestGzipResponse(e, encodingGzip)
 	if rec.Header().Get(contentEncoding) != encodingGzip || captured == nil || len(staged) == 0 {
@@ -1594,7 +1649,7 @@ func TestMiddlewareEdgeCompressWriterFailures(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			body := bytes.Repeat([]byte("compressible failure payload"), 100)
 			calls := 0
-			coverageSeamReplace(t, &gzipWriteAndClose, func(w io.WriteCloser, data []byte) (error, error) {
+			writeAndClose := func(w io.WriteCloser, data []byte) (error, error) {
 				if _, ok := w.(*gzip.Writer); !ok {
 					t.Fatalf("gzip sink = %T, want *gzip.Writer", w)
 				}
@@ -1603,8 +1658,8 @@ func TestMiddlewareEdgeCompressWriterFailures(t *testing.T) {
 					t.Fatalf("gzip input differs: got %d bytes, want %d", len(data), len(body))
 				}
 				return tt.writeErr, tt.closeErr
-			})
-			e := mwTestNewEngine(t, func() string { return string(body) }, Compress(DefaultCompression))
+			}
+			e := mwTestNewEngine(t, func() string { return string(body) }, compress(DefaultCompression, writeAndClose))
 			recorder := mwTestGzipResponse(e, encodingGzip)
 			if calls != 1 {
 				t.Fatalf("gzip seam calls = %d, want 1", calls)
@@ -1651,7 +1706,7 @@ func TestMiddlewareEdgeCORSCredentialsWildcardRejected(t *testing.T) {
 	recovered = logTestPanicValue(func() {
 		e.useCors(&CorsConfig{AllowedOrigins: []string{"https://valid.example"}})
 	})
-	if recovered != "gbl.SetCorsConfig may only be called once" {
+	if recovered != "gbl: SetCorsConfig may only be called once" {
 		t.Fatalf("valid config after invalid config panic = %#v", recovered)
 	}
 	if e.cors != nil {
@@ -1676,7 +1731,7 @@ func TestMiddlewareEdgeCORSConfigOnlyOnce(t *testing.T) {
 	recovered := logTestPanicValue(func() {
 		e.useCors(&CorsConfig{AllowedOrigins: []string{"https://second.example"}})
 	})
-	if recovered != "gbl.SetCorsConfig may only be called once" {
+	if recovered != "gbl: SetCorsConfig may only be called once" {
 		t.Fatalf("second SetCorsConfig panic = %#v", recovered)
 	}
 	if e.cors == nil || len(e.cors.AllowedOrigins) != 1 || e.cors.AllowedOrigins[0] != "https://first.example" {
@@ -1722,8 +1777,8 @@ func TestMiddlewareEdgeCORSCaseAndTrim(t *testing.T) {
 			if got := rec.Header().Get(accessControlAllowHeaders); got != strings.Join(headers, ", ") {
 				t.Errorf("Allow-Headers = %q, want %q", got, strings.Join(headers, ", "))
 			}
-			if got := rec.Header().Get(accessControlMaxAge); got != "2" {
-				t.Errorf("Max-Age = %q, want 2", got)
+			if got := rec.Header().Get(accessControlMaxAge); got != "3" {
+				t.Errorf("Max-Age = %q, want 3", got)
 			}
 			mwTestRequireVary(t, rec.Header(), headerOrigin, accessControlRequestMethod, accessControlRequestHeaders)
 		})
@@ -1745,7 +1800,7 @@ func TestMiddlewareEdgeCORSNilConfigAndBlankOrigin(t *testing.T) {
 		}
 		if recovered := logTestPanicValue(func() {
 			SetCorsConfig(&CorsConfig{AllowedOrigins: []string{"https://example.com"}})
-		}); recovered != "gbl.SetCorsConfig may only be called once" {
+		}); recovered != "gbl: SetCorsConfig may only be called once" {
 			t.Fatalf("second SetCorsConfig panic = %#v", recovered)
 		}
 	})
@@ -1789,10 +1844,9 @@ func TestMiddlewareEdgeCORSMaxAgeBoundaries(t *testing.T) {
 		want   string
 	}{
 		{name: "zero", maxAge: 0, want: empty},
-		{name: "negative", maxAge: -time.Second, want: empty},
-		{name: "positive subsecond truncates to zero", maxAge: 999 * time.Millisecond, want: "0"},
+		{name: "positive subsecond rounds up", maxAge: 999 * time.Millisecond, want: "1"},
 		{name: "one second", maxAge: time.Second, want: "1"},
-		{name: "fractional seconds truncate", maxAge: 1999 * time.Millisecond, want: "1"},
+		{name: "fractional seconds round up", maxAge: 1999 * time.Millisecond, want: "2"},
 		{name: "large duration", maxAge: 2 * time.Hour, want: "7200"},
 	}
 	for _, tt := range tests {
@@ -1813,6 +1867,13 @@ func TestMiddlewareEdgeCORSMaxAgeBoundaries(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("negative rejected at startup", func(t *testing.T) {
+		if err := (&CorsConfig{MaxAge: -time.Second}).validate(); err == nil ||
+			!strings.Contains(err.Error(), "MaxAge") {
+			t.Fatalf("negative MaxAge validation = %v, want rejection", err)
+		}
+	})
 }
 
 // middlewareBenchContains keeps benchmark lookup results observable.

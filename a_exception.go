@@ -12,16 +12,16 @@ import (
 	"strconv"
 )
 
-// HttpStatus is the status code a PanicProcessor returns alongside its payload.
+// HTTPStatus is the status code a PanicProcessor returns alongside its payload.
 // A distinct named type, it documents intent at the hook boundary.
-type HttpStatus int
+type HTTPStatus int
 
 // PanicProcessor is the user-installed hook that renders every recovered panic
 // value into a response body and status. The body is any value the response
 // writer can render (string, error, struct, map, ...); once registered it owns
 // rendering for all recovered values, genuine crashes included, so it must avoid
 // leaking internal error details to the client.
-type PanicProcessor func(err any) (any, HttpStatus)
+type PanicProcessor func(err any) (any, HTTPStatus)
 
 // RegisterPanicProcessor installs the panic renderer on the default engine. As
 // soon as one is registered it owns the rendering of every recovered value,
@@ -274,9 +274,9 @@ func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 	panicked := true
 	defer func() {
 		if panicked {
-			renderPanic := recover()
+			recovered := recover()
 			e.logger.Error("panic rendering panicked", "original", err,
-				"render_error", renderPanic, "stack", string(debug.Stack()))
+				"render_error", recovered, "stack", string(debug.Stack()))
 			e.writeGeneric500(rw)
 		}
 	}()

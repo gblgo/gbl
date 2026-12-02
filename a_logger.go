@@ -378,7 +378,7 @@ func (e *engine) setLogger(l Logger) {
 	unlock := e.assertAssembling("SetLogger")
 	if !e.loggerCustom.CompareAndSwap(false, true) {
 		unlock()
-		e.failStartup("gbl.SetLogger may only be called once")
+		e.failStartup("gbl: SetLogger may only be called once")
 		return
 	}
 	if l == nil {

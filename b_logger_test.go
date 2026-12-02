@@ -255,6 +255,9 @@ func logTestDisableDiagnosticFile(t *testing.T) {
 	coverageSeamReplace(t, &loggerFailureOpenFile, func(string) (io.WriteCloser, error) {
 		return nil, errors.New("diagnostic file disabled")
 	})
+	coverageSeamReplace(t, &loggerFailureCreateTemp, func(string, string) (*os.File, error) {
+		return nil, errors.New("diagnostic file disabled")
+	})
 }
 
 func TestEngineLoggerInstallation(t *testing.T) {
@@ -305,7 +308,7 @@ func TestSetLoggerRejectsNilValues(t *testing.T) {
 				t.Fatalf("invalid SetLogger caused default Logger probes: %q", probeOutput.String())
 			}
 			recovered = logTestPanicValue(func() { e.setLogger(&logTestCaptureLogger{}) })
-			if recovered != "gbl.SetLogger may only be called once" {
+			if recovered != "gbl: SetLogger may only be called once" {
 				t.Fatalf("second SetLogger panic = %#v", recovered)
 			}
 		})
@@ -672,7 +675,7 @@ func TestRunProbeFailureSkipsStartupSuccess(t *testing.T) {
 	logTestStoreLogger(e, logger)
 	listener := routeTestHoldListener(t)
 	e.cfg.Port = routeTestPort(listener.Addr().String())
-	routeTestInjectListener(t, listener)
+	routeTestInjectListener(t, e, listener)
 
 	done := make(chan any, 1)
 	go func() { done <- testCapturePanic(e.run) }()
@@ -847,7 +850,7 @@ func TestLoggerFailureDiagnosticEscapesPanicValue(t *testing.T) {
 	}
 }
 
-func TestLoggerFailureDiagnosticFileFallback(t *testing.T) {
+func TestLoggerFailureDiagnosticTempFallback(t *testing.T) {
 	tests := []struct {
 		name  string
 		setup func(*testing.T)
@@ -875,6 +878,61 @@ func TestLoggerFailureDiagnosticFileFallback(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			coverageSeamReplace(t, &loggerFailureCreateTemp, func(string, string) (*os.File, error) {
+				return os.CreateTemp(tempDir, loggerFailureFileName+".*")
+			})
+			tt.setup(t)
+			output := logTestCaptureStderr(t, func() {
+				reportLoggerFailure(newLoggerFailure("error", errors.New("permission denied")))
+			})
+			matches, globErr := filepath.Glob(filepath.Join(tempDir, loggerFailureFileName+".*"))
+			if globErr != nil {
+				t.Fatalf("glob fallback diagnostics: %v", globErr)
+			}
+			if len(matches) != 1 {
+				t.Fatalf("fallback diagnostics = %v, want exactly one file", matches)
+			}
+			if !strings.Contains(output, "gbl logger diagnostic written to "+matches[0]) {
+				t.Fatalf("fallback notice = %q, want the written path %q", output, matches[0])
+			}
+			data, err := os.ReadFile(matches[0])
+			if err != nil {
+				t.Fatalf("read fallback diagnostic: %v", err)
+			}
+			if !strings.Contains(string(data), "panic=*errors.errorString") {
+				t.Fatalf("fallback diagnostic = %q", data)
+			}
+		})
+	}
+}
+
+func TestLoggerFailureDiagnosticStderrFallback(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*testing.T)
+	}{
+		{name: "temp create error", setup: func(t *testing.T) {
+			coverageSeamReplace(t, &loggerFailureCreateTemp, func(string, string) (*os.File, error) {
+				return nil, errors.New("temp directory unavailable")
+			})
+		}},
+		{name: "temp write error", setup: func(t *testing.T) {
+			coverageSeamReplace(t, &loggerFailureCreateTemp, func(string, string) (*os.File, error) {
+				file, err := os.CreateTemp(t.TempDir(), "closed-*")
+				if err != nil {
+					t.Fatalf("create closed temp file: %v", err)
+				}
+				_ = file.Close()
+				return file, nil
+			})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			coverageSeamReplace(t, &osExecutable, func() (string, error) {
+				return "", errors.New("executable unavailable")
+			})
 			tt.setup(t)
 			output := logTestCaptureStderr(t, func() {
 				reportLoggerFailure(newLoggerFailure("error", errors.New("permission denied")))
@@ -1441,7 +1499,7 @@ func TestSetLoggerRoutesLevelsAndRejectsRepeat(t *testing.T) {
 	Print("print event", "key", 4)
 	second := &logTestCaptureLogger{}
 	recovered := logTestPanicValue(func() { SetLogger(second) })
-	if recovered != "gbl.SetLogger may only be called once" {
+	if recovered != "gbl: SetLogger may only be called once" {
 		t.Fatalf("second SetLogger panic = %#v", recovered)
 	}
 	Info("after rejected", "ok", true)
@@ -1451,7 +1509,7 @@ func TestSetLoggerRoutesLevelsAndRejectsRepeat(t *testing.T) {
 		{level: "WARN", msg: "warn event", kv: []any{"key", 2}},
 		{level: "ERROR", msg: "error event", kv: []any{"key", 3}},
 		{level: "PRINT", msg: "print event", kv: []any{"key", 4}},
-		{level: "ERROR", msg: "startup aborted", kv: []any{"reason", "gbl.SetLogger may only be called once"}},
+		{level: "ERROR", msg: "startup aborted", kv: []any{"reason", "gbl: SetLogger may only be called once"}},
 		{level: "INFO", msg: "after rejected", kv: []any{"ok", true}},
 	}
 	if len(first.records) != len(want) {
@@ -1480,7 +1538,7 @@ func TestSetLoggerIsFrozenAfterRunClaim(t *testing.T) {
 	})
 
 	recovered := logTestPanicValue(func() { SetLogger(&logTestCaptureLogger{}) })
-	if recovered != "gbl.SetLogger must be called before Run; the engine is read-only while serving" {
+	if recovered != "gbl: SetLogger must be called before Run; the engine is read-only while serving" {
 		t.Fatalf("SetLogger panic = %#v", recovered)
 	}
 	if defaultEngine.logger != previousLogger {

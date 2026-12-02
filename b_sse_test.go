@@ -631,8 +631,10 @@ func TestSSEHeartbeatInterval(t *testing.T) {
 	}{
 		{timeout: 0, want: sseMaxHeartbeatInterval},
 		{timeout: -time.Second, want: sseMaxHeartbeatInterval},
-		{timeout: time.Nanosecond, want: time.Nanosecond},
-		{timeout: 40 * time.Millisecond, want: 20 * time.Millisecond},
+		{timeout: time.Nanosecond, want: sseMinHeartbeatInterval},
+		{timeout: 40 * time.Millisecond, want: sseMinHeartbeatInterval},
+		{timeout: 200 * time.Millisecond, want: sseMinHeartbeatInterval},
+		{timeout: 300 * time.Millisecond, want: 150 * time.Millisecond},
 		{timeout: time.Minute, want: sseMaxHeartbeatInterval},
 	}
 	for _, tt := range tests {

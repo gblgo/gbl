@@ -136,7 +136,7 @@ func TestIntegrationFullMiddlewareBindingResponseFlow(t *testing.T) {
 		c.Next()
 		trace.add("global-after")
 	})
-	e.use(Compress(DefaultCompression))
+	e.use(mwTestCompress(DefaultCompression))
 	e.useCors(&CorsConfig{
 		AllowedOrigins: []string{"https://example.com"},
 		AllowedMethods: []string{http.MethodGet, http.MethodPost, http.MethodOptions},
@@ -491,7 +491,7 @@ func TestIntegrationSSEFlow(t *testing.T) {
 func TestIntegrationSSEWithCORSAndCompress(t *testing.T) {
 	e := newEngine()
 	t.Cleanup(e.cancelStreams)
-	e.use(Compress(DefaultCompression))
+	e.use(mwTestCompress(DefaultCompression))
 	e.useCors(&CorsConfig{
 		AllowedOrigins: []string{"https://app.example.test"},
 		AllowedMethods: []string{http.MethodGet},
@@ -564,7 +564,7 @@ func integrationBenchEngine(b *testing.B) *engine {
 		c.Set("request-id", "benchmark")
 		c.Next()
 	})
-	e.use(Compress(DefaultCompression))
+	e.use(mwTestCompress(DefaultCompression))
 	e.register(methodGet, "/static", func() string { return "static-response" })
 	e.register(methodPost, "/json", func(user integrationTestUser) integrationTestResponse {
 		return integrationTestResponse{ID: 1, Name: user.Name, RequestID: "benchmark"}
