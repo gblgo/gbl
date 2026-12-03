@@ -182,11 +182,11 @@ func collectBindFieldCandidates(t reflect.Type) ([]bindFieldCandidate, error) {
 				if field.Anonymous && fieldType.Kind() == reflect.Pointer {
 					fieldType = fieldType.Elem()
 				}
-				// 任意深度都必须拒绝无法分配的未导出匿名指针：请求期 fieldByIndex
-				// 需要为 nil 的嵌入指针执行 Set，而该字段带只读标记，Set 会直接 panic。
-				// 原守卫只检查 depth == 0，是因为假设更深层的结构体会被 prewarmNestedStructs
-				// 单独以 depth 0 校验；但候选遍历本身应当自洽，不能依赖调用方先做预热，
-				// 因此这里去掉深度条件，避免深层嵌入绕过校验后进入候选 index 路径。
+				// Reject unexported anonymous pointers at every depth when they cannot be
+				// allocated. Request-time fieldByIndex must call Set on a nil embedded
+				// pointer, but an unexported field is read-only and Set panics. Each
+				// candidate traversal enforces this locally so deep embeddings cannot
+				// bypass validation.
 				if field.Anonymous && !field.IsExported() &&
 					field.Type.Kind() == reflect.Pointer {
 					if terminal, ok := derefType(field.Type); ok && terminal.Kind() == reflect.Struct {
@@ -426,7 +426,7 @@ type jsonTagInfo struct {
 	name string
 	// tagged records whether an explicit valid JSON name supplied the key.
 	tagged bool
-	// ignored reports whether the complete JSON tag is exactly "-".
+	// ignored reports whether the complete JSON tag is a single hyphen.
 	ignored bool
 	// stringOption reports whether the tag contains the string option.
 	stringOption bool

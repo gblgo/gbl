@@ -47,7 +47,7 @@ func isHexDigit(b byte) bool {
 // invalid percent escapes. It validates values for every pair, including ones
 // the selective binding does not want, so query and body parsing agree on what
 // counts as a malformed request. One scan of the whole part replaces validating
-// each side separately and also reports whether any '%' or '+' escape is
+// each side separately and also reports whether a percent escape or plus sign is
 // present: plain pairs need no url.QueryUnescape call at all, so strictness
 // costs a single pass instead of a re-scan of both sides.
 func splitStrictQueryPair(part string) (rawKey, rawValue string, plain bool, err error) {
@@ -55,15 +55,15 @@ func splitStrictQueryPair(part string) (rawKey, rawValue string, plain bool, err
 		return empty, empty, false, errQuerySemicolon
 	}
 	rawKey, rawValue, _ = strings.Cut(part, "=")
-	// A valid percent escape consumes two hexadecimal digits, and '=' is neither,
-	// so no '%' window that spans the cut can change either side's verdict: the
-	// whole-part scan is equivalent to the two per-side scans.
+	// A valid percent escape consumes two hexadecimal digits, and an equals sign is
+	// neither, so no percent-escape window that spans the cut can change either
+	// side's verdict: the whole-part scan is equivalent to the two per-side scans.
 	plain = true
 	for i := 0; i < len(part); i++ {
 		switch part[i] {
 		case '%':
 			if i+2 >= len(part) || !isHexDigit(part[i+1]) || !isHexDigit(part[i+2]) {
-				// Reuse net/url's exact error text on the cold invalid path.
+				// Reuse the exact error text from net/url on the cold invalid path.
 				if _, err = url.QueryUnescape(rawKey); err == nil {
 					_, err = url.QueryUnescape(rawValue)
 				}
@@ -169,7 +169,8 @@ func appendFormValuesSize(dst, src url.Values, total int) {
 
 // mergeQueryViews appends the complete query to the native Form view and only
 // query-only planned keys to the independent binding selection. Malformed query
-// syntax returns an error so the request is rejected like a urlencoded body.
+// syntax returns an error so the request is rejected consistently with
+// urlencoded body parsing.
 func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, keys requestKeySet) error {
 	if !queryWithinParameterLimit(r.URL.RawQuery) {
 		return nil

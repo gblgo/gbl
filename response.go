@@ -13,9 +13,8 @@ import (
 	"sync"
 )
 
-// This file holds response serialization: rendering a handler return value
-// into the bytes the pipeline writes. The pooled writer itself lives in
-// a_responseWriter.go; the dispatch that stages this result lives in a_context.go.
+// Response serialization renders a handler return value into the bytes the
+// pipeline writes.
 
 // responseBufferPool recycles the buffer used to serialize handler return values,
 // so a request reuses one backing array instead of allocating fresh bytes every time.

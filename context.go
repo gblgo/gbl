@@ -388,8 +388,6 @@ func (c *Context) Body() io.ReadCloser {
 func (c *Context) Context() context.Context { return c.request.Context() }
 
 // keysPool recycles map[string]any instances used by Context.Set/Get.
-// Benchmarking shows 34% speed improvement and complete elimination of
-// map allocations (336 B/op → 0 B/op, 2 allocs/op → 0 allocs/op).
 var keysPool = sync.Pool{
 	New: func() any { return make(map[string]any, 4) },
 }

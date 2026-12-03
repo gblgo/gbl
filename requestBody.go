@@ -106,10 +106,11 @@ func releaseBodyBuffer(buf *bytes.Buffer) {
 	if buf.Cap() > maxPooledBodyCapacity {
 		return
 	}
-	// 归还前清零已写入区间：JSON 体常含密码/令牌，仅 Reset 会让明文一直留在
-	// 池化底层数组里，直到被下一次请求覆盖或 GC。1MiB 上限内 memclr 是线性
-	// 内存带宽操作，相对读取/解析请求体的成本可以忽略；超过上限的缓冲直接
-	// 丢弃，不进入池，因此无需清零。
+	// Clear the written region before pooling so passwords and tokens from JSON
+	// bodies do not remain in the backing array until reuse or garbage collection.
+	// Within the 1 MiB limit, clearing is a linear memory-bandwidth operation whose
+	// cost is negligible compared with reading and parsing the body. Larger buffers
+	// are discarded instead of pooled, so they do not require clearing.
 	clear(buf.Bytes())
 	buf.Reset()
 	bodyBufferPool.Put(buf)

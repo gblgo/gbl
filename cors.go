@@ -79,9 +79,9 @@ type CorsConfig struct {
 // caller turns into a logged startup abort instead of being quietly downgraded
 // per request.
 func (cc *CorsConfig) validate() error {
-	// 负的 MaxAge 在 CORS 里没有可表达的含义。旧实现只在 MaxAge > 0 时写头，
-	// 负值因此被静默丢弃，调用方会误以为缓存策略已生效；这里按配置错误在
-	// 启动期明确拒绝，而不是继续吞掉。
+	// A negative MaxAge has no representable CORS meaning. Reject it as a
+	// configuration error during startup rather than omitting the header and
+	// implying that caching is enabled.
 	if cc.MaxAge < 0 {
 		return errors.New("gbl: CORS MaxAge must not be negative")
 	}
@@ -133,7 +133,7 @@ func validateCORSTokenList(field string, values []string) error {
 	return nil
 }
 
-// validHTTPToken reports whether value contains only RFC 9110 tchar bytes.
+// validHTTPToken reports whether value contains only RFC 9110 token characters.
 func validHTTPToken(value string) bool {
 	if value == empty {
 		return false
@@ -376,8 +376,9 @@ func (w *corsResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWri
 func newCorsHandler(e *engine, cc *CorsConfig) *corsHandler {
 	var maxAge string
 	if cc.MaxAge > 0 {
-		// 向上取整到整秒：正数亚秒值如果像旧实现一样直接截断会写成 "0"，
-		// 等于静默关闭浏览器预检缓存，与配置意图相反。常规整秒值的输出不变。
+		// Round up to whole seconds. Truncating a positive sub-second value would
+		// write zero and silently disable browser preflight caching, contrary to the
+		// configuration intent. Whole-second values keep the same output.
 		maxAge = strconv.FormatInt(int64(math.Ceil(cc.MaxAge.Seconds())), 10)
 	}
 	var wildcard bool

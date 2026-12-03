@@ -237,14 +237,16 @@ func normalizePathBytes(dst []byte, segments []string) []byte {
 	return dst
 }
 
-// pathNeedsNormalization 判断路径是否需要归一化，并统一段数上限规则。
-// 请求匹配（matchRequestNode）和 404/405 的 Allow 探测（matchNode）共用它，
-// 避免两套实现对手写路径、根路径和段数上限给出不同判断：
-//   - 超限路径在归一化前就报错，即使它本身已经是规范形式；这样请求层仍返回 414，
-//     不会因为跳过归一化而退化成 404。
-//   - "/" 和已规范路径直接返回 false，调用方无需再申请分段或拼接缓冲。
+// pathNeedsNormalization reports whether path needs normalization and applies
+// the shared segment limit. Request matching (matchRequestNode) and Allow
+// probing for 404/405 responses (matchNode) use it so handwritten paths, the
+// root path, and segment limits follow the same rules:
+//   - Oversized paths fail before normalization even when already canonical,
+//     so the request layer still returns 414 instead of degrading to 404.
+//   - The root path and already normalized paths return false without allocating
+//     segment or concatenation buffers.
 func pathNeedsNormalization(path string) (bool, error) {
-	// 保持原有检查顺序：先判段数上限，再判是否已归一化。
+	// Check the segment limit before normalization so oversized canonical paths are rejected.
 	if len(path) > maxRoutePathSegments*2 && pathExceedsSegmentLimit(path) {
 		return false, errRequestPathTooManySegments
 	}
@@ -254,20 +256,25 @@ func pathNeedsNormalization(path string) (bool, error) {
 	return true, nil
 }
 
-// appendNormalizedPath 把已经通过 pathNeedsNormalization 的路径写入 dst 并返回实际切片。
-// 调用方必须先完成段数上限检查，因此这里不再重复判断：超限路径会在进入本函数前
-// 返回错误，splitPathIntoLimited 不会产生被截断的结果。
-// 返回 []byte 而不是 string，是为了让 matchNode 能用 statics[string(normalized)]
-// 直接查表，保留编译器对 map 查询的零分配优化。
+// appendNormalizedPath writes a path that has passed pathNeedsNormalization
+// into dst and returns the resulting slice. The caller must check the segment
+// limit first, so this function does not repeat that check: oversized paths
+// return before this call, and splitPathIntoLimited never sees a truncated
+// result.
+// Returning []byte instead of string lets matchNode use
+// statics[string(normalized)] directly while preserving the compiler's
+// zero-allocation map lookup optimization.
 func appendNormalizedPath(dst []byte, path string) []byte {
 	dst = dst[:0]
-	// 与请求归一化共用同一组池，避免全量分段和字符串拼接产生额外分配。
+	// Share the request normalization pools to avoid allocations from full
+	// segmentation and string concatenation.
 	bufPool := segmentPool.Get().(*[]string)
 	segments, _ := splitPathIntoLimited((*bufPool)[:0], path)
 	dst = normalizePathBytes(dst, segments)
 	if len(dst) == 0 {
-		// 全部分隔符的路径归一化为 "/"；这类路径在注册期已被拒绝，
-		// 但请求侧仍可能收到 "///"，需要得到确定结果。
+		// A path made only of separators normalizes to the root path. Registration
+		// rejects such paths, but requests may still contain repeated separators and
+		// need a deterministic result.
 		dst = append(dst, '/')
 	}
 	releaseSegments(bufPool, segments)
@@ -282,8 +289,9 @@ func normalizeRequestPath(r *http.Request) (bool, error) {
 		return false, errRequestPathEncodedSlash
 	}
 
-	// 编码斜杠只有 request 层能判断；路径字符串的归一化统一走上面的公共规则，
-	// 保证请求匹配与 allowFor 的探测结果一致。
+	// Encoded slashes can only be detected in the request layer. Path string
+	// normalization uses the common rules above so request matching and allowFor
+	// probing stay consistent.
 	needs, err := pathNeedsNormalization(r.URL.Path)
 	if err != nil {
 		return false, err
@@ -413,18 +421,21 @@ func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
 	}
 
 	if len(statics) > 0 {
-		// 与请求归一化共用 pathNeedsNormalization/appendNormalizedPath：手写路径
-		// （重复或末尾分隔符）先归一化再重查静态表，避免变量路由抢在静态路由之前匹配。
+		// Share pathNeedsNormalization/appendNormalizedPath with request
+		// normalization. Normalize handwritten paths with repeated or trailing
+		// separators before rechecking the static map so variable routes cannot
+		// match before static routes.
 		needs, err := pathNeedsNormalization(path)
 		if err != nil {
-			// matchNode 只服务于 allowFor 的 404/405 探测，没有错误通道；
-			// 超限路径与原来一样视为不可匹配。
+			// matchNode only serves allowFor's 404/405 probe and has no error channel, so
+			// an oversized path is treated as unmatched.
 			return nil
 		}
 		if needs {
 			pathBuf := pathBufPool.Get().(*[]byte)
 			normalized := appendNormalizedPath((*pathBuf)[:0], path)
-			// string(normalized) 只用于 map 查询，编译器不会为它分配新字符串。
+			// string(normalized) is used only for the map lookup; the compiler does
+			// not allocate a new string.
 			handler, ok := statics[string(normalized)]
 			releasePathBytes(pathBuf, normalized)
 			if ok {

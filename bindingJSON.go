@@ -20,7 +20,7 @@ import (
 // unsafeBytesString returns a transient string view over b for lookups and
 // parsing inputs. The result must not be retained or stored: the caller only
 // uses it as a map key or as a strconv argument, so the body buffer may be
-// recycled immediately afterwards.
+// recycled immediately afterward.
 func unsafeBytesString(b []byte) string {
 	if len(b) == 0 {
 		return ""
@@ -493,9 +493,9 @@ func (p *jsonExactParser) decodeFlatObject(plan *flatExactPlan, result reflect.V
 			if !utf8.Valid(raw) {
 				return false
 			}
-			// 键只作为查表输入，不会保存到结果里；用零拷贝的临时字符串查表，
-			// 避免每个字段都产生一次 string(raw) 分配。该视图不得逃逸出本次
-			// map 查找。
+			// The key is only a lookup input and is never retained. Use a zero-copy
+			// temporary string to avoid allocating string(raw) for every field. The
+			// view must not escape this map lookup.
 			fieldIndex, exists = plan.byName[unsafeBytesString(raw)]
 		}
 		if !exists {
@@ -555,10 +555,11 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 		}
 		raw := p.data[start:p.index]
 		if !escaped && utf8.Valid(raw[1:len(raw)-1]) {
-			// 无转义且字节有效时直接按字节切片构造目标字符串。必须复制：结果会在请求
-			// 结束后继续由调用方持有，而请求体缓冲随后会归还池并被覆写，
-			// 不能用 unsafe.String 别名底层数组。这里仍省掉了 json.Unmarshal
-			// 的接口装箱和反射路径，每次字符串字段只保留一次所有权复制。
+			// Unescaped valid bytes can be copied directly into the target string.
+			// The copy is required because the result outlives the request body buffer,
+			// which is later returned to the pool and overwritten. An unsafe.String alias
+			// would therefore be invalid. This still avoids json.Unmarshal interface
+			// boxing and reflection, leaving one ownership copy per string field.
 			dst.SetString(string(raw[1 : len(raw)-1]))
 			return true
 		}
@@ -585,8 +586,8 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 		if !p.validNumber() {
 			return false
 		}
-		// 数字只作为 strconv 的临时输入，函数返回后不再保留，因此可以零拷贝
-		// 转换，避免为每个数字字段分配一个 string。
+		// The number is temporary input to strconv and is not retained, so it can be
+		// converted without copying to avoid allocating a string per numeric field.
 		number := unsafeBytesString(p.data[start:p.index])
 		switch kind {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:

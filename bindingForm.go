@@ -18,9 +18,8 @@ import (
 // file headers, and scalar text conversion.
 
 // errRecursivePointerType marks exceeded pointer depth in every binder path.
-// Wrapping keeps the published message byte-identical to the previous inline
-// text ("recursive pointer type: %s") while letting callers match with
-// errors.Is instead of comparing strings.
+// The wrapped error text is "recursive pointer type: %s", and callers can match
+// the cause with errors.Is.
 var errRecursivePointerType = errors.New("recursive pointer type")
 
 // nameSources bundles the three by-name request sources a binder reads. It
