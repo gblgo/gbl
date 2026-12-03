@@ -44,12 +44,12 @@ func validMultipartBoundaryToken(boundary string) bool {
 	}
 	for i := range len(boundary) {
 		c := boundary[i]
+		// MIME tspecials require quoting even when valid in a boundary.
 		switch {
 		case c >= 'a' && c <= 'z',
 			c >= 'A' && c <= 'Z',
 			c >= '0' && c <= '9',
-			c == '\'', c == '(', c == ')', c == '+', c == '_', c == ',',
-			c == '-', c == '.', c == '/', c == ':', c == '=', c == '?':
+			c == '\'', c == '+', c == '_', c == '-', c == '.':
 		default:
 			return false
 		}
@@ -242,9 +242,9 @@ func parseRequestParameters(
 
 	default:
 		// Unsupported body media types are not interpreted as parameters.
-		// Query parameters are still valid for POST, PUT and PATCH. This parsing
-		// path buffers the already bounded body so an oversized stream is rejected
-		// before the handler and replays it otherwise.
+		// Query parameters are still valid for POST, PUT and PATCH. Only an
+		// unknown-length body is buffered for early size validation and replay;
+		// known-length bodies remain on the size-limiting reader without pre-reading.
 		if err := replayUnsupportedRequestBody(r); err != nil {
 			return nil, nil, nil, false, err
 		}
