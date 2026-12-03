@@ -65,6 +65,7 @@ func convertToBufferDepth(buf *bytes.Buffer, val reflect.Value, depth int) (stri
 		return textPlainCharset, nil
 	}
 
+	jsonValue := val
 	for val.Kind() == reflect.Interface || val.Kind() == reflect.Pointer {
 		if depth >= maxResponseDerefDepth {
 			return empty, fmt.Errorf("response value exceeds maximum pointer depth")
@@ -117,12 +118,12 @@ func convertToBufferDepth(buf *bytes.Buffer, val reflect.Value, depth int) (stri
 			buf.Write(val.Bytes())
 			return textPlainCharset, nil
 		}
-		if err := encodeJSONBuffer(buf, val.Interface()); err != nil {
+		if err := encodeJSONBuffer(buf, jsonValue.Interface()); err != nil {
 			return empty, err
 		}
 		return applicationJsonCharset, nil
 	case reflect.Array, reflect.Map, reflect.Struct:
-		if err := encodeJSONBuffer(buf, val.Interface()); err != nil {
+		if err := encodeJSONBuffer(buf, jsonValue.Interface()); err != nil {
 			return empty, err
 		}
 		return applicationJsonCharset, nil

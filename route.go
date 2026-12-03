@@ -346,7 +346,7 @@ func (e *engine) routeContentType(
 	t reflect.Type, methodName, path string,
 ) string {
 	if t.NumOut() == 0 {
-		return textPlainCharset
+		return empty
 	}
 	out, ok := derefType(t.Out(0))
 	if !ok {

@@ -34,9 +34,7 @@ const maxPooledPathParams = 8
 
 // recycle clears all per-request state — including the wrapped writer and any
 // hijack marker — so the pool never pins a finished request or leaks connection
-// ownership into the next one. A named method deferred directly (defer
-// rw.recycle()) avoids the heap-allocated closure that defer func(){...}() would
-// cost on every request.
+// ownership into the next one.
 func (rw *pooledResponseWriter) recycle() {
 	*rw = pooledResponseWriter{}
 	responseWriterPool.Put(rw)
@@ -139,10 +137,6 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 
 	c.Next()
 
-	if rw.headed() && !rw.flushed() && !rw.written() && !rw.hijacked() {
-		rw.writeHeader()
-	}
-
 	// The chain has fully unwound. If the handler produced a result and nothing
 	// wrote a response — the handler directly or a post-handler middleware —
 	// render the staged body. Its runtime Content-Type was set just after
@@ -159,7 +153,7 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 			rw.writeHeader()
 		} else {
 			if rh.t.NumOut() == 0 && rw.Header().Get(contentType) == empty {
-				rw.Header().Set(contentType, c.contentType)
+				rw.Header().Set(contentType, textPlainCharset)
 			}
 			if !rw.headed() {
 				rw.WriteHeader(http.StatusOK)

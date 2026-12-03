@@ -112,9 +112,16 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 		if val.IsNil() {
 			return []byte(empty), textPlainCharset
 		}
-		// Unwrap one layer and return the result, passing the element value
-		// itself rather than the reflection wrapper around it.
-		return errorWritebackDepth(val.Elem().Interface(), depth+1)
+		elem := val.Elem()
+		switch elem.Kind() {
+		case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
+			data, marshalErr := json.Marshal(err)
+			if marshalErr != nil {
+				return typeRecognitionError, textPlainCharset
+			}
+			return data, applicationJsonCharset
+		}
+		return errorWritebackDepth(elem.Interface(), depth+1)
 	case reflect.Bool:
 		return strconv.AppendBool(nil, val.Bool()), textPlainCharset
 	case reflect.Float32, reflect.Float64:
