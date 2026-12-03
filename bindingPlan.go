@@ -156,14 +156,12 @@ const maxTypePointerDepth = 64
 const maxFormPointerExpansion = 4096
 
 // maxFormPointerExpansionSteps bounds startup graph traversal independently of
-// node count. Tests that need to observe budget exhaustion pass a smaller step
-// budget directly to formPointerExpansion instead of mutating a package global.
+// node count so cyclic or highly branching graphs cannot consume unbounded work.
 const maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
 
 // formPointerExpansion returns the eager node count for an empty form request,
-// bounded by the given traversal step budget. The exported-by-default budget
-// keeps the startup check independent of the node limit; a caller under test
-// can shrink it to exercise the traversal guard.
+// bounded by the given traversal step budget. The explicit budget lets startup
+// validation enforce node and traversal limits independently.
 func formPointerExpansion(t reflect.Type, stepBudget int) (int, error) {
 	memo := make(map[reflect.Type]int)
 	active := make(map[reflect.Type]bool)
@@ -244,11 +242,6 @@ func formEmbeddedPointerKeys(root reflect.Type, index []int) []string {
 		}
 	}
 	return keys
-}
-
-// formEmbeddedPointerAllocations counts nil anonymous pointers on one field path.
-func formEmbeddedPointerAllocations(root reflect.Type, index []int) int {
-	return len(formEmbeddedPointerKeys(root, index))
 }
 
 // uniqueFormEmbeddedPointerAllocations counts shared anonymous pointers once.
