@@ -70,14 +70,11 @@ type CorsConfig struct {
 	MaxAge time.Duration
 }
 
-// validate enforces the CORS security policy at wiring time, so an unsafe
-// configuration can never reach Run and silently weaken every response. The
-// CORS spec forbids Access-Control-Allow-Credentials: true together with a
-// wildcard Access-Control-Allow-Origin value, because that would let any site
-// make credentialed (cookie/auth-bearing) cross-origin calls. Such a config is
-// a mistake, not a runtime condition, so it is reported as an error that the
-// caller turns into a logged startup abort instead of being quietly downgraded
-// per request.
+// validate enforces the CORS security policy at wiring time. The CORS
+// specification forbids Access-Control-Allow-Credentials: true together with
+// a wildcard Access-Control-Allow-Origin value: browsers reject such a response
+// instead of making it readable. The configuration is therefore a startup error
+// rather than a runtime condition or a silently downgraded policy.
 func (cc *CorsConfig) validate() error {
 	// A negative MaxAge has no representable CORS meaning. Reject it as a
 	// configuration error during startup rather than omitting the header and
@@ -234,7 +231,8 @@ type corsHandler struct {
 	// maxAge is the preflight cache lifetime in seconds
 	maxAge string
 	// wildcard records whether any allowed origin is unrestricted
-	wildcard bool
+	wildcard        bool
+	headersWildcard bool
 	// expose records whether response headers should be exposed
 	expose bool
 	// originVary holds immutable cache dimensions for actual responses.
@@ -409,18 +407,9 @@ func newCorsHandler(e *engine, cc *CorsConfig) *corsHandler {
 			headersMap[strings.ToLower(header)] = struct{}{}
 		}
 	}
-	var originVary []string
-	if !wildcard || cc.AllowCredentials {
-		originVary = []string{headerOrigin}
-	}
-	var preflightVary []string
-	if len(originVary) > 0 {
-		preflightVary = make([]string, 0, 3)
-		preflightVary = append(preflightVary, originVary...)
-	} else {
-		preflightVary = make([]string, 0, 2)
-	}
-	preflightVary = append(preflightVary, accessControlRequestMethod, accessControlRequestHeaders)
+	// Even wildcard policies omit CORS permission when Origin is absent.
+	originVary := []string{headerOrigin}
+	preflightVary := []string{headerOrigin, accessControlRequestMethod, accessControlRequestHeaders}
 	return &corsHandler{
 		engine:            e,
 		config:            cc,
@@ -429,6 +418,7 @@ func newCorsHandler(e *engine, cc *CorsConfig) *corsHandler {
 		exposeHeaders:     strings.Join(cc.ExposedHeaders, headerComma),
 		maxAge:            maxAge,
 		wildcard:          wildcard,
+		headersWildcard:   !cc.AllowCredentials && slices.Contains(cc.AllowedHeaders, asterisk),
 		expose:            len(cc.ExposedHeaders) > 0,
 		originVary:        originVary,
 		preflightVary:     preflightVary,
@@ -530,6 +520,9 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 			}
 			h = strings.TrimSpace(h)
 			if h == empty {
+				continue
+			}
+			if ch.headersWildcard && !strings.EqualFold(h, "Authorization") && validHTTPToken(h) {
 				continue
 			}
 			var headerAllowed bool
