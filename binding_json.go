@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"strings"
 	"sync"
 	"unicode/utf8"
 	"unsafe"
@@ -274,6 +273,11 @@ func skipJSONSpace(body []byte, index int) int {
 }
 
 // scanJSONStringEnd returns the position after a valid JSON string.
+// Precondition: body[index] opens a string that is guaranteed to terminate,
+// because callers only reach this scanner after the bounded validator has
+// accepted the value (see decodeJSONFieldsIntoState and
+// jsonValidAndNeedsExactFilter). The loop therefore omits a length check per
+// byte; passing unvalidated input is out of contract, not handled.
 func scanJSONStringEnd(body []byte, index int) int {
 	index++
 	for body[index] != '"' {
@@ -379,10 +383,11 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	plan.byName = make(map[string]int, t.NumField())
 	for i := range t.NumField() {
 		field := t.Field(i)
-		if !field.IsExported() || field.Anonymous || field.Tag.Get("json") == "-" {
+		if !field.IsExported() || field.Anonymous {
 			return &flatExactPlan{typ: t}
 		}
-		if strings.Contains(","+field.Tag.Get("json")+",", ",string,") {
+		tag := parseJSONTag(field)
+		if tag.ignored || tag.stringOption {
 			return &flatExactPlan{typ: t}
 		}
 		if hasCustomJSONDecoder(field.Type) ||
@@ -400,7 +405,7 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 		default:
 			return &flatExactPlan{typ: t}
 		}
-		name, _ := jsonStructFieldName(field)
+		name := tag.name
 		if _, exists := plan.byName[name]; exists {
 			return &flatExactPlan{typ: t}
 		}
@@ -549,8 +554,8 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 			return false
 		}
 		raw := p.data[start:p.index]
-		if !escaped {
-			// 无转义时直接按字节切片构造目标字符串。必须复制：结果会在请求
+		if !escaped && utf8.Valid(raw[1:len(raw)-1]) {
+			// 无转义且字节有效时直接按字节切片构造目标字符串。必须复制：结果会在请求
 			// 结束后继续由调用方持有，而请求体缓冲随后会归还池并被覆写，
 			// 不能用 unsafe.String 别名底层数组。这里仍省掉了 json.Unmarshal
 			// 的接口装箱和反射路径，每次字符串字段只保留一次所有权复制。

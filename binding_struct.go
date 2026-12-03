@@ -378,7 +378,9 @@ func isRecursiveStruct(t reflect.Type) bool {
 		return false
 	}
 	recursive := reachesSelf(t)
-	recursiveStructCache.Store(t, recursive)
+	// LoadOrStore matches the other sync.Map caches: a concurrent writer's
+	// identical answer wins and the redundant computation is simply dropped.
+	recursiveStructCache.LoadOrStore(t, recursive)
 	return recursive
 }
 
@@ -418,10 +420,46 @@ type jsonFieldCandidate struct {
 	tagged bool
 }
 
+// jsonTagInfo is the parsed JSON tag used by every exact-binding path.
+type jsonTagInfo struct {
+	// name is the validated request key or the field-name fallback.
+	name string
+	// tagged records whether an explicit valid JSON name supplied the key.
+	tagged bool
+	// ignored reports whether the complete JSON tag is exactly "-".
+	ignored bool
+	// stringOption reports whether the tag contains the string option.
+	stringOption bool
+}
+
+// parseJSONTag applies the shared field-name, ignore, and option rules.
+func parseJSONTag(field reflect.StructField) jsonTagInfo {
+	tag := field.Tag.Get("json")
+	name, options, _ := strings.Cut(tag, ",")
+	info := jsonTagInfo{name: name, ignored: tag == "-"}
+	for option := range strings.SplitSeq(options, ",") {
+		if option == "string" {
+			info.stringOption = true
+			break
+		}
+	}
+	if !info.ignored && validJSONFieldName(name) {
+		info.tagged = true
+	} else {
+		info.name = lowerFirst(field.Name)
+	}
+	return info
+}
+
 // bindableStructField reports whether a field participates in struct binding.
 // Unexported anonymous structs may still promote their exported members.
 func bindableStructField(field reflect.StructField) bool {
-	if field.Tag.Get("json") == "-" {
+	return bindableTaggedStructField(field, parseJSONTag(field))
+}
+
+// bindableTaggedStructField applies field visibility to an already parsed tag.
+func bindableTaggedStructField(field reflect.StructField, tag jsonTagInfo) bool {
+	if tag.ignored {
 		return false
 	}
 	fieldType := field.Type
@@ -432,16 +470,6 @@ func bindableStructField(field reflect.StructField) bool {
 		return true
 	}
 	return field.Anonymous && fieldType.Kind() == reflect.Struct
-}
-
-// jsonStructFieldName applies encoding/json explicit-name validation and the
-// binding fallback for an empty or invalid tag name.
-func jsonStructFieldName(field reflect.StructField) (string, bool) {
-	name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-	if !validJSONFieldName(name) {
-		return lowerFirst(field.Name), false
-	}
-	return name, true
 }
 
 // computeJSONStructFields mirrors encoding/json breadth-first field
@@ -472,7 +500,8 @@ func computeJSONStructFields(t reflect.Type) map[string]reflect.Type {
 			visited[embedded.typ] = true
 			for i := range embedded.typ.NumField() {
 				field := embedded.typ.Field(i)
-				if !bindableStructField(field) {
+				tag := parseJSONTag(field)
+				if !bindableTaggedStructField(field, tag) {
 					continue
 				}
 				fieldType := field.Type
@@ -480,7 +509,7 @@ func computeJSONStructFields(t reflect.Type) map[string]reflect.Type {
 					fieldType = fieldType.Elem()
 				}
 
-				name, tagged := jsonStructFieldName(field)
+				name, tagged := tag.name, tag.tagged
 				index := make([]int, len(embedded.index)+1)
 				copy(index, embedded.index)
 				index[len(embedded.index)] = i
