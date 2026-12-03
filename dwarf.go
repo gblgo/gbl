@@ -19,50 +19,28 @@ import (
 	"strings"
 )
 
-// dwarfParamNames records one source position. Duplicate positions are marked
-// ambiguous instead of allowing the later function to overwrite the earlier one.
+// dwarfParamNames retains usable input names and scoped first-type identity for one source position.
 type dwarfParamNames struct {
 	// names holds input parameter slots in declaration order.
 	names []string
-	// ambiguous marks duplicate source positions with different signatures.
+	// firstType retains the compiler's scoped type identity; reflection drops local ·N suffixes.
+	firstType string
+	// ambiguous marks duplicate source positions with conflicting parameter names.
 	ambiguous bool
 }
 
-// Parameter names are recovered from DWARF in the running binary, keyed by the
-// source position the runtime reports for each function as file:line. This is
-// the production half of name binding. The Go compiler discards parameter names
-// from the runtime type metadata. It still emits them into the binary DWARF
-// section by default, and -trimpath does not strip that section. So even a
-// sourceless production binary — a multi-stage image, a bare executable — carries
-// every function parameter name. The section also records each declaration file
-// and line, so a handler is matched to its DWARF entry by the SAME position key
-// the disk parser uses. Position keys also resolve closures and func literals,
-// and are immune to the merging and renaming of identical literals introduced in
-// Go 1.27.
-//
-// A nil index means the binary has no usable DWARF. This happens most commonly
-// when linker flags -w or -s strip debug information. The caller treats nil as
-// an unrecoverable name set and fails startup for a handler that binds by
-// name, pointing the user at struct binding instead.
-//
-// Only input parameters are retained. Go marks result pseudo-parameters with
-// AttrVarParam and usually names them ~r0; unnamed or blank inputs use synthetic
-// ~pN names or no name at all. Those inputs become empty slots rather
-// than being dropped, so later names never shift left. The caller verifies that
-// the resulting input count exactly matches the reflected handler signature.
-// buildDWARFIndexFor emits only target positions when targets is non-nil. Its
-// first pass scans every compilation unit to find targets and build the cross-unit
-// AbstractOrigin graph; only subprograms needed by that graph retain parameter
-// metadata for the second pass. A nil target set requests the full index.
-//
-// The error reports an environment or DWARF read failure; nil data with a nil
-// error means the binary simply carries no readable DWARF. Route generation
-// passes the error into its startup diagnostic so the real cause is not hidden
-// behind the generic stripped-DWARF message.
+// buildDWARFIndexFor reads handler metadata from executable DWARF, never source files; nil targets request all positions.
 func buildDWARFIndexFor(targets map[string]struct{}) (map[string]dwarfParamNames, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
+	var exe string
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		// Opening procfs keeps the running image's identity after its pathname is replaced or unlinked.
+		exe = "/proc/self/exe"
+	} else {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return nil, err
+		}
 	}
 	data, err := openSelfDWARF(exe)
 	if data == nil {
@@ -71,8 +49,7 @@ func buildDWARFIndexFor(targets map[string]struct{}) (map[string]dwarfParamNames
 	return buildDWARFIndexFromData(data, targets)
 }
 
-// dwarfSubprogramInfo retains the declaration context and direct input names of
-// one subprogram until forward AbstractOrigin references can be resolved.
+// dwarfSubprogramInfo retains declaration context and input metadata until forward origins can be resolved.
 type dwarfSubprogramInfo struct {
 	// entry identifies the subprogram and its declaration attributes.
 	entry *dwarf.Entry
@@ -80,6 +57,8 @@ type dwarfSubprogramInfo struct {
 	files []*dwarf.LineFile
 	// names stores direct input parameter slots in declaration order.
 	names []string
+	// firstType points to the first input type, including unnamed input slots.
+	firstType dwarf.Offset
 }
 
 // dwarfSubprogramOrigin returns the abstract-origin offset from supported DWARF
@@ -146,20 +125,20 @@ func dwarfSubprogramKey(info *dwarfSubprogramInfo,
 	return empty, false
 }
 
-// dwarfSubprogramNames follows a bounded origin chain to the direct input names.
-func dwarfSubprogramNames(info *dwarfSubprogramInfo,
-	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) []string {
+// dwarfSubprogramInputs follows abstract origins so names and type identity come from the same declaration.
+func dwarfSubprogramInputs(info *dwarfSubprogramInfo,
+	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) ([]string, dwarf.Offset) {
 	for range 16 {
 		origin, ok := dwarfSubprogramOrigin(info.entry)
 		if !ok {
-			return info.names
+			return info.names, info.firstType
 		}
 		info = byOffset[origin]
 		if info == nil {
-			return nil
+			return nil, 0
 		}
 	}
-	return nil
+	return nil, 0
 }
 
 // buildDWARFIndexFromData parses an already loaded DWARF data set. Keeping the
@@ -218,6 +197,7 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 	for _, info := range infos {
 		byOffset[info.entry.Offset] = info
 	}
+	typeReader := data.Reader()
 	for _, info := range infos {
 		key, ok := dwarfSubprogramKey(info, byOffset)
 		if !ok {
@@ -228,21 +208,36 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 				continue
 			}
 		}
-		names := dwarfSubprogramNames(info, byOffset)
+		names, firstTypeOffset := dwarfSubprogramInputs(info, byOffset)
+		var firstType string
+		if firstTypeOffset != 0 {
+			// Read only the type's name, without decoding its potentially recursive structure.
+			typeReader.Seek(firstTypeOffset)
+			entry, typeErr := typeReader.Next()
+			if typeErr != nil {
+				return nil, typeErr
+			}
+			if entry != nil {
+				firstType, _ = entry.Val(dwarf.AttrName).(string)
+			}
+		}
 		if existing, exists := index[key]; exists {
 			if !existing.ambiguous && !slices.Equal(existing.names, names) {
 				index[key] = dwarfParamNames{ambiguous: true}
+			} else if existing.firstType != firstType {
+				// Type ambiguity must not invalidate otherwise identical parameter names.
+				existing.firstType = empty
+				index[key] = existing
 			}
 		} else {
-			index[key] = dwarfParamNames{names: names}
+			index[key] = dwarfParamNames{names: names, firstType: firstType}
 		}
 	}
 
 	return index, nil
 }
 
-// scanDWARFTargetOrigins records target subprogram offsets and the abstract-origin
-// graph without retaining unrelated parameter names.
+// scanDWARFTargetOrigins collects subprograms from units containing target files and records cross-unit origins.
 func scanDWARFTargetOrigins(
 	data *dwarf.Data, targetFiles map[string]struct{},
 ) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset, error) {
@@ -293,7 +288,7 @@ func scanDWARFTargetOrigins(
 	return needed, origins, nil
 }
 
-// collectDWARFSubprogramInfos retains direct input names only for needed offsets.
+// collectDWARFSubprogramInfos retains input names and the first type only for needed offsets.
 // A nil needed set collects the complete index.
 func collectDWARFSubprogramInfos(
 	data *dwarf.Data, needed map[dwarf.Offset]struct{},
@@ -352,6 +347,9 @@ func collectDWARFSubprogramInfos(
 					}
 				}
 				if !output && !strings.HasPrefix(name, "~r") {
+					if len(current.names) == 0 {
+						current.firstType, _ = entry.Val(dwarf.AttrType).(dwarf.Offset)
+					}
 					if name == empty || name == "_" || strings.HasPrefix(name, "~p") {
 						name = empty
 					}
@@ -425,8 +423,13 @@ func openMachOForArch(path, arch string) (dwarfFile, error) {
 
 // selectMachOArchIndex prefers the ordinary CPU slice over variants such as arm64e.
 func selectMachOArchIndex(arches []macho.FatArch, cpu macho.Cpu) (int, bool) {
+	ordinary := uint32(0)
+	if cpu == macho.CpuAmd64 || cpu == macho.Cpu386 {
+		ordinary = 3
+	}
+	// CPU_SUBTYPE_MASK reserves the high byte for capabilities, not the base subtype.
 	for index, candidate := range arches {
-		if candidate.Cpu == cpu && candidate.SubCpu == 0 {
+		if candidate.Cpu == cpu && candidate.SubCpu&^uint32(0xff000000) == ordinary {
 			return index, true
 		}
 	}

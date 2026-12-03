@@ -18,8 +18,7 @@ import (
 	"time"
 )
 
-// engine holds all mutable framework state: the routing trees, the queued
-// registrations, the middleware chain and the panic renderer.
+// engine owns routing, registration, middleware, lifecycle and engine-scoped configuration.
 //
 // GBL exposes exactly one public engine — the package-level API (Get, Post,
 // Group, Use, Run, ...) operates on the single defaultEngine behind the scenes,
@@ -46,11 +45,11 @@ type engine struct {
 	corsSet atomic.Bool
 	// compressSet records whether SetCompress claimed its single policy slot.
 	compressSet atomic.Bool
-	// maxBodySizeSet records whether the body limit was installed.
+	// maxBodySizeSet records whether SetMaxBodySize claimed its single-use slot.
 	maxBodySizeSet atomic.Bool
-	// maxFileSizeSet records whether the multipart memory limit was installed.
+	// maxFileSizeSet records whether SetMaxFileSize claimed its single-use slot.
 	maxFileSizeSet atomic.Bool
-	// maxUploadFileSizeSet records whether the upload file limit was installed.
+	// maxUploadFileSizeSet records whether SetMaxUploadFileSize claimed its single-use slot.
 	maxUploadFileSizeSet atomic.Bool
 	// lifetime shared by every SSE stream and canceled when shutdown starts
 	streamCtx context.Context
@@ -61,7 +60,7 @@ type engine struct {
 	cfg *Config
 	// nil disables the CORS layer
 	cors *CorsConfig
-	// dwarfIndex maps file:line positions to parameter names recovered from binary DWARF.
+	// dwarfIndex caches parameter names and scoped first-input type identities by source position.
 	dwarfIndex map[string]dwarfParamNames
 	// dwarfIndexErr records why the last DWARF index build failed, so route
 	// generation can report the real cause instead of the generic stripped-DWARF
@@ -146,8 +145,8 @@ func newEngine() *engine {
 // abruptly: the listener closes and in-flight requests get a window to finish.
 // Signal delivery is platform-specific: Windows typically raises only SIGINT,
 // from Ctrl+C, and does not deliver SIGTERM, so a Windows service should call
-// Shutdown from its own control handler rather than wait for a signal. Any
-// fatal startup error panics, matching the existing framework contract.
+// Shutdown from its own control handler rather than wait for a signal.
+// Startup errors panic unless a custom Logger failure terminates the process.
 func Run() { defaultEngine.run() }
 
 // Shutdown gracefully stops the server started by Run, waiting for active
