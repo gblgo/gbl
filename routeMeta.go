@@ -13,8 +13,10 @@ type routeMeta struct {
 	path string
 	// fn is the user handler
 	fn any
-	// middleware contributed by the route group, if any
-	mw []HandlerFunc
+	// group is the route group this registration came through, or nil for
+	// engine-level routes. The group's middleware is read late, when the chain
+	// freezes at startup, so GroupUse and registration order do not matter.
+	group *routeGroup
 }
 
 // register queues a route on the engine with no group middleware. Nothing is
@@ -24,17 +26,19 @@ func (e *engine) register(method httpMethod, path string, fn any) {
 	e.registerWith(method, path, fn, nil)
 }
 
-// registerWith queues a route together with the middleware of the group it was
-// registered through; the engine global middleware are merged in later, at
-// route-generation time. The read-only-after-Run-claim contract is checked by
-// every public verb under its user-facing name, so nothing is asserted here.
-func (e *engine) registerWith(method httpMethod, path string, fn any, mw []HandlerFunc) {
+// registerWith queues a route together with the group it was registered
+// through. The engine global middleware and the group middleware are both
+// merged later, at route-generation time (see freezeRouteChain), so within the
+// assembly window routes and GroupUse calls may be written in any order. The
+// read-only-after-Run-claim contract is checked by every public verb under its
+// user-facing name, so nothing is asserted here.
+func (e *engine) registerWith(method httpMethod, path string, fn any, group *routeGroup) {
 	e.routeMetaSlice = append(e.routeMetaSlice,
 		&routeMeta{
 			method: method,
 			path:   path,
 			fn:     fn,
-			mw:     mw,
+			group:  group,
 		},
 	)
 }

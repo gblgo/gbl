@@ -274,7 +274,7 @@ func (e *engine) generateRoute() {
 		method := meta.method
 		methodName := methodNames[method]
 		handler := e.compileRouteHandler(meta, method, methodName)
-		handler.handlers = e.freezeRouteChain(meta.mw)
+		handler.handlers = e.freezeRouteChain(meta.group)
 		e.insertCompiledRoute(method, methodName, path, segmentMetas, handler)
 	}
 	e.dwarfIndex = nil
@@ -449,8 +449,16 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 	handler.plan.prepareKeys(handler.paramNames)
 }
 
-// freezeRouteChain copies global and group middleware into one immutable request chain.
-func (e *engine) freezeRouteChain(groupMiddleware []HandlerFunc) []HandlerFunc {
+// freezeRouteChain copies global and group middleware into one immutable
+// request chain. Both lists are read here, at startup, so within the assembly
+// window Use, GroupUse, and route registration may appear in any order. Safety
+// needs no extra lock: the group slices are only writable while
+// assertAssembling still accepts changes, and Run claims the engine first.
+func (e *engine) freezeRouteChain(group *routeGroup) []HandlerFunc {
+	var groupMiddleware []HandlerFunc
+	if group != nil {
+		groupMiddleware = group.middlewares
+	}
 	chain := make([]HandlerFunc, 0, len(e.middlewares)+len(groupMiddleware)+1)
 	chain = append(chain, e.middlewares...)
 	chain = append(chain, groupMiddleware...)
@@ -463,7 +471,7 @@ func (e *engine) freezeRouteChain(groupMiddleware []HandlerFunc) []HandlerFunc {
 // 静态路由只写入 staticRoutes，不进入动态树；匹配时先查静态 map，所以静态与动态
 // 无论注册顺序都能共存，且静态路由始终优先（TestRouteStaticAndDynamicPriority
 // 覆盖两种注册顺序）。这是有意的契约：纯静态路径不必在树中维护节点，匹配也走
-// O(1) 的 map 快路径；动态树内的 findOverlappingRoute 只负责动态 VS 动态的结构
+// O(1) 的 map 快路径；动态树内的 findEquivalentRoute 只负责动态 VS 动态的结构
 // 重叠。因此这里不做静态 VS 动态冲突检查，不存在注册顺序决定的成败差异。
 func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 	segmentMetas []segmentMeta, handler *routeHandler) {

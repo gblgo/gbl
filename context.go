@@ -514,6 +514,16 @@ func (c *Context) AbortWithStatusJSON(status int, body any) {
 // Use appends global middleware to the default engine.
 func Use(middleware ...HandlerFunc) { defaultEngine.use(middleware...) }
 
+// appendMiddleware validates a complete batch before appending any of it.
+func appendMiddleware(dst, middleware []HandlerFunc) ([]HandlerFunc, bool) {
+	for _, mw := range middleware {
+		if mw == nil {
+			return dst, false
+		}
+	}
+	return append(dst, middleware...), true
+}
+
 // use appends middleware that run for every route on this engine. They are
 // combined with each route group middleware at route-generation time, the
 // engine running outermost. Register all middleware before Run; calling Use
@@ -522,15 +532,12 @@ func Use(middleware ...HandlerFunc) { defaultEngine.use(middleware...) }
 // chain unchanged and aborts startup outside the assembly lock.
 func (e *engine) use(middleware ...HandlerFunc) {
 	unlock := e.assertAssembling("Use")
-	for _, mw := range middleware {
-		if mw == nil {
-			unlock()
-			e.failStartup("gbl: Use middleware must not be nil")
-			return
-		}
-	}
-	e.middlewares = append(e.middlewares, middleware...)
+	updated, ok := appendMiddleware(e.middlewares, middleware)
+	e.middlewares = updated
 	unlock()
+	if !ok {
+		e.failStartup("gbl: Use middleware must not be nil")
+	}
 }
 
 // invokeHandler is the terminal chain link: it parses the request (when the
