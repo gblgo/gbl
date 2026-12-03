@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"unicode/utf8"
 	"unsafe"
@@ -37,7 +38,8 @@ const maxPooledJSONFieldKeys = 64
 // force unbounded RawMessage retention and sequential unmarshaling.
 const maxJSONDuplicateValues = 1024
 
-// errJSONDuplicateLimit reports retention of too many values for one JSON key.
+// errJSONDuplicateLimit reports exceeding the shared repeated-value budget
+// across all selected JSON members.
 var errJSONDuplicateLimit = errors.New("JSON duplicate key limit exceeded")
 
 // pooledJSONFields owns one request-scoped raw-member map.
@@ -376,7 +378,8 @@ func flatExactPlanOf(t reflect.Type) *flatExactPlan {
 // scalar fields and builds its flat exact decoding plan.
 func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	plan := &flatExactPlan{typ: t}
-	if t == nil || t.Kind() != reflect.Struct || t.NumField() > 64 {
+	if t == nil || t.Kind() != reflect.Struct || t.NumField() > 64 || hasCustomJSONDecoder(t) ||
+		reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
 		return plan
 	}
 	plan.fields = make([]flatExactField, 0, t.NumField())
@@ -431,9 +434,8 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 			return value, nil
 		}
 	}
-	data = filterJSONExactForType(t, data)
 	result := reflect.New(t)
-	if err := json.Unmarshal(data, result.Interface()); err != nil {
+	if err := unmarshalJSONExact(data, result.Elem()); err != nil {
 		return reflect.Value{}, err
 	}
 	return result.Elem(), nil
@@ -616,15 +618,312 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 }
 
 // filterJSONExactForType validates data and removes case-mismatched struct members when needed.
-func filterJSONExactForType(t reflect.Type, data []byte) []byte {
+func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 	terminal, ok := derefType(t)
 	if ok && !hasCustomJSONDecoder(terminal) {
 		valid, needsFilter := jsonValidAndNeedsExactFilter(data, terminal)
 		if needsFilter && (valid || json.Valid(data)) {
-			data = filterExactJSONValue(data, terminal)
+			return filterExactJSONValue(data, terminal)
 		}
 	}
-	return data
+	return data, false
+}
+
+func unmarshalJSONExact(data []byte, dst reflect.Value) error {
+	filtered, direct := filterJSONExactForType(dst.Type(), data)
+	if !direct {
+		return json.Unmarshal(filtered, dst.Addr().Interface())
+	}
+	// A standard-library-hidden field cannot be reached by rewriting its key.
+	decoder := jsonIdentityDecoder{jsonExactParser: jsonExactParser{data: data}}
+	decoder.index = skipJSONSpace(data, 0)
+	if err := decoder.valueInto(dst, false); err != nil {
+		return err
+	}
+	return decoder.saved
+}
+
+type jsonIdentityDecoder struct {
+	jsonExactParser
+	saved      error
+	structName string
+	fieldPath  string
+}
+
+type jsonIdentityProbe bool
+
+func (p *jsonIdentityProbe) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
+}
+
+type jsonIdentityError struct{ err error }
+
+func (e *jsonIdentityError) UnmarshalJSON([]byte) error { return e.err }
+
+func (d *jsonIdentityDecoder) customError(err error) error {
+	if err == nil {
+		return nil
+	}
+	probe := struct {
+		Value jsonIdentityError `json:"v"`
+		End   jsonIdentityProbe `json:"e"`
+	}{Value: jsonIdentityError{err}}
+	_ = json.Unmarshal([]byte(`{"v":null,"e":null}`), &probe)
+	if !probe.End {
+		return err
+	}
+	d.save(err)
+	return nil
+}
+
+type jsonIdentityLeafKey struct {
+	typ    reflect.Type
+	quoted bool
+}
+
+var jsonIdentityLeafCache sync.Map
+
+func jsonIdentityLeafType(t reflect.Type, quoted bool) reflect.Type {
+	key := jsonIdentityLeafKey{t, quoted}
+	if cached, ok := jsonIdentityLeafCache.Load(key); ok {
+		return cached.(reflect.Type)
+	}
+	tag := reflect.StructTag(`json:"v"`)
+	if quoted {
+		tag = `json:"v,string"`
+	}
+	wrapper := reflect.StructOf([]reflect.StructField{
+		{Name: "Value", Type: t, Tag: tag},
+		{Name: "End", Type: reflect.TypeFor[jsonIdentityProbe](), Tag: `json:"e"`},
+	})
+	actual, _ := jsonIdentityLeafCache.LoadOrStore(key, wrapper)
+	return actual.(reflect.Type)
+}
+
+func (d *jsonIdentityDecoder) save(err error) {
+	if d.saved == nil {
+		d.saved = err
+	}
+}
+
+func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, offset int) error {
+	if !dst.CanInterface() {
+		if raw[0] == 'n' {
+			return nil
+		}
+		value, end := "number", offset+len(raw)
+		switch raw[0] {
+		case '[':
+			value, end = "array", offset+1
+		case '{':
+			value, end = "object", offset+1
+		case '"':
+			value = "string"
+		case 't', 'f':
+			value = "bool"
+		}
+		d.save(&json.UnmarshalTypeError{Value: value, Type: dst.Type(), Offset: int64(end), Struct: d.structName, Field: d.fieldPath})
+		return nil
+	}
+	customJSON := hasCustomJSONDecoder(dst.Type())
+	customText := reflect.PointerTo(dst.Type()).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) ||
+		dst.Type().Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
+	// Invoke owned decoders on the actual field so retained receivers keep their identity.
+	if (!quoted || raw[0] == 'n') && (customJSON || customText && raw[0] == '"') {
+		return d.customError(json.Unmarshal(raw, dst.Addr().Interface()))
+	}
+	if quoted && dst.Kind() != reflect.Pointer && raw[0] == '"' && (customJSON || customText) {
+		var text string
+		_ = json.Unmarshal(raw, &text)
+		if text != "" && customJSON {
+			return d.customError(dst.Addr().Interface().(json.Unmarshaler).UnmarshalJSON([]byte(text)))
+		}
+		if text != "" && text[0] == '"' && json.Valid([]byte(text)) {
+			return d.customError(json.Unmarshal([]byte(text), dst.Addr().Interface()))
+		}
+	}
+	wrapper := reflect.New(jsonIdentityLeafType(dst.Type(), quoted))
+	wrapper.Elem().Field(0).Set(dst)
+	data := make([]byte, 0, len(raw)+16)
+	data = append(data, `{"v":`...)
+	data = append(data, raw...)
+	data = append(data, `,"e":null}`...)
+	err := json.Unmarshal(data, wrapper.Interface())
+	dst.Set(wrapper.Elem().Field(0))
+	// The trailing probe preserves the standard decoder's error continuation rules.
+	if !wrapper.Elem().Field(1).Bool() {
+		return err
+	}
+	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
+		typeErr.Offset += int64(offset - 5)
+		typeErr.Field = strings.TrimPrefix(strings.TrimPrefix(typeErr.Field, "v"), ".")
+		if d.fieldPath != "" {
+			if typeErr.Field != "" {
+				typeErr.Field = d.fieldPath + "." + typeErr.Field
+			} else {
+				typeErr.Field = d.fieldPath
+			}
+		}
+		if typeErr.Struct == "" {
+			typeErr.Struct = d.structName
+		}
+	}
+	d.save(err)
+	return nil
+}
+
+func (d *jsonIdentityDecoder) valueInto(dst reflect.Value, quoted bool) error {
+	t := dst.Type()
+	if quoted || d.data[d.index] == 'n' || dst.CanInterface() && (hasCustomJSONDecoder(t) ||
+		t.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) ||
+		reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]())) {
+		return d.rawInto(dst, quoted)
+	}
+	if t.Kind() == reflect.Pointer {
+		if dst.IsNil() {
+			if !dst.CanSet() {
+				d.save(fmt.Errorf("json: cannot set embedded pointer to unexported struct: %v", t.Elem()))
+				d.discardRawValue()
+				return nil
+			}
+			dst.Set(reflect.New(t.Elem()))
+		}
+		return d.valueInto(dst.Elem(), false)
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		if d.data[d.index] == '{' {
+			return d.objectInto(dst, jsonStructFieldsOf(t))
+		}
+	case reflect.Map:
+		if d.data[d.index] == '{' {
+			key := t.Key()
+			if key.Kind() == reflect.String || key.Kind() >= reflect.Int && key.Kind() <= reflect.Uintptr ||
+				reflect.PointerTo(key).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+				if dst.IsNil() {
+					dst.Set(reflect.MakeMap(t))
+				}
+				return d.objectInto(dst, nil)
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if d.data[d.index] == '[' {
+			return d.arrayInto(dst)
+		}
+	}
+	return d.rawInto(dst, false)
+}
+
+func (d *jsonIdentityDecoder) rawInto(dst reflect.Value, quoted bool) error {
+	start := d.index
+	d.discardRawValue()
+	return d.leaf(d.data[start:d.index], dst, quoted, start)
+}
+
+func (d *jsonIdentityDecoder) objectInto(dst reflect.Value, fields map[string]*jsonFieldCandidate) error {
+	d.index = skipJSONSpace(d.data, d.index+1)
+	for d.data[d.index] != '}' {
+		keyStart := d.index
+		rawKey, escaped := d.scanKey()
+		d.index = skipJSONSpace(d.data, d.index)
+		d.index = skipJSONSpace(d.data, d.index+1)
+		if dst.Kind() == reflect.Map {
+			keyMap := reflect.New(reflect.MapOf(dst.Type().Key(), reflect.TypeFor[struct{}]())).Elem()
+			keyData := append(append([]byte{'{'}, rawKey...), `:null}`...)
+			if err := d.leaf(keyData, keyMap, false, keyStart-1); err != nil {
+				return err
+			}
+			iter := keyMap.MapRange()
+			if iter.Next() {
+				elem := reflect.New(dst.Type().Elem()).Elem()
+				if err := d.valueInto(elem, false); err != nil {
+					return err
+				}
+				dst.SetMapIndex(iter.Key(), elem)
+			} else {
+				d.discardRawValue()
+			}
+		} else if field, exists := jsonFieldByKey(fields, rawKey, escaped); exists {
+			value := dst
+			oldStruct, oldPath := d.structName, d.fieldPath
+			d.structName = dst.Type().Name()
+			for i, index := range field.index {
+				if value.Kind() == reflect.Pointer {
+					if value.IsNil() {
+						if !value.CanSet() {
+							d.save(fmt.Errorf("json: cannot set embedded pointer to unexported struct: %v", value.Type().Elem()))
+							value = reflect.Value{}
+							break
+						}
+						value.Set(reflect.New(value.Type().Elem()))
+					}
+					value = value.Elem()
+				}
+				name := field.jsonName
+				if i < len(field.index)-1 {
+					name = value.Type().Field(index).Name
+				}
+				if d.fieldPath != "" {
+					d.fieldPath += "."
+				}
+				d.fieldPath += name
+				value = value.Field(index)
+			}
+			if value.IsValid() {
+				if err := d.valueInto(value, field.quoted); err != nil {
+					return err
+				}
+			} else {
+				d.discardRawValue()
+			}
+			d.structName, d.fieldPath = oldStruct, oldPath
+		} else {
+			d.discardRawValue()
+		}
+		d.index = skipJSONSpace(d.data, d.index)
+		if d.data[d.index] == ',' {
+			d.index = skipJSONSpace(d.data, d.index+1)
+		}
+	}
+	d.index++
+	return nil
+}
+
+func (d *jsonIdentityDecoder) arrayInto(dst reflect.Value) error {
+	d.index = skipJSONSpace(d.data, d.index+1)
+	i := 0
+	for d.data[d.index] != ']' {
+		if dst.Kind() == reflect.Slice && i >= dst.Len() {
+			dst.Grow(1)
+			dst.SetLen(i + 1)
+		}
+		if i < dst.Len() {
+			if err := d.valueInto(dst.Index(i), false); err != nil {
+				return err
+			}
+		} else {
+			d.discardRawValue()
+		}
+		i++
+		d.index = skipJSONSpace(d.data, d.index)
+		if d.data[d.index] == ',' {
+			d.index = skipJSONSpace(d.data, d.index+1)
+		}
+	}
+	d.index++
+	if dst.Kind() == reflect.Slice {
+		if i == 0 {
+			dst.Set(reflect.MakeSlice(dst.Type(), 0, 0))
+		} else {
+			dst.SetLen(i)
+		}
+	} else {
+		for ; i < dst.Len(); i++ {
+			dst.Index(i).SetZero()
+		}
+	}
+	return nil
 }
 
 // decodeJSONSequence applies duplicate members in order to one target, matching
@@ -637,11 +936,13 @@ func decodeJSONSequence(
 	}
 	result := reflect.New(t)
 	for _, raw := range values {
-		data := raw
+		var err error
 		if exact {
-			data = filterJSONExactForType(t, data)
+			err = unmarshalJSONExact(raw, result.Elem())
+		} else {
+			err = json.Unmarshal(raw, result.Interface())
 		}
-		if err := json.Unmarshal(data, result.Interface()); err != nil {
+		if err != nil {
 			return reflect.Value{}, err
 		}
 	}
@@ -728,7 +1029,7 @@ func (p *jsonExactParser) validRawValue() bool {
 }
 
 // validObject validates one object and balances its nesting-depth charge.
-func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]reflect.Type,
+func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]*jsonFieldCandidate,
 	filterMembers, typedValues bool) bool {
 	if !p.enterContainer() {
 		return false
@@ -740,7 +1041,7 @@ func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]reflect.
 
 // scanValidObject scans object members after the opening brace, applying
 // optional filtering and value types.
-func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]reflect.Type,
+func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jsonFieldCandidate,
 	filterMembers, typedValues bool) bool {
 	p.index++
 	p.index = skipJSONSpace(p.data, p.index)
@@ -762,7 +1063,15 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]refl
 		var fieldType reflect.Type
 		exists := true
 		if filterMembers {
-			fieldType, exists = jsonFieldTypeByKey(fields, rawKey, escaped)
+			field, found := jsonFieldByKey(fields, rawKey, escaped)
+			exists = found
+			if found {
+				if field.rewrite {
+					p.changed = true
+					return false
+				}
+				fieldType = field.typ
+			}
 		} else if typedValues {
 			fieldType = t.Elem()
 		}
@@ -949,32 +1258,32 @@ func (p *jsonExactParser) validNumber() bool {
 // shared buffer. Every exact member occurrence retains its order, so the
 // standard decoder still reports a type error in an earlier duplicate even when
 // a later duplicate has a valid value.
-func filterExactJSONValue(data []byte, t reflect.Type) []byte {
+func filterExactJSONValue(data []byte, t reflect.Type) ([]byte, bool) {
 	t, ok := derefType(t)
 	if !ok || hasCustomJSONDecoder(t) {
-		return data
+		return data, false
 	}
 	parser := jsonExactParser{data: data}
 	parser.index = skipJSONSpace(data, 0)
 	switch t.Kind() {
 	case reflect.Struct, reflect.Map:
 		if parser.index == len(data) || data[parser.index] != '{' {
-			return data
+			return data, false
 		}
 	case reflect.Array, reflect.Slice:
 		if t.Elem().Kind() == reflect.Uint8 ||
 			parser.index == len(data) ||
 			data[parser.index] != '[' {
-			return data
+			return data, false
 		}
 	default:
-		return data
+		return data, false
 	}
 
 	var out bytes.Buffer
 	out.Grow(len(data))
 	parser.value(t, &out)
-	return out.Bytes()
+	return out.Bytes(), parser.direct
 }
 
 // jsonExactParser advances one index through JSON. Filtering callers supply
@@ -986,6 +1295,7 @@ type jsonExactParser struct {
 	index int
 	// changed records exact-field differences during validation.
 	changed bool
+	direct  bool
 	// depth bounds recursive container validation.
 	depth int
 }
@@ -1038,7 +1348,7 @@ func (p *jsonExactParser) value(t reflect.Type, out *bytes.Buffer) bool {
 // member while recursively handling its values.
 func (p *jsonExactParser) object(
 	t reflect.Type,
-	fields map[string]reflect.Type,
+	fields map[string]*jsonFieldCandidate,
 	filterMembers bool,
 	out *bytes.Buffer,
 ) bool {
@@ -1058,7 +1368,16 @@ func (p *jsonExactParser) object(
 		var fieldType reflect.Type
 		exists := true
 		if filterMembers {
-			fieldType, exists = jsonFieldTypeByKey(fields, rawKey, escaped)
+			field, found := jsonFieldByKey(fields, rawKey, escaped)
+			exists = found
+			if found {
+				fieldType = field.typ
+				if field.rewrite {
+					rawKey = field.jsonKey
+					changed = true
+					p.direct = p.direct || field.direct
+				}
+			}
 		} else {
 			fieldType = t.Elem()
 		}
@@ -1167,15 +1486,15 @@ func (p *jsonExactParser) discardRawValue() {
 	p.index = skipJSONValueEnd(p.data, p.index)
 }
 
-// jsonFieldTypeByKey uses the parser escape flag to avoid rescanning raw keys.
-func jsonFieldTypeByKey(fields map[string]reflect.Type, rawKey []byte,
-	escaped bool) (reflect.Type, bool) {
+// jsonFieldByKey uses the parser escape flag to avoid rescanning raw keys.
+func jsonFieldByKey(fields map[string]*jsonFieldCandidate, rawKey []byte,
+	escaped bool) (*jsonFieldCandidate, bool) {
 	if !escaped {
-		fieldType, exists := fields[string(rawKey[1:len(rawKey)-1])]
-		return fieldType, exists
+		field, exists := fields[string(rawKey[1:len(rawKey)-1])]
+		return field, exists
 	}
 	var name string
 	_ = json.Unmarshal(rawKey, &name)
-	fieldType, exists := fields[name]
-	return fieldType, exists
+	field, exists := fields[name]
+	return field, exists
 }

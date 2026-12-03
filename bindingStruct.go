@@ -5,6 +5,7 @@
 package gbl
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -399,13 +400,13 @@ var jsonStructFieldsCache sync.Map
 
 // jsonStructFieldsOf returns the cached exact-member lookup for t, including
 // promoted fields and excluding names hidden by equal-depth conflicts.
-func jsonStructFieldsOf(t reflect.Type) map[string]reflect.Type {
+func jsonStructFieldsOf(t reflect.Type) map[string]*jsonFieldCandidate {
 	if cached, ok := jsonStructFieldsCache.Load(t); ok {
-		return cached.(map[string]reflect.Type)
+		return cached.(map[string]*jsonFieldCandidate)
 	}
 	lookup := computeJSONStructFields(t)
 	actual, _ := jsonStructFieldsCache.LoadOrStore(t, lookup)
-	return actual.(map[string]reflect.Type)
+	return actual.(map[string]*jsonFieldCandidate)
 }
 
 // jsonFieldCandidate is one possible exact member before dominance resolution.
@@ -418,6 +419,16 @@ type jsonFieldCandidate struct {
 	typ reflect.Type
 	// tagged records whether name came from an explicit JSON tag.
 	tagged bool
+	// jsonName is the standard-library JSON name used for canonical decoding.
+	jsonName string
+	// jsonKey is the escaped canonical name used when filtering object members.
+	jsonKey []byte
+	// rewrite records whether filtering must replace the request key with jsonKey.
+	rewrite bool
+	// direct records whether identity decoding is required to select this field.
+	direct bool
+	// quoted records whether the string option requires quoted scalar input.
+	quoted bool
 }
 
 // jsonTagInfo is the parsed JSON tag used by every exact-binding path.
@@ -475,7 +486,7 @@ func bindableTaggedStructField(field reflect.StructField, tag jsonTagInfo) bool 
 // computeJSONStructFields mirrors encoding/json breadth-first field
 // promotion, then applies exact bind names. Shallower members dominate deeper
 // ones; equal-depth members conflict unless one name came from a JSON tag.
-func computeJSONStructFields(t reflect.Type) map[string]reflect.Type {
+func computeJSONStructFields(t reflect.Type) map[string]*jsonFieldCandidate {
 	// jsonEmbeddedType is one anonymous struct queued for the next breadth level.
 	type jsonEmbeddedType struct {
 		// typ is the embedded struct type to scan.
@@ -522,10 +533,24 @@ func computeJSONStructFields(t reflect.Type) map[string]reflect.Type {
 					continue
 				}
 				candidate := jsonFieldCandidate{
-					name:   name,
-					index:  index,
-					typ:    field.Type,
-					tagged: tagged,
+					name: name, index: index, typ: field.Type, tagged: tagged,
+					jsonName: name,
+				}
+				if !tagged {
+					candidate.jsonName = field.Name
+				}
+				quotedType := field.Type
+				if quotedType.Name() == "" && quotedType.Kind() == reflect.Pointer {
+					quotedType = quotedType.Elem()
+				}
+				if tag.stringOption {
+					switch quotedType.Kind() {
+					case reflect.Bool, reflect.String,
+						reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+						reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+						reflect.Float32, reflect.Float64:
+						candidate.quoted = true
+					}
 				}
 				candidates = append(candidates, candidate)
 				if count[embedded.typ] > 1 {
@@ -537,18 +562,53 @@ func computeJSONStructFields(t reflect.Type) map[string]reflect.Type {
 		}
 	}
 
-	slices.SortFunc(candidates, compareJSONFieldCandidates)
+	standardCandidates := slices.Clone(candidates)
+	for i := range standardCandidates {
+		standardCandidates[i].name = standardCandidates[i].jsonName
+	}
+	standard := selectJSONFields(standardCandidates)
+	ordered := make([]*jsonFieldCandidate, 0, len(standard))
+	for _, field := range standard {
+		ordered = append(ordered, field)
+	}
+	slices.SortFunc(ordered, func(a, b *jsonFieldCandidate) int {
+		return slices.Compare(a.index, b.index)
+	})
+	folded := make(map[string]*jsonFieldCandidate, len(standard))
+	for _, field := range ordered {
+		key := foldBindName(field.name)
+		if folded[key] == nil {
+			folded[key] = field
+		}
+	}
+	lookup := selectJSONFields(candidates)
+	for name, field := range lookup {
+		selected := standard[name]
+		if selected == nil {
+			selected = folded[foldBindName(name)]
+		}
+		field.rewrite = selected == nil || !slices.Equal(selected.index, field.index)
+		if field.rewrite {
+			selected = standard[field.jsonName]
+			field.direct = selected == nil || !slices.Equal(selected.index, field.index)
+			field.jsonKey, _ = json.Marshal(field.jsonName)
+		}
+	}
+	return lookup
+}
 
-	lookup := make(map[string]reflect.Type, len(candidates))
+func selectJSONFields(candidates []jsonFieldCandidate) map[string]*jsonFieldCandidate {
+	slices.SortFunc(candidates, compareJSONFieldCandidates)
+	lookup := make(map[string]*jsonFieldCandidate, len(candidates))
 	for start := 0; start < len(candidates); {
 		end := start + 1
 		for end < len(candidates) && candidates[end].name == candidates[start].name {
 			end++
 		}
-		first := candidates[start]
+		first := &candidates[start]
 		if end-start == 1 || len(first.index) != len(candidates[start+1].index) ||
 			first.tagged != candidates[start+1].tagged {
-			lookup[first.name] = first.typ
+			lookup[first.name] = first
 		}
 		start = end
 	}
