@@ -664,7 +664,8 @@ func abortResponseSerialization(logger Logger, err error) {
 func (c *Context) stageHandlerResult(result reflect.Value) {
 	// Retain the raw return; Result boxes it only if a middleware asks.
 	c.ret = result
-	// A body write owns the response; a header-only Flush still permits return-value writeback.
+	// A body write owns the response, so return-value serializers and their side effects are skipped;
+	// a header-only Flush still permits return-value writeback.
 	if c.writer.hijacked() || c.writer.written() || !bodyAllowedForStatus(c.writer.status()) {
 		c.writer.writeHeader()
 		c.handled = true
