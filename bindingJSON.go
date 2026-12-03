@@ -632,7 +632,8 @@ func unmarshalJSONExact(data []byte, dst reflect.Value) error {
 		return json.Unmarshal(filtered, dst.Addr().Interface())
 	}
 	// A standard-library-hidden field cannot be reached by rewriting its key.
-	decoder := jsonIdentityDecoder{jsonExactParser: jsonExactParser{data: data}}
+	parser := jsonExactParser{data: data}
+	decoder := jsonIdentityDecoder{jsonExactParser: parser}
 	decoder.index = skipJSONSpace(data, 0)
 	if err := decoder.valueInto(dst, false); err != nil {
 		return err
@@ -752,7 +753,7 @@ func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, o
 	if !wrapper.Elem().Field(1).Bool() {
 		return err
 	}
-	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
+	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 		typeErr.Offset += int64(offset - 5)
 		typeErr.Field = strings.TrimPrefix(strings.TrimPrefix(typeErr.Field, "v"), ".")
 		if d.fieldPath != "" {
@@ -808,6 +809,8 @@ func (d *jsonIdentityDecoder) valueInto(dst reflect.Value, quoted bool) error {
 		if d.data[d.index] == '[' {
 			return d.arrayInto(dst)
 		}
+	default:
+		return d.rawInto(dst, false)
 	}
 	return d.rawInto(dst, false)
 }
@@ -1447,7 +1450,7 @@ func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 	return changed
 }
 
-// scanKey requires validated JSON at a string start; it consumes the string and reports escapes.
+// scanKey expects validated JSON at a string start; it consumes the string and reports escapes.
 func (p *jsonExactParser) scanKey() ([]byte, bool) {
 	start := p.index
 	p.index++

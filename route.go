@@ -158,8 +158,9 @@ type routeHandler struct {
 // Grammar: a path consists of slash-separated segments. A segment is either a
 // literal or a variable written as :name or {name}; both forms bind identically.
 // The marker must lead the segment and appear exactly once: no nesting such as
-// :: or {{, no marker in the middle as in a:b or a{b, no empty name as in a lone
-// colon or {}, and braces must be paired. Variable names must be non-keyword Go
+// doubled colons or doubled opening braces, no marker after a literal prefix,
+// no empty name as in a lone colon or an empty variable marker, and braces must
+// be paired. Variable names must be non-keyword Go
 // identifiers and unique within the path: one name identifies one position.
 // Paths exceeding maxRoutePathSegments are rejected
 // before full allocation. Any violation aborts startup; the reason is logged
@@ -204,7 +205,7 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 		}
 
 		// The name has to be usable as a Go parameter name, or it could never
-		// match any handler argument: a stray character in :id} would register
+		// match any handler argument: a stray closing brace in a variable segment would register
 		// silently and bind the zero value on every request.
 		if meta.isVar {
 			if !isGoIdentifier(meta.paramName) {
@@ -386,7 +387,7 @@ func (e *engine) routeContentType(
 				return textPlainCharset
 			}
 		}
-		// Without an error implementation, reject any, other interfaces, chan, func, and unsafe.Pointer, even via pointers.
+		// Without an error implementation, reject any, other interfaces, channels, functions, and unsafe.Pointer, even via pointers.
 		e.failStartup(fmt.Sprintf("unsupported handler return type for %s %s: %s", methodName, path, t.Out(0)))
 		return empty
 	}

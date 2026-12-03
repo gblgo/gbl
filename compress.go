@@ -66,7 +66,7 @@ const (
 // the body only when the compressed data is smaller and sets Content-Encoding:
 // gzip. A successful replacement also removes length, digest and range metadata
 // tied to the plaintext bytes (preserving existing Content-Range for 416) and
-// weakens a strong ETag. NoCompression explicitly requests store-only gzip and
+// weakens a strong Etag. NoCompression explicitly requests store-only gzip and
 // keeps that behavior. Every response
 // passing through also gains Vary: Accept-Encoding, whether compressed or not:
 // whether a cached representation fits depends on the client encoding, so

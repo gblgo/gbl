@@ -550,6 +550,8 @@ func computeJSONStructFields(t reflect.Type) map[string]*jsonFieldCandidate {
 						reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 						reflect.Float32, reflect.Float64:
 						candidate.quoted = true
+					default:
+						// Other kinds do not support the string option.
 					}
 				}
 				candidates = append(candidates, candidate)

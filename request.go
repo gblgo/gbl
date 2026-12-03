@@ -44,7 +44,7 @@ func validMultipartBoundaryToken(boundary string) bool {
 	}
 	for i := range len(boundary) {
 		c := boundary[i]
-		// MIME tspecials require quoting even when valid in a boundary.
+		// MIME special characters require quoting even when valid in a boundary.
 		switch {
 		case c >= 'a' && c <= 'z',
 			c >= 'A' && c <= 'Z',

@@ -117,6 +117,8 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 				return typeRecognitionError, textPlainCharset
 			}
 			return data, applicationJsonCharset
+		default:
+			// Other kinds continue through pointer and interface unwrapping.
 		}
 		return errorWritebackDepth(elem.Interface(), depth+1)
 	case reflect.Bool:
