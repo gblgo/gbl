@@ -468,11 +468,13 @@ func (e *engine) freezeRouteChain(group *routeGroup) []HandlerFunc {
 
 // insertCompiledRoute publishes a static route or delegates dynamic insertion to the segment tree.
 //
-// 静态路由只写入 staticRoutes，不进入动态树；匹配时先查静态 map，所以静态与动态
-// 无论注册顺序都能共存，且静态路由始终优先（TestRouteStaticAndDynamicPriority
-// 覆盖两种注册顺序）。这是有意的契约：纯静态路径不必在树中维护节点，匹配也走
-// O(1) 的 map 快路径；动态树内的 findEquivalentRoute 只负责动态 VS 动态的结构
-// 重叠。因此这里不做静态 VS 动态冲突检查，不存在注册顺序决定的成败差异。
+// Static routes are stored only in staticRoutes and never enter the dynamic
+// tree. Matching checks the static map first, so static and dynamic routes
+// coexist regardless of registration order and static routes always win.
+// This keeps pure static paths out of the tree and gives them an O(1) map
+// lookup. findEquivalentRoute only detects structural overlaps between
+// dynamic routes. No static-versus-dynamic conflict check is needed here, so
+// registration order cannot decide whether insertion succeeds.
 func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 	segmentMetas []segmentMeta, handler *routeHandler) {
 	for _, seg := range segmentMetas {
@@ -530,6 +532,12 @@ func isMethodExpressionName(name string, receiverType reflect.Type) bool {
 // additional dot-delimited prefix while retaining the complete type identity.
 func runtimeReceiverHasIdentity(runtimeReceiver, identity string) bool {
 	return runtimeReceiver == identity || strings.HasSuffix(runtimeReceiver, "."+identity)
+}
+
+// resolveParamNames recovers handler parameter names from DWARF.
+func (e *engine) resolveParamNames(v reflect.Value) ([]string, bool, string, string) {
+	names, resolved, ambiguous := e.lookupParamNamesDWARF(v)
+	return names, resolved, ambiguous, "DWARF"
 }
 
 // lookupParamNamesDWARF recovers handler parameter names only from binary DWARF.
