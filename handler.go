@@ -187,7 +187,11 @@ func cleanupMultipart(r *http.Request) {
 func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, path string) {
 	allowed := e.allowFor(path)
 	if len(allowed) == 0 {
-		abort(http.StatusNotFound, http.StatusText(http.StatusNotFound))
+		e.writeResponseAbort(rw, responseAbort{
+			status: http.StatusNotFound,
+			body:   http.StatusText(http.StatusNotFound),
+		})
+		return
 	}
 
 	rw.Header().Set(allow, strings.Join(allowed, headerComma))
@@ -200,7 +204,10 @@ func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, pat
 		return
 	}
 
-	abort(http.StatusMethodNotAllowed, http.StatusText(http.StatusMethodNotAllowed))
+	e.writeResponseAbort(rw, responseAbort{
+		status: http.StatusMethodNotAllowed,
+		body:   http.StatusText(http.StatusMethodNotAllowed),
+	})
 }
 
 // writeRequestError maps a request failure to a client-safe response. Explicit
