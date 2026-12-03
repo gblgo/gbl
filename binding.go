@@ -46,13 +46,12 @@ func acquireParams(n int) (*[]reflect.Value, []reflect.Value) {
 	if cap(params) < n {
 		params = make([]reflect.Value, n)
 	}
-	params = params[:n]
-	clear(params)
-	return bufPool, params
+	// New storage is zeroed; releaseParams clears every populated slot before pooling.
+	return bufPool, params[:n]
 }
 
-// releaseParams zeroes the argument slice (so it pins no request value) and
-// returns it to the pool.
+// releaseParams zeroes the argument slice (so it pins no request value), pooling
+// it only within maxPooledParamsCapacity and otherwise dropping the cleared storage.
 func releaseParams(bufPool *[]reflect.Value, params []reflect.Value) {
 	clear(params)
 	if cap(params) > maxPooledParamsCapacity {

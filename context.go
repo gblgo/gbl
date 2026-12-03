@@ -278,6 +278,12 @@ func (c *Context) PathParam(name string) string {
 		return empty
 	}
 	if c.params == nil {
+		// Small routes avoid building a map; larger routes retain cached repeated lookups.
+		if len(c.pathValues.params) <= 4 {
+			src := nameSources{path: c.pathValues}
+			value, _ := src.pathGet(name)
+			return value
+		}
 		c.params = pathParamsPool.Get().(map[string]string)
 		for i, param := range c.pathValues.params {
 			c.params[param.name] = c.pathValues.values[i]
