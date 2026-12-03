@@ -209,14 +209,15 @@ func parseRequestParameters(
 
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:
 		// The complete body is decoded for the native Request views, while the
-		// pooled binding form selects only planned keys from the same owned buffer.
-		// This avoids a second query parse and a second body copy.
+		// pooled binding form selects only planned keys from the same immutable
+		// body string. This avoids a second query parse and keeps the mutable read
+		// buffer available for pooling.
 		form = acquirePooledForm(keyCount)
 		if err := form.readURLEncodedBody(r); err != nil {
 			releasePooledForm(form)
 			return nil, nil, nil, false, classifyBodyReadError(err)
 		}
-		postForm, parseErr := form.parseNativeAndSelected(keySet, selective)
+		postForm, nativeCount, parseErr := form.parseNativeAndSelected(keySet, selective)
 		if parseErr != nil {
 			releasePooledForm(form)
 			return nil, nil, nil, false, &requestClientError{err: parseErr}
@@ -224,7 +225,7 @@ func parseRequestParameters(
 		r.PostForm = postForm
 		// URL-encoded parsing keeps body values before query values in Request.Form.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(postForm)))
-		appendFormValues(r.Form, postForm)
+		appendFormValuesSize(r.Form, postForm, nativeCount)
 		if selective {
 			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
 				releasePooledForm(form)

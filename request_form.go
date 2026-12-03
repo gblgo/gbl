@@ -17,18 +17,6 @@ import (
 
 // This file holds pooled query/form parsing and exact key selection.
 
-// mergeSelectedFormInPlace adds query-only fields to a selected body map.
-// Request.Form and Request.PostForm are separate full views owned by net/http
-// conventions; this helper only serves the binding selection.
-func mergeSelectedFormInPlace(query, body url.Values) url.Values {
-	for key, values := range query {
-		if _, exists := body[key]; !exists {
-			body[key] = values
-		}
-	}
-	return body
-}
-
 // cloneFormValues copies a native form map and every value slice.
 func cloneFormValues(values url.Values) url.Values {
 	cloned := make(url.Values, len(values))
@@ -49,22 +37,6 @@ var errQueryParameterLimit = errors.New("number of URL query parameters exceeded
 // consistently for URL queries and urlencoded bodies.
 var errQuerySemicolon = errors.New("invalid semicolon separator in query")
 
-// validPercentEscapes reports whether every '%' starts a two-digit hex escape.
-// It lets the selective query path reject malformed percent escapes in unrelated
-// values without decoding them, preserving the zero-allocation noise fast path.
-func validPercentEscapes(raw string) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '%' {
-			continue
-		}
-		if i+2 >= len(raw) || !isHexDigit(raw[i+1]) || !isHexDigit(raw[i+2]) {
-			return false
-		}
-		i += 2
-	}
-	return true
-}
-
 // isHexDigit reports whether b is an ASCII hexadecimal digit.
 func isHexDigit(b byte) bool {
 	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
@@ -74,20 +46,36 @@ func isHexDigit(b byte) bool {
 // syntax that urlencoded bodies have historically refused: semicolons and
 // invalid percent escapes. It validates values for every pair, including ones
 // the selective binding does not want, so query and body parsing agree on what
-// counts as a malformed request.
-func splitStrictQueryPair(part string) (rawKey, rawValue string, err error) {
+// counts as a malformed request. One scan of the whole part replaces validating
+// each side separately and also reports whether any '%' or '+' escape is
+// present: plain pairs need no url.QueryUnescape call at all, so strictness
+// costs a single pass instead of a re-scan of both sides.
+func splitStrictQueryPair(part string) (rawKey, rawValue string, plain bool, err error) {
 	if strings.Contains(part, ";") {
-		return empty, empty, errQuerySemicolon
+		return empty, empty, false, errQuerySemicolon
 	}
 	rawKey, rawValue, _ = strings.Cut(part, "=")
-	if !validPercentEscapes(rawKey) || !validPercentEscapes(rawValue) {
-		// Reuse net/url's exact error text on the cold invalid path.
-		if _, err = url.QueryUnescape(rawKey); err == nil {
-			_, err = url.QueryUnescape(rawValue)
+	// A valid percent escape consumes two hexadecimal digits, and '=' is neither,
+	// so no '%' window that spans the cut can change either side's verdict: the
+	// whole-part scan is equivalent to the two per-side scans.
+	plain = true
+	for i := 0; i < len(part); i++ {
+		switch part[i] {
+		case '%':
+			if i+2 >= len(part) || !isHexDigit(part[i+1]) || !isHexDigit(part[i+2]) {
+				// Reuse net/url's exact error text on the cold invalid path.
+				if _, err = url.QueryUnescape(rawKey); err == nil {
+					_, err = url.QueryUnescape(rawValue)
+				}
+				return empty, empty, false, err
+			}
+			plain = false
+			i += 2
+		case '+':
+			plain = false
 		}
-		return empty, empty, err
 	}
-	return rawKey, rawValue, nil
+	return rawKey, rawValue, plain, nil
 }
 
 // queryWithinParameterLimit applies the shared query limit with a short-input fast path.
@@ -143,8 +131,39 @@ func appendQueryValues(dst url.Values, raw string) error {
 
 // appendFormValues appends every source value while preserving field order.
 func appendFormValues(dst, src url.Values) {
+	if len(dst) != 0 {
+		for key, values := range src {
+			dst[key] = append(dst[key], values...)
+		}
+		return
+	}
+	total := 0
+	for _, values := range src {
+		total += len(values)
+	}
+	appendFormValuesSize(dst, src, total)
+}
+
+// appendFormValuesSize copies a source with a known value count into an empty
+// destination. Disjoint slices share one allocation, so later appends cannot
+// overwrite a neighboring field.
+func appendFormValuesSize(dst, src url.Values, total int) {
+	if total == 0 {
+		for key := range src {
+			dst[key] = nil
+		}
+		return
+	}
+	arena := make([]string, total)
 	for key, values := range src {
-		dst[key] = append(dst[key], values...)
+		if len(values) == 0 {
+			dst[key] = nil
+			continue
+		}
+		end := len(arena) - len(values)
+		dst[key] = arena[end:len(arena):len(arena)]
+		copy(dst[key], values)
+		arena = arena[:end]
 	}
 }
 
@@ -239,17 +258,18 @@ func (it *queryIterator) nextDecodedStrict() (string, string, bool, error) {
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, err := splitStrictQueryPair(part)
+		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
 		if err != nil {
 			return empty, empty, false, err
 		}
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil {
-			return empty, empty, false, err
-		}
-		value, err := url.QueryUnescape(rawValue)
-		if err != nil {
-			return empty, empty, false, err
+		key, value := rawKey, rawValue
+		if !plain {
+			if key, err = url.QueryUnescape(rawKey); err != nil {
+				return empty, empty, false, err
+			}
+			if value, err = url.QueryUnescape(rawValue); err != nil {
+				return empty, empty, false, err
+			}
 		}
 		return key, value, true, nil
 	}
@@ -257,7 +277,7 @@ func (it *queryIterator) nextDecodedStrict() (string, string, bool, error) {
 
 // nextSelected returns only decoded pairs present in keys and rejects malformed
 // syntax anywhere in the query. Unselected values are validated by
-// validPercentEscapes without being decoded, so strictness does not add an
+// splitStrictQueryPair without being decoded, so strictness does not add an
 // allocation for unrelated escaped noise.
 func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool, error) {
 	for {
@@ -268,20 +288,24 @@ func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool,
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, err := splitStrictQueryPair(part)
+		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
 		if err != nil {
 			return empty, empty, false, err
 		}
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil {
-			return empty, empty, false, err
+		key := rawKey
+		if !plain {
+			if key, err = url.QueryUnescape(rawKey); err != nil {
+				return empty, empty, false, err
+			}
 		}
 		if _, wanted := keys[key]; !wanted {
 			continue
 		}
-		value, err := url.QueryUnescape(rawValue)
-		if err != nil {
-			return empty, empty, false, err
+		value := rawValue
+		if !plain {
+			if value, err = url.QueryUnescape(rawValue); err != nil {
+				return empty, empty, false, err
+			}
 		}
 		return key, value, true, nil
 	}
@@ -489,25 +513,29 @@ func (form *pooledForm) parseOwned(keys requestKeySet) error {
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, err := splitStrictQueryPair(part)
+		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
 		if err != nil {
 			return err
 		}
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil {
-			return err
+		key := rawKey
+		if !plain {
+			if key, err = url.QueryUnescape(rawKey); err != nil {
+				return err
+			}
 		}
 		if _, ok := keys[key]; !ok {
 			continue
 		}
-		if !strings.ContainsAny(rawKey, "%+") {
+		if plain || !strings.ContainsAny(rawKey, "%+") {
 			form.bodyRetained = true
 		}
-		value, err := url.QueryUnescape(rawValue)
-		if err != nil {
-			return err
+		value := rawValue
+		if !plain {
+			if value, err = url.QueryUnescape(rawValue); err != nil {
+				return err
+			}
 		}
-		if !strings.ContainsAny(rawValue, "%+") {
+		if plain || !strings.ContainsAny(rawValue, "%+") {
 			form.bodyRetained = true
 		}
 		form.appendValue(key, value)
@@ -515,40 +543,132 @@ func (form *pooledForm) parseOwned(keys requestKeySet) error {
 	return nil
 }
 
-// parseNativeAndSelected decodes the complete urlencoded body once for the
-// native Request.PostForm view and, when requested, the independent binding
-// selection. Strings may alias the form-owned buffer, so release drops it.
+// nativeStackKeys bounds keys stored in the stack-backed native form path.
+const nativeStackKeys = 16
+
+// maxNativeStackBody bounds body bytes handled by the stack-backed native path.
+const maxNativeStackBody = 4 << 10
+
+// nativeStackSlotCap bounds repeated values stored per stack-backed native key.
+const nativeStackSlotCap = 2
+
+// parseNativeAndSelected decodes the complete urlencoded body for the native
+// Request.PostForm view and, when requested, the independent binding selection.
+// Small forms use stack-backed scratch slices and one native value arena; larger
+// forms spill additional keys to a map. Plain strings alias one immutable body
+// string, so the mutable read buffer remains poolable after release.
 func (form *pooledForm) parseNativeAndSelected(
 	keys requestKeySet, selective bool,
-) (url.Values, error) {
-	form.bodyRetained = true
-	raw := unsafe.String(unsafe.SliceData(form.body), len(form.body))
+) (url.Values, int, error) {
+	raw := string(form.body)
 	if !queryWithinParameterLimit(raw) {
-		return nil, errors.New("number of URL query parameters exceeded limit")
+		return nil, 0, errors.New("number of URL query parameters exceeded limit")
 	}
-	values := make(url.Values)
+	if len(raw) > maxNativeStackBody {
+		return form.parseNativeAndSelectedGeneral(raw, keys, selective)
+	}
+	var keySlots [nativeStackKeys]string
+	var valueSlots [nativeStackKeys][]string
+	var stackArena [nativeStackKeys * nativeStackSlotCap]string
+	stackUsed := 0
+	unique := 0
+	var overflow url.Values
+	count := 0
 	iterator := queryIterator{raw: raw}
 	for {
 		part, ok := iterator.next()
 		if !ok {
-			return values, nil
+			break
 		}
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, err := splitStrictQueryPair(part)
+		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		key, err := url.QueryUnescape(rawKey)
-		if err != nil {
-			return nil, err
+		key, value := rawKey, rawValue
+		if !plain {
+			// splitStrictQueryPair already validated every percent escape.
+			key, _ = url.QueryUnescape(rawKey)
+			value, _ = url.QueryUnescape(rawValue)
 		}
-		value, err := url.QueryUnescape(rawValue)
+		slot := -1
+		for index := 0; index < unique; index++ {
+			if keySlots[index] == key {
+				slot = index
+				break
+			}
+		}
+		if slot >= 0 {
+			valueSlots[slot] = append(valueSlots[slot], value)
+		} else if unique < len(keySlots) {
+			keySlots[unique] = key
+			end := stackUsed + nativeStackSlotCap
+			valueSlots[unique] = stackArena[stackUsed:stackUsed:end]
+			valueSlots[unique] = append(valueSlots[unique], value)
+			stackUsed = end
+			unique++
+		} else {
+			if overflow == nil {
+				overflow = make(url.Values)
+			}
+			overflow[key] = append(overflow[key], value)
+		}
+		count++
+		if selective {
+			if _, ok := keys[key]; ok {
+				form.appendValue(key, value)
+			}
+		}
+	}
+	values := make(url.Values, unique+len(overflow))
+	arena := make([]string, count)
+	offset := 0
+	for index := 0; index < unique; index++ {
+		entries := valueSlots[index]
+		copy(arena[offset:], entries)
+		end := offset + len(entries)
+		values[keySlots[index]] = arena[offset:end:end]
+		offset = end
+	}
+	for key, entries := range overflow {
+		copy(arena[offset:], entries)
+		end := offset + len(entries)
+		values[key] = arena[offset:end:end]
+		offset = end
+	}
+	return values, count, nil
+}
+
+// parseNativeAndSelectedGeneral decodes bodies too large for the stack-backed
+// path directly into native value slices.
+func (form *pooledForm) parseNativeAndSelectedGeneral(
+	raw string, keys requestKeySet, selective bool,
+) (url.Values, int, error) {
+	values := make(url.Values)
+	count := 0
+	iterator := queryIterator{raw: raw}
+	for {
+		part, ok := iterator.next()
+		if !ok {
+			return values, count, nil
+		}
+		if part == empty {
+			continue
+		}
+		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		key, value := rawKey, rawValue
+		if !plain {
+			// splitStrictQueryPair already validated every percent escape.
+			key, _ = url.QueryUnescape(rawKey)
+			value, _ = url.QueryUnescape(rawValue)
 		}
 		values[key] = append(values[key], value)
+		count++
 		if selective {
 			if _, ok := keys[key]; ok {
 				form.appendValue(key, value)
