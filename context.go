@@ -102,8 +102,6 @@ type Context struct {
 	handled bool
 	// SSE routes own their response and skip automatic return-value writeback.
 	skipWriteback bool
-	// compressTried prevents stacked middleware from repeating deflate work.
-	compressTried bool
 	// bodyParsed prevents installing replay after terminal parameter parsing.
 	bodyParsed bool
 }
@@ -146,7 +144,6 @@ func (c *Context) clearReferences() {
 	c.method = 0
 	c.handled = false
 	c.skipWriteback = false
-	c.compressTried = false
 	c.bodyParsed = false
 }
 

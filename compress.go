@@ -120,13 +120,10 @@ func compress(level int) HandlerFunc {
 	}
 
 	return func(c *Context) {
-		// Mark direct writes too, then restore the marker after middleware or the
-		// handler has had a chance to replace the Vary field.
+		c.writer.(*pooledResponseWriter).varyAcceptEncoding = true
 		ensureVaryAcceptEncoding(c.writer.Header())
 
 		c.Next()
-
-		ensureVaryAcceptEncoding(c.writer.Header())
 
 		// Only compress if the handler produced a result and nothing wrote yet
 		if c.chainStopped() || !c.handled || c.writer.written() || c.writer.flushed() ||
@@ -151,12 +148,11 @@ func compress(level int) HandlerFunc {
 			return
 		}
 
-		// A stacked Compress must not repeat deflate work after an inner attempt,
-		// whether that attempt succeeded, failed or produced a larger body.
-		if c.writer.Header().Get(contentEncoding) != empty || c.compressTried {
+		// SetCompress installs at most one engine-wide instance. An existing
+		// Content-Encoding marks an already encoded response and skips compression.
+		if c.writer.Header().Get(contentEncoding) != empty {
 			return
 		}
-		c.compressTried = true
 
 		// Compress the response body into a pooled buffer
 		buf := responseBufferPool.Get().(*bytes.Buffer)

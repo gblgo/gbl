@@ -63,6 +63,8 @@ type pooledResponseWriter struct {
 	flushedStatus bool
 	// hijackedStatus records whether Hijack transferred connection ownership.
 	hijackedStatus bool
+	// varyAcceptEncoding records whether compression requires a Vary cache field.
+	varyAcceptEncoding bool
 }
 
 // hijackRegistry tracks connections removed from net/http by a successful Hijack.
@@ -304,6 +306,9 @@ func (rw *pooledResponseWriter) writeHeader() {
 	}
 	if rw.statusCode == http.StatusResetContent {
 		rw.Header().Del("Content-Length")
+	}
+	if rw.varyAcceptEncoding {
+		ensureVaryAcceptEncoding(rw.Header())
 	}
 	rw.w.WriteHeader(rw.statusCode)
 }
