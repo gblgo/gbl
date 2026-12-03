@@ -51,14 +51,11 @@ var (
 	loggerFailureReporting bool
 	// loggerFailureDone is closed after the active diagnostic has been written.
 	loggerFailureDone chan struct{}
-	// loggerFailureOpenFile isolates diagnostic file creation for failure-injection tests.
-	loggerFailureOpenFile = func(path string) (io.WriteCloser, error) {
-		return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	}
-	// loggerFailureCreateTemp creates the temp-directory fallback diagnostic. The
-	// fresh O_EXCL 0600 file cannot follow a pre-existing symlink, unlike a fixed
-	// name opened with O_APPEND in a shared temp directory.
+	// loggerFailureCreateTemp exclusively creates a diagnostic file so a
+	// pre-existing symlink, hard link, or fixed-name replacement is never opened.
 	loggerFailureCreateTemp = os.CreateTemp
+	// loggerFailureWrite isolates diagnostic writes for failure-injection tests.
+	loggerFailureWrite = writeLoggerFailureTo
 	// loggerFatal is the non-returning custom Logger failure path. Tests replace
 	// it to observe the requested status without terminating the test process.
 	loggerFatal = os.Exit
@@ -141,41 +138,39 @@ func reportLoggerFailure(failure *loggerFailure) {
 	}
 }
 
-// writeLoggerFailureFile appends one diagnostic beside the running executable and
+// writeLoggerFailureFile creates one diagnostic beside the running executable and
 // falls back to a fresh file in the system temp directory. The executable
 // directory is unwritable in read-only container images and mounted volumes, and
 // losing the diagnostic there would hide the failure that is terminating the
-// process. A successful fallback reports where it went; stderr remains the last
-// resort when neither location is writable.
+// process. Both locations use exclusive creation and never reopen a fixed path.
+// A successful fallback reports where it went; stderr remains the last resort
+// when neither location is writable.
 func writeLoggerFailureFile(message string) error {
-	executable, err := osExecutable()
-	if err == nil {
-		path := filepath.Join(filepath.Dir(executable), loggerFailureFileName)
-		err = writeLoggerFailureAt(path, message)
-		if err == nil {
+	var firstErr error
+	if executable, err := osExecutable(); err == nil {
+		dir := filepath.Dir(executable)
+		file, createErr := loggerFailureCreateTemp(dir, loggerFailureFileName+".*")
+		if createErr != nil {
+			firstErr = createErr
+		} else if writeErr := loggerFailureWrite(file, message); writeErr != nil {
+			firstErr = writeErr
+		} else {
+			_, _ = io.WriteString(os.Stderr, "gbl logger diagnostic written to "+file.Name()+"\n")
 			return nil
 		}
+	} else {
+		firstErr = err
 	}
 
 	file, tempErr := loggerFailureCreateTemp(empty, loggerFailureFileName+".*")
 	if tempErr != nil {
-		return errors.Join(err, tempErr)
+		return errors.Join(firstErr, tempErr)
 	}
-	if writeErr := writeLoggerFailureTo(file, message); writeErr != nil {
-		return errors.Join(err, writeErr)
+	if writeErr := loggerFailureWrite(file, message); writeErr != nil {
+		return errors.Join(firstErr, writeErr)
 	}
 	_, _ = io.WriteString(os.Stderr, "gbl logger diagnostic written to "+file.Name()+"\n")
 	return nil
-}
-
-// writeLoggerFailureAt appends one complete diagnostic to path through the
-// injectable open seam.
-func writeLoggerFailureAt(path, message string) error {
-	file, err := loggerFailureOpenFile(path)
-	if err != nil {
-		return err
-	}
-	return writeLoggerFailureTo(file, message)
 }
 
 // writeLoggerFailureTo writes the diagnostic and always closes the file.
