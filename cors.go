@@ -6,6 +6,7 @@ package gbl
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -45,8 +46,8 @@ const (
 	corsMethodNotAllowed = "CORS method not allowed"
 	// rejection reason: header outside AllowedHeaders
 	corsHeaderNotAllowed = "CORS header not allowed"
-	// lists up to this size are scanned with EqualFold to avoid lowercasing allocations
-	corsLinearScanLimit = 8
+	// lists larger than this size use precomputed maps for lookup
+	corsLinearScanLimit = 4
 	// maximum accepted Access-Control-Request-Headers tokens per preflight
 	corsMaxPreflightHeaders = 128
 )
@@ -93,7 +94,63 @@ func (cc *CorsConfig) validate() error {
 			}
 		}
 	}
+	for i, origin := range cc.AllowedOrigins {
+		if !validCORSOrigin(origin) {
+			return fmt.Errorf("gbl: invalid CORS config: AllowedOrigins[%d] is not a valid origin", i)
+		}
+	}
+	if err := validateCORSTokenList("AllowedMethods", cc.AllowedMethods); err != nil {
+		return err
+	}
+	if err := validateCORSTokenList("AllowedHeaders", cc.AllowedHeaders); err != nil {
+		return err
+	}
+	return validateCORSTokenList("ExposedHeaders", cc.ExposedHeaders)
+}
+
+// validCORSOrigin rejects empty values and characters that cannot occur in an
+// Origin field without imposing URL parsing or changing exact-match semantics.
+func validCORSOrigin(origin string) bool {
+	if origin == empty {
+		return false
+	}
+	for i := range len(origin) {
+		if origin[i] <= ' ' || origin[i] == 0x7f || origin[i] == ',' {
+			return false
+		}
+	}
+	return true
+}
+
+// validateCORSTokenList applies the HTTP token grammar shared by methods and
+// header field names. The wildcard remains valid for header lists.
+func validateCORSTokenList(field string, values []string) error {
+	for i, value := range values {
+		if !validHTTPToken(value) {
+			return fmt.Errorf("gbl: invalid CORS config: %s[%d] is not a valid HTTP token", field, i)
+		}
+	}
 	return nil
+}
+
+// validHTTPToken reports whether value contains only RFC 9110 tchar bytes.
+func validHTTPToken(value string) bool {
+	if value == empty {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // SetCorsConfig installs the CORS configuration on the default engine; Run
@@ -127,11 +184,6 @@ func (e *engine) useCors(cc *CorsConfig) {
 		return
 	}
 	if cc != nil {
-		if err := cc.validate(); err != nil {
-			unlock()
-			e.failStartup(err)
-			return
-		}
 		owned := *cc
 		owned.AllowedOrigins = slices.Clone(cc.AllowedOrigins)
 		for i := range owned.AllowedOrigins {
@@ -142,7 +194,18 @@ func (e *engine) useCors(cc *CorsConfig) {
 			owned.AllowedMethods[i] = strings.ToUpper(strings.TrimSpace(owned.AllowedMethods[i]))
 		}
 		owned.AllowedHeaders = slices.Clone(cc.AllowedHeaders)
+		for i := range owned.AllowedHeaders {
+			owned.AllowedHeaders[i] = strings.TrimSpace(owned.AllowedHeaders[i])
+		}
 		owned.ExposedHeaders = slices.Clone(cc.ExposedHeaders)
+		for i := range owned.ExposedHeaders {
+			owned.ExposedHeaders[i] = strings.TrimSpace(owned.ExposedHeaders[i])
+		}
+		if err := owned.validate(); err != nil {
+			unlock()
+			e.failStartup(err)
+			return
+		}
 		cc = &owned
 	}
 	e.cors = cc
