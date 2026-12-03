@@ -187,7 +187,8 @@ func mergeQueryViews(r *http.Request, native url.Values, selected *pooledForm, k
 		if _, wanted := keys[key]; !wanted {
 			continue
 		}
-		if _, exists := selected.objects[key]; exists {
+		// Only body-owned keys suppress query values, not earlier query entries.
+		if _, exists := r.PostForm[key]; exists {
 			continue
 		}
 		selected.appendValue(key, value)
@@ -343,10 +344,8 @@ type pooledForm struct {
 	sets []*pooledFormValues
 	// body aliases bodyBuffer while form data is being parsed.
 	body []byte
-	// bodyBuffer owns URL-encoded request data and aliased decoded strings.
+	// bodyBuffer owns the mutable URL-encoded request data.
 	bodyBuffer bytes.Buffer
-	// bodyRetained records aliased strings so release drops rather than clears the buffer.
-	bodyRetained bool
 	// valuesExternal records a full view owned by Request instead of the form pool.
 	valuesExternal bool
 	// large marks key counts or body storage that must not be retained by pools.
@@ -372,7 +371,6 @@ func acquirePooledForm(keyCount int) *pooledForm {
 	form.sets = form.sets[:0]
 	form.bodyBuffer.Reset()
 	form.body = form.body[:0]
-	form.bodyRetained = false
 	form.valuesExternal = false
 	form.large = keyCount > maxPooledFormKeys
 	return form
@@ -438,15 +436,9 @@ func releasePooledForm(form *pooledForm) {
 	}
 	clear(form.objects)
 	clear(form.sets)
-	if form.bodyRetained {
-		form.body = nil
-		form.bodyBuffer = bytes.Buffer{}
-		form.bodyRetained = false
-	} else {
-		clear(form.body)
-		form.bodyBuffer.Reset()
-		form.body = form.body[:0]
-	}
+	clear(form.body)
+	form.bodyBuffer.Reset()
+	form.body = form.body[:0]
 	if form.valuesExternal || form.large ||
 		cap(form.sets) > maxPooledFormKeys ||
 		form.bodyBuffer.Cap() > maxPooledFormBytes {
@@ -457,11 +449,10 @@ func releasePooledForm(form *pooledForm) {
 	formPool.Put(form)
 }
 
-// readURLEncodedBody reads directly into storage owned by the pooled form. The
-// buffer is never copied into a second body slice: selected strings may alias it,
-// and release either clears or drops that same backing array. ContentLength only
-// reserves space for small known bodies; larger or unknown bodies grow as bytes
-// arrive.
+// readURLEncodedBody reads directly into storage owned by the pooled form. Native
+// parsing creates one immutable string copy, so release can clear the mutable read
+// buffer. ContentLength only reserves space for small known bodies; larger or
+// unknown bodies grow as bytes arrive.
 func (form *pooledForm) readURLEncodedBody(r *http.Request) error {
 	if r.Body == nil {
 		return nil
@@ -486,61 +477,15 @@ func (form *pooledForm) appendSelectedValues(values url.Values, keys requestKeyS
 	}
 }
 
-// parse decodes selected urlencoded fields from caller-owned data. It copies the
-// body once because the caller may reuse data after this function returns.
-func (form *pooledForm) parse(data []byte, keys requestKeySet) error {
-	if len(keys) == 0 || len(data) == 0 {
-		return nil
-	}
-	if len(data) > maxPooledFormBytes {
-		form.large = true
-	}
-	form.bodyBuffer.Reset()
-	form.bodyBuffer.Grow(len(data))
-	_, _ = form.bodyBuffer.Write(data)
-	form.body = form.bodyBuffer.Bytes()
-	return form.parseOwned(keys)
-}
-
-// parseOwned decodes selected fields from the body buffer owned by the form. Plain keys
-// and values alias that buffer, so bodyRetained records the ownership handoff.
-func (form *pooledForm) parseOwned(keys requestKeySet) error {
-	if len(form.body) > maxPooledFormBytes {
-		form.large = true
-	}
-	text := unsafe.String(unsafe.SliceData(form.body), len(form.body))
-	for part := range strings.SplitSeq(text, "&") {
-		if part == empty {
-			continue
-		}
-		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
-		if err != nil {
-			return err
-		}
-		key := rawKey
-		if !plain {
-			if key, err = url.QueryUnescape(rawKey); err != nil {
-				return err
-			}
-		}
-		if _, ok := keys[key]; !ok {
-			continue
-		}
-		if plain || !strings.ContainsAny(rawKey, "%+") {
-			form.bodyRetained = true
-		}
-		value := rawValue
-		if !plain {
-			if value, err = url.QueryUnescape(rawValue); err != nil {
-				return err
-			}
-		}
-		if plain || !strings.ContainsAny(rawValue, "%+") {
-			form.bodyRetained = true
-		}
-		form.appendValue(key, value)
-	}
-	return nil
+// appendArenaValue copies one complete field into independent selected storage.
+func (form *pooledForm) appendArenaValue(key string, values []string) {
+	owned := make([]string, len(values))
+	copy(owned, values)
+	set := formValueSlicePool.Get().(*pooledFormValues)
+	set.values = nil
+	form.objects[key] = set
+	form.sets = append(form.sets, set)
+	form.values[key] = owned
 }
 
 // nativeStackKeys bounds keys stored in the stack-backed native form path.
@@ -641,18 +586,66 @@ func (form *pooledForm) parseNativeAndSelected(
 	return values, count, nil
 }
 
+// nativeRepeatedMinValues bounds preallocation to genuinely repeated fields.
+const nativeRepeatedMinValues = 16
+
+// nativeRepeatedScanPairs bounds the preliminary search for a repeated raw key.
+const nativeRepeatedScanPairs = 32
+
+// repeatedQueryKey finds a repeated raw key without scanning sparse forms in full.
+func repeatedQueryKey(raw string) (string, int) {
+	iterator := queryIterator{raw: raw}
+	var first, second string
+	firstCount, secondCount := 0, 0
+	for scanned := 0; scanned < nativeRepeatedScanPairs; scanned++ {
+		part, ok := iterator.next()
+		if !ok {
+			break
+		}
+		if part == empty {
+			continue
+		}
+		key, _, _ := strings.Cut(part, "=")
+		switch {
+		case firstCount == 0:
+			first, firstCount = key, 1
+		case key == first:
+			firstCount++
+		case secondCount == 0:
+			second, secondCount = key, 1
+		case key == second:
+			secondCount++
+		}
+	}
+	key, count := first, firstCount
+	if secondCount > count {
+		key, count = second, secondCount
+	}
+	if count < nativeRepeatedMinValues {
+		return empty, 0
+	}
+	return key, count
+}
+
 // parseNativeAndSelectedGeneral decodes bodies too large for the stack-backed
-// path directly into native value slices.
+// path, preallocating only a field repeated within the initial sample.
 func (form *pooledForm) parseNativeAndSelectedGeneral(
 	raw string, keys requestKeySet, selective bool,
 ) (url.Values, int, error) {
+	repeatedRaw, repeatedCount := repeatedQueryKey(raw)
+	var repeatedKey string
+	var repeatedValues []string
+	if repeatedCount != 0 {
+		repeatedKey, _ = url.QueryUnescape(repeatedRaw)
+		repeatedValues = make([]string, 0, repeatedCount)
+	}
 	values := make(url.Values)
 	count := 0
 	iterator := queryIterator{raw: raw}
 	for {
 		part, ok := iterator.next()
 		if !ok {
-			return values, count, nil
+			break
 		}
 		if part == empty {
 			continue
@@ -664,15 +657,38 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 		key, value := rawKey, rawValue
 		if !plain {
 			// splitStrictQueryPair already validated every percent escape.
-			key, _ = url.QueryUnescape(rawKey)
+			if repeatedCount != 0 && rawKey == repeatedRaw {
+				key = repeatedKey
+			} else {
+				key, _ = url.QueryUnescape(rawKey)
+			}
 			value, _ = url.QueryUnescape(rawValue)
 		}
-		values[key] = append(values[key], value)
+		if repeatedCount != 0 && key == repeatedKey {
+			repeatedValues = append(repeatedValues, value)
+		} else {
+			values[key] = append(values[key], value)
+		}
 		count++
-		if selective {
-			if _, ok := keys[key]; ok {
+	}
+	if repeatedCount != 0 {
+		values[repeatedKey] = repeatedValues[:len(repeatedValues):len(repeatedValues)]
+	}
+	if selective {
+		copyRepeated := repeatedCount != 0 && len(repeatedValues) > maxPooledFormValues
+		if copyRepeated {
+			if _, wanted := keys[repeatedKey]; wanted {
+				form.appendArenaValue(repeatedKey, repeatedValues)
+			}
+		}
+		for key := range keys {
+			if copyRepeated && key == repeatedKey {
+				continue
+			}
+			for _, value := range values[key] {
 				form.appendValue(key, value)
 			}
 		}
 	}
+	return values, count, nil
 }
