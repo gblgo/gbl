@@ -155,19 +155,16 @@ const maxTypePointerDepth = 64
 // can allocate for an empty form request.
 const maxFormPointerExpansion = 4096
 
-// maxFormPointerExpansionSteps bounds startup graph traversal independently of node count.
-var maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
+// maxFormPointerExpansionSteps bounds startup graph traversal independently of
+// node count. Tests that need to observe budget exhaustion pass a smaller step
+// budget directly to formPointerExpansion instead of mutating a package global.
+const maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
 
-// validateFormPointerExpansion rejects pointer-to-struct trees whose empty-form
-// allocation would grow exponentially. Recursive back-edges contribute no eager
-// nodes, while non-recursive branches inside a recursive root still count.
-func validateFormPointerExpansion(t reflect.Type) error {
-	_, err := formPointerExpansion(t)
-	return err
-}
-
-// formPointerExpansion returns the eager node count for an empty form request.
-func formPointerExpansion(t reflect.Type) (int, error) {
+// formPointerExpansion returns the eager node count for an empty form request,
+// bounded by the given traversal step budget. The exported-by-default budget
+// keeps the startup check independent of the node limit; a caller under test
+// can shrink it to exercise the traversal guard.
+func formPointerExpansion(t reflect.Type, stepBudget int) (int, error) {
 	memo := make(map[reflect.Type]int)
 	active := make(map[reflect.Type]bool)
 	steps := 0
@@ -176,7 +173,7 @@ func formPointerExpansion(t reflect.Type) (int, error) {
 
 	expansion = func(current reflect.Type) (int, bool) {
 		steps++
-		if steps > maxFormPointerExpansionSteps {
+		if steps > stepBudget {
 			return maxFormPointerExpansion + 1, true
 		}
 		pointers := 0
@@ -196,7 +193,7 @@ func formPointerExpansion(t reflect.Type) (int, error) {
 
 	base = func(current reflect.Type) (int, bool) {
 		steps++
-		if steps > maxFormPointerExpansionSteps {
+		if steps > stepBudget {
 			return maxFormPointerExpansion + 1, true
 		}
 		if active[current] {
@@ -382,13 +379,13 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		case classBind:
 			terminal, ok := derefType(t)
 			if !ok {
-				return plan, fmt.Errorf("recursive pointer type: %s", t)
+				return plan, fmt.Errorf("%w: %s", errRecursivePointerType, t)
 			}
 			plan.businessIndexes = append(plan.businessIndexes, i)
 			plan.pathBindable[i] = !selfDescribing(t)
 			plan.jsonExact[i] = jsonTypeNeedsExactFilter(t)
 			plan.needsParse = true
-			expansion, err := formPointerExpansion(t)
+			expansion, err := formPointerExpansion(t, maxFormPointerExpansionSteps)
 			if err != nil {
 				return plan, err
 			}
@@ -509,17 +506,4 @@ func appendStructQueryKeys(keys requestKeySet, t reflect.Type, visited map[refle
 			keys[field.name] = struct{}{}
 		}
 	}
-}
-
-// newRequestKeySet adapts a plain key slice for direct parser callers. Route
-// handlers keep the set built by prepareKeys and do not take this path.
-func newRequestKeySet(keys []string) requestKeySet {
-	if len(keys) == 0 {
-		return nil
-	}
-	set := make(requestKeySet, len(keys))
-	for _, key := range keys {
-		set[key] = struct{}{}
-	}
-	return set
 }

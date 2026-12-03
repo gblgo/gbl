@@ -5,6 +5,7 @@
 package gbl
 
 import (
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/url"
@@ -15,6 +16,12 @@ import (
 
 // This file holds form/query sources, reflection form binding, uploaded
 // file headers, and scalar text conversion.
+
+// errRecursivePointerType marks exceeded pointer depth in every binder path.
+// Wrapping keeps the published message byte-identical to the previous inline
+// text ("recursive pointer type: %s") while letting callers match with
+// errors.Is instead of comparing strings.
+var errRecursivePointerType = errors.New("recursive pointer type")
 
 // nameSources bundles the three by-name request sources a binder reads. It
 // lives inside the pooled Context, so priming it costs no allocation. Lookups
@@ -74,18 +81,6 @@ func (s *nameSources) filesGet(name string) ([]*multipart.FileHeader, bool) {
 func lookupString(values map[string]string, name string) (string, bool) {
 	value, ok := values[name]
 	return value, ok
-}
-
-// bindFormParameter binds one non-JSON parameter of any kind: pointers stay nil
-// when their source is absent, except that non-recursive struct pointers are
-// allocated for field binding and recursive struct pointers are allocated when
-// a reachable leaf field has data. Structs recurse over their fields, file header
-// types pull from uploaded files, slices/arrays consume repeated values, and
-// scalars take the first value. name is matched exactly.
-func bindFormParameter(t reflect.Type, name string, src *nameSources) (reflect.Value, error) {
-	// state tracks recursion and allocation limits for this binding operation.
-	var state formBindState
-	return bindFormParameterState(t, name, src, &state)
 }
 
 // bindFormParameterState binds a fresh value of type t using the supplied state.
@@ -199,7 +194,7 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 
 	if t.Kind() == reflect.Pointer {
 		if depth >= maxTypePointerDepth {
-			return fmt.Errorf("recursive pointer type: %s", t)
+			return fmt.Errorf("%w: %s", errRecursivePointerType, t)
 		}
 		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct &&
 			isRecursiveStruct(terminal) {
@@ -271,15 +266,6 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 		return nil
 	}
 	return setTextValue(dst, values)
-}
-
-// bindStructFields populates a fresh struct of type t from a precomputed field
-// list, so the request path skips reflection-based field introspection entirely.
-func bindStructFields(t reflect.Type, fields []structField,
-	src *nameSources) (reflect.Value, error) {
-	// state tracks recursion and allocation limits for this binding operation.
-	var state formBindState
-	return bindStructFieldsState(t, fields, src, &state)
 }
 
 // fieldByIndex resolves a promoted field path and allocates nil embedded pointers.
@@ -399,7 +385,7 @@ func bindTextValueDepth(t reflect.Type, values []string, depth int) (reflect.Val
 		return reflect.New(t).Elem(), nil
 	}
 	if t.Kind() == reflect.Pointer && depth >= maxTypePointerDepth {
-		return reflect.Value{}, fmt.Errorf("recursive pointer type: %s", t)
+		return reflect.Value{}, fmt.Errorf("%w: %s", errRecursivePointerType, t)
 	}
 	result := reflect.New(t).Elem()
 	if err := setTextValueDepth(result, values, depth); err != nil {
@@ -418,7 +404,7 @@ func setTextValue(dst reflect.Value, values []string) error {
 func setTextValueDepth(dst reflect.Value, values []string, depth int) error {
 	if dst.Kind() == reflect.Pointer {
 		if depth >= maxTypePointerDepth {
-			return fmt.Errorf("recursive pointer type: %s", dst.Type())
+			return fmt.Errorf("%w: %s", errRecursivePointerType, dst.Type())
 		}
 		if len(values) == 0 {
 			dst.SetZero()

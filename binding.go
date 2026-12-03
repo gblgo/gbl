@@ -185,7 +185,7 @@ func injectedParameters(
 				v = reflect.New(t).Elem()
 			}
 			if fields := plan.structFields[i]; len(fields) > 0 {
-				if err := applyJSONPathOverrides(t, v, fields, src); err != nil {
+				if err := applyJSONPathOverrides(t, v, fields, src, &formState); err != nil {
 					return fmt.Errorf(jsonParameterErrFormat, name, err)
 				}
 			}
@@ -215,8 +215,11 @@ func injectedParameters(
 // standard decoder has populated the struct. Form values remain ignored for JSON.
 // The cached field list supplies promoted index paths, while setTextValue keeps
 // scalar and scalar-pointer conversion identical to path/form binding.
+// The caller supplies the request-wide formBindState so allocations consumed
+// here share the single budget the form and path binders already use, matching
+// the combined startup validation buildBindPlan performs per handler.
 func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
-	fields []structField, src *nameSources) error {
+	fields []structField, src *nameSources, state *formBindState) error {
 	if src.path == nil || len(src.path.params) == 0 || len(fields) == 0 {
 		return nil
 	}
@@ -224,8 +227,7 @@ func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
 	if !ok || terminal.Kind() != reflect.Struct || hasCustomJSONDecoder(terminal) {
 		return nil
 	}
-	var state formBindState
-	needed, err := jsonPathTargetsStruct(terminal, fields, src, &state)
+	needed, err := jsonPathTargetsStruct(terminal, fields, src, state)
 	if err != nil || !needed {
 		return err
 	}
@@ -233,7 +235,7 @@ func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
 	if err != nil {
 		return err
 	}
-	return applyJSONPathFields(root, fields, src, &state)
+	return applyJSONPathFields(root, fields, src, state)
 }
 
 // jsonPathTargetsStruct checks the type before allocating any nil pointer, so an
@@ -275,7 +277,7 @@ func jsonPathTargetsStruct(t reflect.Type, fields []structField,
 func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
 	for depth := 0; value.Kind() == reflect.Pointer; depth++ {
 		if depth >= maxTypePointerDepth {
-			return reflect.Value{}, fmt.Errorf("recursive pointer type: %s", value.Type())
+			return reflect.Value{}, fmt.Errorf("%w: %s", errRecursivePointerType, value.Type())
 		}
 		if value.IsNil() {
 			value.Set(reflect.New(value.Type().Elem()))
