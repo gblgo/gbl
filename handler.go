@@ -126,9 +126,9 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Concrete return-value handlers expose a provisional media type before
-	// middleware or the handler can flush. Interface returns stay unset because
-	// only the runtime value can determine a truthful type.
+	// Set a provisional media type when known before middleware or handler flushes.
+	// Error implementations, including interfaces, use text; non-error interface
+	// returns are rejected, while pointers to composites may leave the type unset.
 	if rh.contentType != empty {
 		rw.Header().Set(contentType, rh.contentType)
 	}
@@ -139,9 +139,10 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 
 	// The chain has fully unwound. If the handler produced a result and nothing
 	// wrote a response — the handler directly or a post-handler middleware —
-	// render the staged body. Its runtime Content-Type was set just after
-	// serialization; a no-return handler keeps an explicit header or gets the
-	// plain-text default when none was supplied.
+	// render the staged body. After serialization, runtime Content-Type replaces only
+	// an uncommitted header that is empty or still equals the provisional type;
+	// differing explicit types survive. A no-return handler keeps an explicit header
+	// or gets the plain-text default when none was supplied.
 	//
 	// Write through rw, not the raw w: middleware (or the framework) may have
 	// already recorded a status via rw.WriteHeader, and that choice must survive.
