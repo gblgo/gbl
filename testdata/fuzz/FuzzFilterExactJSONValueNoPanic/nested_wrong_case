@@ -1,3 +1,0 @@
-go test fuzz v1
-[]byte("{\"value\":1,\"children\":[{\"Value\":2,\"value\":3}],\"lookup\":{\"x\":{\"value\":4,\"extra\":true}}}")
-uint8(0)

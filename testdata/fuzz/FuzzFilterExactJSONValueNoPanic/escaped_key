@@ -1,3 +1,0 @@
-go test fuzz v1
-[]byte("{\"\\u0076alue\":2,\"Value\":3}")
-uint8(1)

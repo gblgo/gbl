@@ -36,6 +36,7 @@ go.work.sum
 .idea/modules.xml
 .idea/vcs.xml
 .idea/workspace.xml
+.idea/golinter.xml
 
 # vscode
 .vscode/
