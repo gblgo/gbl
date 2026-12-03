@@ -96,6 +96,8 @@ func releaseRecordedRequestBody(recorded *recordedRequestBody) {
 		recorded.prefix = bytes.Buffer{}
 		return
 	}
+	// Reset preserves backing bytes; erase the recorded region before reuse.
+	clear(recorded.prefix.Bytes())
 	recorded.prefix.Reset()
 	recordedBodyPool.Put(recorded)
 }

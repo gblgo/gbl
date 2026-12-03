@@ -436,7 +436,8 @@ func releasePooledForm(form *pooledForm) {
 	}
 	clear(form.objects)
 	clear(form.sets)
-	clear(form.body)
+	// ReadFrom can fill the owned buffer before failing, without assigning body.
+	clear(form.bodyBuffer.Bytes())
 	form.bodyBuffer.Reset()
 	form.body = form.body[:0]
 	if form.valuesExternal || form.large ||
