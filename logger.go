@@ -69,8 +69,7 @@ func (l *loggerDecorator) recoverPanic(stage string, panicked *bool) {
 		done := loggerFailureDone
 		loggerFailureStateMu.Unlock()
 		<-done
-		loggerFatal(1)
-		return
+		os.Exit(1)
 	}
 	done := make(chan struct{})
 	loggerFailureDone = done
@@ -88,7 +87,7 @@ func (l *loggerDecorator) recoverPanic(stage string, panicked *bool) {
 		defer close(done)
 		reportLoggerFailure(newLoggerFailure(stage, recovered))
 	}()
-	loggerFatal(1)
+	os.Exit(1)
 }
 
 // Info forwards one info event through the panic-containment boundary.

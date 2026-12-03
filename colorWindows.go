@@ -23,18 +23,19 @@ var (
 	procGetConsoleMode = kernel32.NewProc("GetConsoleMode")
 	// applies mode bits, enabling virtual terminal processing
 	procSetConsoleMode = kernel32.NewProc("SetConsoleMode")
-	// consoleGetMode isolates the startup-only VT query so tests can cover
-	// console responses without an interactive Windows desktop.
-	consoleGetMode = func(handle syscall.Handle, mode *uint32) bool {
-		r, _, _ := procGetConsoleMode.Call(uintptr(handle), uintptr(unsafe.Pointer(mode)))
-		return r != 0
-	}
-	// consoleSetMode isolates the startup-only VT update for console tests.
-	consoleSetMode = func(handle syscall.Handle, mode uint32) bool {
-		r, _, _ := procSetConsoleMode.Call(uintptr(handle), uintptr(mode))
-		return r != 0
-	}
 )
+
+// consoleGetMode queries the startup-only VT mode for a console handle.
+func consoleGetMode(handle syscall.Handle, mode *uint32) bool {
+	r, _, _ := procGetConsoleMode.Call(uintptr(handle), uintptr(unsafe.Pointer(mode)))
+	return r != 0
+}
+
+// consoleSetMode applies the startup-only VT mode update for a console handle.
+func consoleSetMode(handle syscall.Handle, mode uint32) bool {
+	r, _, _ := procSetConsoleMode.Call(uintptr(handle), uintptr(mode))
+	return r != 0
+}
 
 // enableConsoleVT turns on ANSI processing for a Windows console handle and
 // reports whether the console can render color. A redirected handle is not a

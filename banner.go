@@ -72,14 +72,10 @@ func (e *engine) renderBanner(cfg *Config, addr net.Addr) string {
 	return strings.TrimRight(bannerArt, "\n") + "\n\n" + strings.Join(lines, "\n") + "\n"
 }
 
-// readBuildInfo is a test seam for the unavailable-build-info path in the standard
-// library. Production keeps the default implementation.
-var readBuildInfo = debug.ReadBuildInfo
-
 // bannerVersion reports the framework version embedded in the running binary.
 // It reads build info, so no version constant has to be maintained in source.
 func bannerVersion() string {
-	info, ok := readBuildInfo()
+	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return versionDevel
 	}
@@ -87,10 +83,10 @@ func bannerVersion() string {
 }
 
 // frameworkVersion extracts the version of gbl from build info. When gbl is the
-// main module (its own examples and tests), it reads Main; when gbl is a
-// dependency of the consumer app, it reads the gbl entry in Deps. A replacement
-// supplies the version actually built: an untagged local replacement yields
-// (devel), while a versioned replacement reports its own tag.
+// main module, it reads Main; when gbl is a dependency of the consumer app, it
+// reads the gbl entry in Deps. A replacement supplies the version actually built:
+// an untagged local replacement yields (devel), while a versioned replacement
+// reports its own tag.
 func frameworkVersion(info *debug.BuildInfo) string {
 	if info == nil {
 		return versionDevel

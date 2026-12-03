@@ -51,14 +51,6 @@ var (
 	loggerFailureReporting bool
 	// loggerFailureDone is closed after the active diagnostic has been written.
 	loggerFailureDone chan struct{}
-	// loggerFailureCreateTemp exclusively creates a diagnostic file so a
-	// pre-existing symlink, hard link, or fixed-name replacement is never opened.
-	loggerFailureCreateTemp = os.CreateTemp
-	// loggerFailureWrite isolates diagnostic writes for failure-injection tests.
-	loggerFailureWrite = writeLoggerFailureTo
-	// loggerFatal is the non-returning custom Logger failure path. Tests replace
-	// it to observe the requested status without terminating the test process.
-	loggerFatal = os.Exit
 )
 
 // writeLoggerFailureSummary appends the stage and safely formatted panic summary.
@@ -147,12 +139,12 @@ func reportLoggerFailure(failure *loggerFailure) {
 // when neither location is writable.
 func writeLoggerFailureFile(message string) error {
 	var firstErr error
-	if executable, err := osExecutable(); err == nil {
+	if executable, err := os.Executable(); err == nil {
 		dir := filepath.Dir(executable)
-		file, createErr := loggerFailureCreateTemp(dir, loggerFailureFileName+".*")
+		file, createErr := os.CreateTemp(dir, loggerFailureFileName+".*")
 		if createErr != nil {
 			firstErr = createErr
-		} else if writeErr := loggerFailureWrite(file, message); writeErr != nil {
+		} else if writeErr := writeLoggerFailureTo(file, message); writeErr != nil {
 			firstErr = writeErr
 		} else {
 			_, _ = io.WriteString(os.Stderr, "gbl logger diagnostic written to "+file.Name()+"\n")
@@ -162,11 +154,11 @@ func writeLoggerFailureFile(message string) error {
 		firstErr = err
 	}
 
-	file, tempErr := loggerFailureCreateTemp(empty, loggerFailureFileName+".*")
+	file, tempErr := os.CreateTemp(empty, loggerFailureFileName+".*")
 	if tempErr != nil {
 		return errors.Join(firstErr, tempErr)
 	}
-	if writeErr := loggerFailureWrite(file, message); writeErr != nil {
+	if writeErr := writeLoggerFailureTo(file, message); writeErr != nil {
 		return errors.Join(firstErr, writeErr)
 	}
 	_, _ = io.WriteString(os.Stderr, "gbl logger diagnostic written to "+file.Name()+"\n")

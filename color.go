@@ -135,9 +135,6 @@ func noColorRequested() bool {
 	return os.Getenv("NO_COLOR") != empty
 }
 
-// isTerminal is a serial test seam for the platform terminal detector.
-var isTerminal = detectTerminal
-
 // consoleWriter returns f wrapped in a colorWriter when f is a terminal that can
 // render ANSI, and f itself otherwise. On Windows the VT-processing mode must be
 // switched on first; if that fails the writer stays plain rather than leaking
@@ -145,7 +142,7 @@ var isTerminal = detectTerminal
 // development aid for the framework default console, not an offered entry
 // point: users who integrate a logging component take that library coloring.
 func consoleWriter(f *os.File) io.Writer {
-	if noColorRequested() || os.Getenv("TERM") == "dumb" || !isTerminal(f) {
+	if noColorRequested() || os.Getenv("TERM") == "dumb" || !detectTerminal(f) {
 		return f
 	}
 	return colorWriter{w: f, enabled: enableConsoleVT(f)}

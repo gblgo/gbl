@@ -73,8 +73,8 @@ const (
 //
 //	gbl.SetCompress(gbl.DefaultCompression)
 //
-// SetCompress panics on a level outside HuffmanOnly..BestCompression, on a
-// second call, and once Run is claimed.
+// SetCompress panics on a level outside the range from HuffmanOnly to
+// BestCompression, on a second call, and once Run is claimed.
 func SetCompress(level int) {
 	defaultEngine.setCompress(level)
 }
@@ -93,16 +93,15 @@ func (e *engine) setCompress(level int) {
 		e.failStartup("gbl: compression level must be between HuffmanOnly and BestCompression")
 		return
 	}
-	e.middlewares = append(e.middlewares, compress(level, e.gzipWriteAndClose))
+	e.middlewares = append(e.middlewares, compress(level))
 	unlock()
 }
 
 // compress builds the compression middleware installed by SetCompress. It
 // stays unexported so compression cannot be injected with Use or GroupUse:
 // making it a normal middleware argument would permit stacking and per-group
-// policies that the engine-wide contract excludes. writeAndClose is the
-// engine-owned gzip fault-injection seam captured when the middleware is built.
-func compress(level int, writeAndClose func(io.WriteCloser, []byte) (error, error)) HandlerFunc {
+// policies that the engine-wide contract excludes.
+func compress(level int) HandlerFunc {
 	// Validate the level once here rather than per request, and let the pool
 	// below create writers at the same known-valid level. These bounds match
 	// gzip.NewWriterLevel, so the pool constructor can ignore its error.
@@ -165,7 +164,7 @@ func compress(level int, writeAndClose func(io.WriteCloser, []byte) (error, erro
 		gw := writerPool.Get().(*gzip.Writer)
 		gw.Reset(buf)
 
-		writeErr, closeErr := writeAndClose(gw, c.bytes)
+		writeErr, closeErr := writeGzipAndClose(gw, c.bytes)
 		// Drop the output reference before pooling so the writer cannot pin a
 		// response buffer that the response pool has already released or dropped.
 		gw.Reset(io.Discard)
@@ -278,13 +277,6 @@ func (a *gzipAcceptance) result() bool {
 		return a.allowed && !a.refused
 	}
 	return a.wildcard && !a.wildcardRefused
-}
-
-// acceptsGzip reports whether one Accept-Encoding header permits gzip.
-func acceptsGzip(header string) bool {
-	var acceptance gzipAcceptance
-	acceptance.add(header)
-	return acceptance.result()
 }
 
 // acceptsGzipValues scans repeated header lines without joining them.

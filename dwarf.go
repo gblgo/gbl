@@ -50,17 +50,6 @@ type dwarfParamNames struct {
 // ~pN names or no name at all. Those inputs become empty slots rather
 // than being dropped, so later names never shift left. The caller verifies that
 // the resulting input count exactly matches the reflected handler signature.
-// osExecutable and selfDWARFLoader isolate the system lookups so tests can
-// exercise unavailable executable, missing DWARF and loaded-data outcomes.
-var (
-	// osExecutable resolves the running binary path.
-	osExecutable = os.Executable
-	// selfDWARFLoader opens DWARF data from an executable path. A nil error with
-	// nil data means the path is not a supported executable container; any other
-	// error reports an unexpected read failure.
-	selfDWARFLoader = openSelfDWARF
-)
-
 // buildDWARFIndexFor emits only target positions when targets is non-nil. Its
 // first pass scans every compilation unit to find targets and build the cross-unit
 // AbstractOrigin graph; only subprograms needed by that graph retain parameter
@@ -71,11 +60,11 @@ var (
 // passes the error into its startup diagnostic so the real cause is not hidden
 // behind the generic stripped-DWARF message.
 func buildDWARFIndexFor(targets map[string]struct{}) (map[string]dwarfParamNames, error) {
-	exe, err := osExecutable()
+	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	data, err := selfDWARFLoader(exe)
+	data, err := openSelfDWARF(exe)
 	if data == nil {
 		return nil, err
 	}
@@ -174,8 +163,8 @@ func dwarfSubprogramNames(info *dwarfSubprogramInfo,
 }
 
 // buildDWARFIndexFromData parses an already loaded DWARF data set. Keeping the
-// container-specific executable lookup separate lets callers and tests supply
-// debug data directly without depending on build flags of the running test binary.
+// container-specific executable lookup separate allows the index builder to
+// consume loaded debug data without depending on executable build flags.
 //
 // A non-nil error means the DWARF stream is truncated or malformed. The partial
 // index built so far is discarded: a silently shortened name table would turn a
@@ -485,11 +474,11 @@ func isDwarfFormatMismatch(err error) bool {
 // platform format. The debug sections are loaded into memory by the call, so
 // closing the file afterward is safe.
 //
-// It returns nil data with a nil error when no container format matches, and a
-// nil data with an error when the path cannot be opened for a non-format reason
-// or when a matched container has no readable DWARF data (for example, a binary
-// built with -w / -s). The caller passes that error into the startup diagnostic
-// instead of reporting every failure as missing DWARF.
+// It returns nil data with a nil error when no container format matches. It
+// returns nil data with an error when the path cannot be opened for a non-format
+// reason, or when a matched container has no readable DWARF data (for example,
+// a binary built with -w / -s). The caller passes that error into the startup
+// diagnostic instead of reporting every failure as missing DWARF.
 func openSelfDWARF(path string) (*dwarf.Data, error) {
 	openers := []dwarfOpener{
 		func(p string) (dwarfFile, error) { return pe.Open(p) },

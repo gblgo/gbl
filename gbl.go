@@ -8,12 +8,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -26,9 +24,8 @@ import (
 // GBL exposes exactly one public engine — the package-level API (Get, Post,
 // Group, Use, Run, ...) operates on the single defaultEngine behind the scenes,
 // so registration and startup can never land on two different instances. The
-// type stays unexported: it exists only so package tests can build
-// isolated engines (each with its own routes and logger) without a listening
-// port, by driving generateRoute and ServeHTTP directly.
+// type stays unexported so routing trees, registration state and hooks remain
+// encapsulated behind the package-level API.
 type engine struct {
 	// one routing tree per supported method (dynamic routes with path params)
 	roots []*routeNode
@@ -72,8 +69,6 @@ type engine struct {
 	dwarfIndexErr error
 	// handler positions collected before generation so DWARF indexes only relevant entries
 	dwarfTargets map[string]struct{}
-	// paramNameResolver lets tests force the production DWARF path explicitly.
-	paramNameResolver func(reflect.Value) ([]string, bool, string)
 	// server and startupListener are published by Run before startup logging;
 	// startupListener keeps the bound listener visible to the Shutdown method
 	// until Run exits.
@@ -83,16 +78,6 @@ type engine struct {
 	hijacks *hijackRegistry
 	// cancels streamCtx so long-lived SSE handlers can drain
 	cancelStreams context.CancelFunc
-
-	// Process and network seams are per-engine so tests can inject failures on
-	// an isolated engine instead of mutating process-wide state. newEngine fills
-	// them with the standard library defaults; production never changes them.
-	signalNotify        func(chan<- os.Signal, ...os.Signal)
-	signalStop          func(chan<- os.Signal)
-	netListen           func(network, address string) (net.Listener, error)
-	shutdownGracePeriod time.Duration
-	shutdownStart       func()
-	gzipWriteAndClose   func(io.WriteCloser, []byte) (error, error)
 
 	// sync primitives
 	// assemblyMu serializes the Run claim with every assembling mutation.
@@ -116,6 +101,9 @@ type engine struct {
 	shutdownDone atomic.Bool
 }
 
+// shutdownGracePeriod bounds signal-triggered graceful shutdown.
+const shutdownGracePeriod = 5 * time.Second
+
 // runState values. A failed first Run still consumes the single-use claim, while
 // runStateIdle alone allows Shutdown before Run starts without latching.
 const (
@@ -133,26 +121,19 @@ const (
 // API. It is created through newEngine so the constructor has a single path.
 var defaultEngine = newEngine()
 
-// newEngine builds an empty engine with no routes and no hooks. It is internal:
-// callers reach the framework through the package-level functions, while tests
-// use it to stand up an isolated instance.
+// newEngine builds an empty engine with no routes and no hooks. Package-level
+// operations use defaultEngine; additional instances remain internal.
 func newEngine() *engine {
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	e := &engine{
-		roots:               make([]*routeNode, methodCount),
-		logger:              newStdLogger(),
-		cfg:                 defaultConfig(),
-		hijacks:             newHijackRegistry(),
-		streamCtx:           streamCtx,
-		cancelStreams:       cancelStreams,
-		signalNotify:        signal.Notify,
-		signalStop:          signal.Stop,
-		netListen:           net.Listen,
-		shutdownGracePeriod: 5 * time.Second,
-		shutdownStart:       func() {},
-		gzipWriteAndClose:   writeGzipAndClose,
-		startDone:           make(chan struct{}),
-		shutdownMu:          make(chan struct{}, 1),
+		roots:         make([]*routeNode, methodCount),
+		logger:        newStdLogger(),
+		cfg:           defaultConfig(),
+		hijacks:       newHijackRegistry(),
+		streamCtx:     streamCtx,
+		cancelStreams: cancelStreams,
+		startDone:     make(chan struct{}),
+		shutdownMu:    make(chan struct{}, 1),
 	}
 	return e
 }
@@ -204,7 +185,7 @@ func (e *engine) run() {
 			close(e.startDone)
 		}
 		if stop != nil {
-			e.signalStop(stop)
+			signal.Stop(stop)
 			close(done)
 			<-watcherDone
 		}
@@ -230,7 +211,7 @@ func (e *engine) run() {
 	// Listen outside startMu: callers may hold that publication lock while
 	// waiting for the listener to become observable.
 	addr := colon + cfg.Port
-	ln, err := e.netListen("tcp", addr)
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		e.failStartup(err)
 	}
@@ -259,14 +240,14 @@ func (e *engine) run() {
 	// Shutdown), while watcherDone lets Run wait for any signal drain already in
 	// progress before it returns.
 	stop = make(chan os.Signal, 1)
-	e.signalNotify(stop, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	done = make(chan struct{})
 	watcherDone = make(chan struct{})
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-stop:
-			ctx, cancel := context.WithTimeout(context.Background(), e.shutdownGracePeriod)
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
 			defer cancel()
 			if err := e.shutdown(ctx); err != nil {
 				e.logger.Warn("graceful shutdown failed; forcing connections closed", "error", err)
@@ -338,10 +319,9 @@ func (e *engine) shutdown(ctx context.Context) error {
 	if e.shutdownDone.Load() {
 		return nil
 	}
-	e.shutdownStart()
-	// Taking startMu first preserves the before-Run behavior while also waiting
-	// behind a test or integration layer that deliberately holds the publication
-	// lock. Never wait for startDone while holding it: Run needs the lock to publish.
+	// Taking startMu first preserves the before-Run behavior while also waiting for
+	// any layer holding the publication lock. Never wait for startDone while holding
+	// it: Run needs the lock to publish.
 	e.startMu.Lock()
 	state := e.runState.Load()
 	server := e.server
