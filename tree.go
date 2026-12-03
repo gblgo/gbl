@@ -99,9 +99,11 @@ type segmentMeta struct {
 	isVar bool
 }
 
-// findOverlappingRoute walks only existing branches compatible with the new
-// pattern, avoiding a full tree scan and pattern allocations during registration.
-func findOverlappingRoute(node *routeNode, segments []segmentMeta, index int) (bool, string) {
+// findEquivalentRoute walks the single structural branch compatible with the new
+// pattern. Static and variable branches may overlap concretely, but searchNode's
+// static-first rule makes that overlap deterministic; only an existing terminal
+// on the same structural path is ambiguous.
+func findEquivalentRoute(node *routeNode, segments []segmentMeta, index int) (bool, string) {
 	if node == nil {
 		return false, empty
 	}
@@ -110,20 +112,12 @@ func findOverlappingRoute(node *routeNode, segments []segmentMeta, index int) (b
 	}
 	meta := segments[index]
 	if meta.isVar {
-		for _, child := range node.staticNode {
-			if found, path := findOverlappingRoute(child, segments, index+1); found {
-				return true, path
-			}
-		}
-	} else if found, path := findOverlappingRoute(
-		node.staticNode[meta.segment], segments, index+1); found {
-		return true, path
-	}
-	// Generated trees have one structural wildcard child.
-	if node.varNode != nil {
-		if found, path := findOverlappingRoute(node.varNode, segments, index+1); found {
+		if found, path := findEquivalentRoute(node.varNode, segments, index+1); found {
 			return true, path
 		}
+	} else if found, path := findEquivalentRoute(
+		node.staticNode[meta.segment], segments, index+1); found {
+		return true, path
 	}
 	return false, empty
 }
@@ -150,7 +144,7 @@ func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 		root = newNode()
 		e.roots[method] = root
 	}
-	if found, existingPath := findOverlappingRoute(root, segmentMetas, 0); found {
+	if found, existingPath := findEquivalentRoute(root, segmentMetas, 0); found {
 		e.failStartup(fmt.Errorf("variable route conflicts: [%s %s]", path, existingPath))
 	}
 
