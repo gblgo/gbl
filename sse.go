@@ -55,10 +55,10 @@ var (
 // heartbeat, write deadlines, flushing and disconnect cancellation are managed
 // by the framework.
 type SSEWriter interface {
-	// Send encodes v as event data, writes it and flushes immediately. Strings and
-	// byte slices are sent verbatim; other values follow the normal gbl response
-	// serialization, including JSON for composite values. A serialization panic
-	// terminates the stream and reports OnError after in-flight sends drain.
+	// Send encodes v as event data, writes it and flushes immediately. SSE framing
+	// replaces invalid UTF-8 and normalizes CR/CRLF to LF in strings and byte slices.
+	// Other values follow normal gbl serialization, including JSON for composites.
+	// A serialization panic terminates the stream and reports OnError after in-flight sends drain.
 	Send(v any) error
 	// Done closes when the client disconnects, a write fails or the handler exits.
 	Done() <-chan struct{}
@@ -256,8 +256,8 @@ func (s *sseWriter) OnError(fn func(error)) {
 	s.callbackMu.Unlock()
 }
 
-// OnComplete sets the callback for stream termination. A callback registered
-// after the handler exits runs immediately.
+// OnComplete sets the once-only stream termination callback, scheduled
+// asynchronously after handler exit and send drain, including late registration.
 func (s *sseWriter) OnComplete(fn func()) {
 	s.callbackMu.Lock()
 	s.onComplete = fn

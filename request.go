@@ -76,12 +76,12 @@ func parseRequestParameters(
 	keySet := queryKeys
 	selective := queryKeys != nil
 
-	// GBL deliberately applies a strict parameter-source policy by HTTP method.
+	// The automatic parameter parser applies a strict source policy by HTTP method.
 	// GET, HEAD, DELETE and OPTIONS may read only URL path parameters (matched by
-	// the router) and URL query parameters. Their request bodies are never prepared,
-	// parsed or read, regardless of Content-Type.
+	// the router) and URL query parameters. This parser never prepares, parses or
+	// reads their bodies, regardless of Content-Type; manual Context.Body is separate.
 	//
-	// Only POST, PUT and PATCH may carry a body GBL reads; every other method
+	// Only POST, PUT and PATCH may carry a body this parser reads; every other method
 	// exposes query parameters and leaves the body untouched.
 	if !method.isBodyMethod() {
 		if keyCount == 0 {
@@ -172,8 +172,8 @@ func parseRequestParameters(
 		if memory <= 0 {
 			memory = defaultMaxFileMemory
 		}
-		// A file that will exceed the per-file cap must not first spill a much
-		// larger amount to disk merely because the aggregate threshold is higher.
+		// Clamp the aggregate file-content memory threshold to the per-file cap;
+		// the pre-scan in parseMultipartBody rejects oversized file parts.
 		memory = min(memory, maxUpload)
 
 		if r.MultipartForm != nil {
@@ -285,10 +285,10 @@ func (b *multipartReplayBody) Read(p []byte) (int, error) {
 // Close releases no resources because the replay body owns only a byte slice.
 func (*multipartReplayBody) Close() error { return nil }
 
-// parseMultipartBody buffers the bounded body and restores it afterward. Bodies
-// no larger than one file cannot contain an oversized file and skip the extra
-// multipart scan; larger bodies are validated before the standard parser can
-// spill file content to disk.
+// parseMultipartBody buffers the bounded body and restores the original reader
+// reference at its consumed position. Bodies at or below the per-file cap cannot
+// contain an oversized file and skip the pre-scan; larger bodies are validated
+// before the standard parser can spill file content to disk.
 func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64) error {
 	restoreBody := r.Body
 	body := restoreBody

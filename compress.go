@@ -47,15 +47,17 @@ const (
 	encodingXGzip = "x-gzip"
 )
 
-// SetCompress installs gzip compression for the default engine. Compression is
-// a single engine-wide policy: it is not middleware, cannot be scoped to a
-// route group, and cannot be stacked. A second policy would only repeat the
-// same negotiation and response rewrite, so SetCompress may be called once and
-// before Run.
+// SetCompress installs gzip compression as ordinary middleware on the default
+// engine's global route chain, not an outer wrapper like CORS. It is a single
+// engine-wide policy, with no group-scoped API or stacking. A second policy would
+// only repeat the same negotiation and response rewrite, so SetCompress may be
+// called once and before Run. Requests bypassing the chain bypass compression
+// and its Vary header.
 //
 // Compression applies to the response body when beneficial. It checks:
 //
-//  1. The client sent Accept-Encoding: gzip (a q=0 refusal is honored)
+//  1. Accept-Encoding allows gzip/x-gzip or a positive wildcard fallback;
+//     an explicit zero or malformed gzip/x-gzip weight refuses compression
 //  2. The response Content-Type is compressible (text, JSON, XML, etc.)
 //  3. The response body is at least minCompressSize bytes
 //  4. The response is not a 206 Partial Content representation
@@ -63,8 +65,9 @@ const (
 // Compression happens after the handler has produced its result. It replaces
 // the body only when the compressed data is smaller and sets Content-Encoding:
 // gzip. A successful replacement also removes length, digest and range metadata
-// tied to the plaintext bytes and weakens a strong Etag. NoCompression
-// explicitly requests store-only gzip and keeps that behavior. Every response
+// tied to the plaintext bytes (preserving existing Content-Range for 416) and
+// weakens a strong ETag. NoCompression explicitly requests store-only gzip and
+// keeps that behavior. Every response
 // passing through also gains Vary: Accept-Encoding, whether compressed or not:
 // whether a cached representation fits depends on the client encoding, so
 // caches must key on it.
@@ -131,8 +134,8 @@ func compress(level int) HandlerFunc {
 			return
 		}
 
-		// Small responses cannot benefit from compression, so skip header and MIME
-		// parsing entirely for the common case.
+		// The size threshold avoids compression overhead for small responses, so
+		// skip header and MIME parsing entirely for the common case.
 		if len(c.bytes) < minCompressSize {
 			return
 		}

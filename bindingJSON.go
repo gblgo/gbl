@@ -419,12 +419,9 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	return plan
 }
 
-// decodeJSONExactStruct applies exact member names from the binding subsystem to a
-// lone business parameter, including structs nested in top-level containers.
-// Valid values are filtered recursively before the standard decoder runs,
-// preserving its pointer, slice, map, optional-field and UnmarshalTypeError
-// behavior. Types with their own JSON decoder keep ownership of their
-// representation.
+// decodeJSONExactStruct applies exact member names to whole-body and selected-member
+// targets, including containers, via flat, filtered-standard or identity decoding.
+// Types with their own JSON decoder keep ownership of their representation.
 func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
@@ -1450,9 +1447,7 @@ func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 	return changed
 }
 
-// scanKey consumes one JSON string and reports whether it contains an escape.
-// Validated input always has a closing quote; the fallback retains the consumed
-// prefix defensively when this helper receives an unterminated string.
+// scanKey requires validated JSON at a string start; it consumes the string and reports escapes.
 func (p *jsonExactParser) scanKey() ([]byte, bool) {
 	start := p.index
 	p.index++

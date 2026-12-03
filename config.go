@@ -16,27 +16,26 @@ import "time"
 // useTLS is derived, not set directly: CertFile and KeyFile must both be set
 // or both be empty.
 type Config struct {
-	// listen port, without the leading colon; a decimal number from 0 to 65535
+	// listen port as 1-5 ASCII digits in 0..65535, without a leading colon
 	// (0 asks the operating system for a free port)
 	Port string
 	// TLS certificate file path
 	CertFile string
 	// TLS private key file path
 	KeyFile string
-	// max duration to read an entire request
+	// maximum request read duration, including the body; zero disables this timeout
 	ReadTimeout time.Duration
-	// max duration to read request headers
+	// maximum header read duration; zero inherits ReadTimeout
 	ReadHeaderTimeout time.Duration
-	// max duration to write an entire response
+	// server response write timeout; SSE renews it per frame and uses its own default when zero
 	WriteTimeout time.Duration
-	// max idle wait before a keep-alive connection closes
+	// maximum wait for the next keep-alive request; zero inherits ReadTimeout
 	IdleTimeout time.Duration
 	// derived: true when both CertFile and KeyFile are set
 	useTLS bool
 }
 
-// defaultConfig returns the baseline every engine starts from: port 9801 with
-// the standard server timeouts.
+// defaultConfig returns port 9801 with GBL's default timeouts, not net/http's zero-value defaults.
 func defaultConfig() *Config {
 	return &Config{
 		Port:              "9801",
@@ -51,10 +50,10 @@ func defaultConfig() *Config {
 // SetConfig replaces the default engine runtime configuration in code. It may
 // be called only once; the single-use slot is claimed before validation, so an
 // invalid first call still prevents a later replacement. Passing nil, leaving
-// Port empty or setting a Port that is not a decimal number in 0..65535, setting
+// Port empty or not 1-5 ASCII digits representing 0..65535, setting
 // a negative timeout, or providing only one of CertFile and KeyFile aborts
-// startup. Port 0 asks the operating system for a free port. Zero timeouts are
-// valid and disable the corresponding server deadline.
+// startup. Port 0 asks the operating system for a free port. Zero ReadTimeout and WriteTimeout disable their respective server timeouts.
+// Zero ReadHeaderTimeout and IdleTimeout inherit ReadTimeout; SSE applies its own per-frame write deadline.
 //
 // The engine keeps a private copy, so later edits to the configuration argument
 // cannot change the running server. useTLS is derived from the copied certificate and

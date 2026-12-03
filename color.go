@@ -14,8 +14,7 @@ import (
 // Constants used only by this file: the ANSI SGR sequences that tint the level
 // label on a terminal and the bound for the label scan.
 const (
-	// The SGR sequences are only ever emitted when the console writer is a
-	// real TTY, so redirected output and log files never see them.
+	// Automatic level tinting is enabled only for supported terminals at construction.
 	// restores default terminal attributes after a tint
 	ansiReset = "\x1b[0m"
 	// tint of ERROR labels
@@ -25,11 +24,7 @@ const (
 	// tint of WARN labels
 	ansiYellow = "\x1b[33m"
 
-	// maxLevelScanTokens bounds the level-label scan. logLine always puts the
-	// label first, and the optional standard logger header precedes it with
-	// at most date, time and file:line tokens. Stopping early also keeps an
-	// incidental all-caps word in a message body from ever reaching the tint
-	// lookup.
+	// maxLevelScanTokens bounds the level search across optional date, time and source-position prefixes.
 	maxLevelScanTokens = 4
 	// largest tinted log line retained by the scratch pool
 	maxPooledColorCapacity = 256 << 10
@@ -43,10 +38,7 @@ var levelColor = map[string]string{
 	"ERROR": ansiRed,
 }
 
-// findLevel locates the level label: the first whitespace-delimited token that
-// names a known level. It returns the label byte range and its tint, and
-// reports false when the line carries none — a label-less line is a foreign
-// write (the startup banner, for example) and must pass through untouched.
+// findLevel returns the first known level token within maxLevelScanTokens, including its byte range and tint.
 func findLevel(p []byte) (start, end int, ansi string, found bool) {
 	for offset, scanned := 0, 0; offset < len(p) && scanned < maxLevelScanTokens; scanned++ {
 		for offset < len(p) && isASCIIWhitespace(p[offset]) {
@@ -77,20 +69,12 @@ func isASCIIWhitespace(c byte) bool {
 	}
 }
 
-// colorBufPool recycles the scratch buffer colorWriter assembles a tinted line
-// in, so an enabled console adds no per-line allocation once warm.
+// colorBufPool reuses tinting buffers within maxPooledColorCapacity; larger lines may allocate again.
 var colorBufPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
-// colorWriter wraps a console sink and injects ANSI tinting around the level
-// label of each log line. When enabled is false — a redirected writer, a pipe,
-// CI, or a Windows console that could not turn on VT processing — it is a pure
-// pass-through. The same type therefore serves every console path at no cost
-// beyond one bool check.
-//
-// Lines that carry no level label (the startup banner, written verbatim) are
-// always passed through untouched.
+// colorWriter optionally tints the first recognized level token and otherwise forwards bytes unchanged.
 type colorWriter struct {
 	// w is the wrapped console destination
 	w io.Writer
@@ -135,12 +119,7 @@ func noColorRequested() bool {
 	return os.Getenv("NO_COLOR") != empty
 }
 
-// consoleWriter returns f wrapped in a colorWriter when f is a terminal that can
-// render ANSI, and f itself otherwise. On Windows the VT-processing mode must be
-// switched on first; if that fails the writer stays plain rather than leaking
-// raw escape codes into a console that would not interpret them. It is the
-// development aid for the framework default console, not an offered entry
-// point: users who integrate a logging component take that library coloring.
+// consoleWriter disables level tinting for non-terminals, TERM=dumb, nonempty NO_COLOR, or failed Windows VT setup.
 func consoleWriter(f *os.File) io.Writer {
 	if noColorRequested() || os.Getenv("TERM") == "dumb" || !detectTerminal(f) {
 		return f

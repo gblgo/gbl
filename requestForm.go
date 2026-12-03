@@ -128,7 +128,7 @@ func appendQueryValues(dst url.Values, raw string) error {
 	}
 }
 
-// appendFormValues appends every source value while preserving field order.
+// appendFormValues appends every source value, preserving value order within each field.
 func appendFormValues(dst, src url.Values) {
 	if len(dst) != 0 {
 		for key, values := range src {

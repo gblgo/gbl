@@ -10,19 +10,19 @@ package gbl
 // the plain string constants below (mixing an iota enum with unrelated consts
 // makes exhaustive-switch tooling misread every switch that touches them).
 const (
-	// methodGet never reads a request body.
+	// methodGet skips automatic body binding.
 	methodGet httpMethod = iota
-	// methodHead reuses the GET route unless registered.
+	// methodHead falls back to GET only after all HEAD routes miss.
 	methodHead
-	// methodPost binds the request body by Content-Type.
+	// methodPost permits automatic body binding by Content-Type.
 	methodPost
-	// methodPut binds the request body by Content-Type.
+	// methodPut permits automatic body binding by Content-Type.
 	methodPut
-	// methodPatch binds the request body by Content-Type.
+	// methodPatch permits automatic body binding by Content-Type.
 	methodPatch
-	// methodDelete never reads a request body, like GET.
+	// methodDelete skips automatic body binding, like GET.
 	methodDelete
-	// methodOptions is answered automatically unless registered.
+	// methodOptions answers automatically for a reachable path when no OPTIONS route matches.
 	methodOptions
 	// methodCount is not a verb: it is the size of the enum and sizes the
 	// per-method tables.

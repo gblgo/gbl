@@ -63,8 +63,8 @@ func releaseParams(bufPool *[]reflect.Value, params []reflect.Value) {
 
 // injectedParameters fills the reflection argument list for a handler call, driven
 // by the handler precomputed bind plan. Each parameter is injected directly
-// (request, writer, file headers) or bound by name from path parameters, a JSON
-// body, or form values, in that precedence order. Type classification already
+// (Context, writer/SSE views, upload headers) or bound by name from path parameters
+// first, then JSON or form values, with no JSON-to-query/form fallback. Type classification already
 // happened in generateRoute, so nothing here re-inspects the signature with
 // reflection. params is the scratch slice owned by the caller, already sized to
 // parameter count; the caller recycles it. The jsonMedia flag already carries
@@ -217,6 +217,7 @@ func injectedParameters(
 // The caller supplies the request-wide formBindState so allocations consumed
 // here share the single budget the form and path binders already use, matching
 // the combined startup validation buildBindPlan performs per handler.
+// Recursive type back-edges stop traversal even through non-nil pointers; deeper nodes retain decoded values.
 func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
 	fields []structField, src *nameSources, state *formBindState) error {
 	if src.path == nil || len(src.path.params) == 0 || len(fields) == 0 {

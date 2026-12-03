@@ -546,10 +546,7 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ServeHTTP applies the CORS policy to a request: non-cross-origin requests and
-// disallowed-but-safe ones pass through to the engine, with rejected responses
-// stripping application-supplied CORS policy headers. Allowed requests gain the
-// configured CORS response headers, and a preflight is answered directly.
+// ServeHTTP handles CORS preflights directly; actual requests still reach the engine, and denied responses must clear policy headers.
 func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin := strings.TrimSpace(r.Header.Get(headerOrigin))
 	header := w.Header()
@@ -572,7 +569,7 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w = corsWriter
 	}
 
-	// Non-cross-origin request
+	// Without Origin there is no CORS permission request to evaluate.
 	if origin == empty {
 		ch.engine.serveHTTP(w, r)
 		return

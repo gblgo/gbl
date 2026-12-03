@@ -91,7 +91,7 @@ type (
 		// needsNames is true when at least one business or file parameter must be
 		// matched against the request by its handler parameter name. A lone struct
 		// or pointer-to-struct is self-describing: its fields come from reflection,
-		// so it binds correctly even when DWARF names are unavailable.
+		// so DWARF parameter-name recovery is unnecessary; handler identity may still need DWARF.
 		needsNames bool
 	}
 )
@@ -134,7 +134,7 @@ var (
 	pusherType = reflect.TypeFor[http.Pusher]()
 	// interface a handler declares to stream server-sent events
 	sseWriterType = reflect.TypeFor[SSEWriter]()
-	// concrete writer handed to owning handlers, checked for assignability
+	// internal type for startup assignability checks; handlers receive capability-aware public writer views
 	pooledWriterType = reflect.TypeFor[*pooledResponseWriter]()
 	// uploaded file, by value
 	fileHeaderType = reflect.TypeFor[multipart.FileHeader]()
@@ -159,7 +159,7 @@ const maxFormPointerExpansion = 4096
 // node count so cyclic or highly branching graphs cannot consume unbounded work.
 const maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
 
-// formPointerExpansion returns the eager node count for an empty form request,
+// formPointerExpansion returns a conservative startup node estimate,
 // bounded by the given traversal step budget. The explicit budget lets startup
 // validation enforce node and traversal limits independently.
 func formPointerExpansion(t reflect.Type, stepBudget int) (int, error) {

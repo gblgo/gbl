@@ -668,8 +668,8 @@ func lowerFirst(s string) string {
 	return s
 }
 
-// structFieldBindName returns the exact form/JSON bind key for a direct field.
-// Unlike encoding/json validation, form binding preserves any non-empty tag name.
+// structFieldBindName returns the form/path bind key for a direct field.
+// It preserves non-empty tag names; JSON separately validates them with parseJSONTag.
 func structFieldBindName(field reflect.StructField) (string, bool) {
 	if tag, ok := field.Tag.Lookup("json"); ok {
 		if name, _, _ := strings.Cut(tag, ","); name != "" {

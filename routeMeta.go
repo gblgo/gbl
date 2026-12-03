@@ -58,39 +58,31 @@ func Head(path string, fn any) {
 	defaultEngine.register(methodHead, path, fn)
 }
 
-// Post registers a handler for POST requests at path. The request body is read
-// and bound according to its Content-Type.
+// Post registers a POST handler; automatic body binding follows Content-Type when needed.
 func Post(path string, fn any) {
 	defer defaultEngine.assertAssembling("Post")()
 	defaultEngine.register(methodPost, path, fn)
 }
 
-// Put registers a handler for PUT requests at path. The request body is read and
-// bound according to its Content-Type.
+// Put registers a PUT handler; automatic body binding follows Content-Type when needed.
 func Put(path string, fn any) {
 	defer defaultEngine.assertAssembling("Put")()
 	defaultEngine.register(methodPut, path, fn)
 }
 
-// Patch registers a handler for PATCH requests at path. The request body is read
-// and bound according to its Content-Type.
+// Patch registers a PATCH handler; automatic body binding follows Content-Type when needed.
 func Patch(path string, fn any) {
 	defer defaultEngine.assertAssembling("Patch")()
 	defaultEngine.register(methodPatch, path, fn)
 }
 
-// Delete registers a handler for DELETE requests at path. Like GET, DELETE never
-// reads the request body; only path and query parameters bind.
+// Delete registers a DELETE handler; automatic binding uses path and query values, not the body.
 func Delete(path string, fn any) {
 	defer defaultEngine.assertAssembling("Delete")()
 	defaultEngine.register(methodDelete, path, fn)
 }
 
-// Options registers a handler for OPTIONS.
-//
-// An unregistered OPTIONS is answered by the framework with 204 and an Allow
-// header listing the methods the path really supports, so registering a handler
-// opts that path out of the automatic answer.
+// Options registers an OPTIONS handler; absent a match, reachable paths get 204 with Allow and unknown paths get 404.
 func Options(path string, fn any) {
 	defer defaultEngine.assertAssembling("Options")()
 	defaultEngine.register(methodOptions, path, fn)
