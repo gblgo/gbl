@@ -141,6 +141,7 @@ func SetMaxBodySize(size ByteSize) {
 
 // SetMaxFileSize sets the multipart in-memory spill threshold for file content:
 // file content up to size stays in memory, and excess spills to temporary files.
+// The effective threshold is the smaller of size and SetMaxUploadFileSize's cap.
 // The parser also reserves memory for non-file form fields. This does not limit
 // the total upload size; see SetMaxBodySize for that. It may be called only once.
 // Panics on a non-positive size, a second call, and once Run is claimed.

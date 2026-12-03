@@ -421,7 +421,7 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 		if resolved && len(names) != t.NumIn() {
 			e.failStartup(fmt.Sprintf("gbl: handler for %s %s has a %s "+
 				"input parameter count mismatch: got %d names for %d handler parameters; "+
-				"rebuild with matching debug information or source",
+				"rebuild with matching debug information",
 				methodName, path, nameSource, len(names), t.NumIn()))
 		}
 		handler.paramNames = normalizeParamNames(names, t.NumIn())
@@ -433,10 +433,10 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 					"parameter whose field names come from reflection", methodName, path, err))
 			}
 			e.failStartup(fmt.Errorf("gbl: handler for %s %s binds parameters by name, "+
-				"but the binary has no usable DWARF parameter names and test source recovery "+
-				"is unavailable. Production builds with `-ldflags \"-w\"` or `\"-s\"` are "+
-				"unsupported because they strip DWARF; rebuild without them, or bind through "+
-				"a struct / *struct parameter whose field names come from reflection", methodName, path))
+				"but the binary has no usable DWARF parameter names. Production builds with "+
+				"`-ldflags \"-w\"` or `\"-s\"` are unsupported because they strip DWARF; "+
+				"rebuild without them, or bind through a struct / *struct parameter whose "+
+				"field names come from reflection", methodName, path))
 		}
 	} else {
 		handler.paramNames = normalizeParamNames(nil, t.NumIn())
