@@ -419,12 +419,9 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	return plan
 }
 
-// decodeJSONExactStruct applies exact member names from the binding subsystem to a
-// lone business parameter, including structs nested in top-level containers.
-// Valid values are filtered recursively before the standard decoder runs,
-// preserving its pointer, slice, map, optional-field and UnmarshalTypeError
-// behavior. Types with their own JSON decoder keep ownership of their
-// representation.
+// decodeJSONExactStruct applies exact member names to whole-body and selected-member
+// targets, including containers, via flat, filtered-standard or identity decoding.
+// Types with their own JSON decoder keep ownership of their representation.
 func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
@@ -635,7 +632,8 @@ func unmarshalJSONExact(data []byte, dst reflect.Value) error {
 		return json.Unmarshal(filtered, dst.Addr().Interface())
 	}
 	// A standard-library-hidden field cannot be reached by rewriting its key.
-	decoder := jsonIdentityDecoder{jsonExactParser: jsonExactParser{data: data}}
+	parser := jsonExactParser{data: data}
+	decoder := jsonIdentityDecoder{jsonExactParser: parser}
 	decoder.index = skipJSONSpace(data, 0)
 	if err := decoder.valueInto(dst, false); err != nil {
 		return err
@@ -755,7 +753,7 @@ func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, o
 	if !wrapper.Elem().Field(1).Bool() {
 		return err
 	}
-	if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
+	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 		typeErr.Offset += int64(offset - 5)
 		typeErr.Field = strings.TrimPrefix(strings.TrimPrefix(typeErr.Field, "v"), ".")
 		if d.fieldPath != "" {
@@ -811,6 +809,8 @@ func (d *jsonIdentityDecoder) valueInto(dst reflect.Value, quoted bool) error {
 		if d.data[d.index] == '[' {
 			return d.arrayInto(dst)
 		}
+	default:
+		return d.rawInto(dst, false)
 	}
 	return d.rawInto(dst, false)
 }
@@ -1450,9 +1450,7 @@ func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 	return changed
 }
 
-// scanKey consumes one JSON string and reports whether it contains an escape.
-// Validated input always has a closing quote; the fallback retains the consumed
-// prefix defensively when this helper receives an unterminated string.
+// scanKey expects validated JSON at a string start; it consumes the string and reports escapes.
 func (p *jsonExactParser) scanKey() ([]byte, bool) {
 	start := p.index
 	p.index++

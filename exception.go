@@ -16,18 +16,16 @@ import (
 // A distinct named type, it documents intent at the hook boundary.
 type HTTPStatus int
 
-// PanicProcessor is the user-installed hook that renders every recovered panic
-// value into a response body and status. The body is any value the response
-// writer can render (string, error, struct, map, ...); once registered it owns
-// rendering for all recovered values, genuine crashes included, so it must avoid
+// PanicProcessor renders panics reaching the outer request boundary only while
+// the response is uncommitted and unhijacked, excluding local SSE serialization recovery.
+// The body is any supported payload (string, error, struct, map, ...).
+// Within this scope it owns rendering even genuine crashes and must avoid
 // leaking internal error details to the client.
 type PanicProcessor func(err any) (any, HTTPStatus)
 
-// RegisterPanicProcessor installs the panic renderer on the default engine. As
-// soon as one is registered it owns the rendering of every recovered value,
-// including unexpected crashes, so the caller takes on the responsibility of
-// not echoing internal errors. It is an assembling decision and panics once
-// Run is claimed.
+// RegisterPanicProcessor installs PanicProcessor on the default engine, with the
+// same outer-boundary, uncommitted/unhijacked scope and disclosure responsibility.
+// It is an assembling decision and panics once Run is claimed.
 func RegisterPanicProcessor(p PanicProcessor) {
 	defaultEngine.setPanicProcessor(p)
 }
@@ -38,11 +36,10 @@ func (e *engine) setPanicProcessor(p PanicProcessor) {
 	e.panicProcessor = p
 }
 
-// responseAbort is the panic value used to end a request early with a specific
-// status and a message that is safe to send to the client. The framework raises
-// it for its own answers (404, 405, 413, 501, request-parse and serialization
-// failures). Any other recovered value is treated as an unexpected crash and
-// never echoed to the client.
+// responseAbort carries framework-controlled status and client-safe text for
+// an early-exit panic or direct unmatched-route rendering (404/405 do not panic).
+// Without a custom PanicProcessor, other recovered values are unexpected crashes
+// answered with a generic 500 only while the response remains replaceable.
 type responseAbort struct {
 	// status is the client-safe HTTP status code
 	status int
@@ -120,6 +117,8 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 				return typeRecognitionError, textPlainCharset
 			}
 			return data, applicationJsonCharset
+		default:
+			// Other kinds continue through pointer and interface unwrapping.
 		}
 		return errorWritebackDepth(elem.Interface(), depth+1)
 	case reflect.Bool:
@@ -137,8 +136,8 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 	}
 }
 
-// errorMediaType chooses the same representation as errorWriteback without
-// serializing a payload whose response status forbids a body.
+// errorMediaType infers the intended representation without serializing a
+// body-forbidden payload; it cannot predict encoding-error plain-text fallback.
 func errorMediaType(err any) string {
 	return errorMediaTypeDepth(err, 0)
 }
@@ -187,13 +186,10 @@ func (e *engine) writeResponseAbort(rw responseWriter, halt responseAbort) {
 	if rw.hijacked() || rw.flushed() || rw.written() {
 		return
 	}
-	if rw.headed() {
-		rw.writeHeader()
-		return
-	}
+	// A recorded status is still replaceable until the response is committed.
 	resetRepresentationHeadersForStatus(rw.Header(), halt.status)
 	rw.Header().Set(contentType, textPlainCharset)
-	rw.WriteHeader(halt.status)
+	rw.replaceStatus(halt.status)
 	rw.writeHeader()
 	if bodyAllowedForStatus(halt.status) {
 		writeResponseBody(e.logger, rw, []byte(halt.body))
@@ -254,12 +250,12 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 	e.writeGeneric500(rw)
 }
 
-// catchRuntimePanic renders a panic value recovered by the outer request
-// boundary. A nil value is still a panic when GODEBUG=panicnil=1 is enabled.
-// It implements the strict leak-prevention policy: only framework-generated
-// aborts and values handed to a registered PanicProcessor reach the client
-// verbatim; anything else is an unexpected crash, logged server-side and
-// answered with a generic 500 so internal details never leak.
+// catchRuntimePanic handles panics recovered at the outer request boundary.
+// A nil value is still a panic when GODEBUG=panicnil=1 is enabled.
+// Committed or hijacked responses are preserved. For uncommitted, unhijacked
+// responses, only framework aborts or registered PanicProcessor payloads are
+// rendered; other values are logged server-side and answered with a generic 500
+// so internal details never leak.
 func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 	if rw.hijacked() || (rw.flushed() && !rw.written()) {
 		if _, ok := err.(responseAbort); !ok {
@@ -268,8 +264,8 @@ func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 		return
 	}
 
-	// A committed body can no longer be rewritten; only the recorded status
-	// (or the default 200) can still be flushed.
+	// A write attempt has already committed the status; log unexpected panics
+	// without rewriting the response. writeHeader is idempotent here.
 	if rw.written() {
 		if _, ok := err.(responseAbort); !ok {
 			e.logRecoveredPanic(err)

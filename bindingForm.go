@@ -25,8 +25,8 @@ var errRecursivePointerType = errors.New("recursive pointer type")
 // nameSources bundles the three by-name request sources a binder reads. It
 // lives inside the pooled Context, so priming it costs no allocation. Lookups
 // are exact: the request key must equal the bind name byte-for-byte. Struct
-// field names are pre-lowercased at registration so clients can send lowercase
-// keys without tags; the request data itself is never transformed.
+// fields without tags lowercase only their first rune; explicit tag names are
+// retained, and the request data itself is never transformed.
 type nameSources struct {
 	// path holds matched path parameters in compiled order.
 	path *pathValueSource

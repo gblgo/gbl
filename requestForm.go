@@ -128,7 +128,7 @@ func appendQueryValues(dst url.Values, raw string) error {
 	}
 }
 
-// appendFormValues appends every source value while preserving field order.
+// appendFormValues appends every source value, preserving value order within each field.
 func appendFormValues(dst, src url.Values) {
 	if len(dst) != 0 {
 		for key, values := range src {
@@ -436,7 +436,8 @@ func releasePooledForm(form *pooledForm) {
 	}
 	clear(form.objects)
 	clear(form.sets)
-	clear(form.body)
+	// ReadFrom can fill the owned buffer before failing, without assigning body.
+	clear(form.bodyBuffer.Bytes())
 	form.bodyBuffer.Reset()
 	form.body = form.body[:0]
 	if form.valuesExternal || form.large ||
@@ -597,7 +598,7 @@ func repeatedQueryKey(raw string) (string, int) {
 	iterator := queryIterator{raw: raw}
 	var first, second string
 	firstCount, secondCount := 0, 0
-	for scanned := 0; scanned < nativeRepeatedScanPairs; scanned++ {
+	for range nativeRepeatedScanPairs {
 		part, ok := iterator.next()
 		if !ok {
 			break
@@ -628,7 +629,7 @@ func repeatedQueryKey(raw string) (string, int) {
 }
 
 // parseNativeAndSelectedGeneral decodes bodies too large for the stack-backed
-// path, preallocating only a field repeated within the initial sample.
+// path, reserving space only for a field repeated within the initial sample.
 func (form *pooledForm) parseNativeAndSelectedGeneral(
 	raw string, keys requestKeySet, selective bool,
 ) (url.Values, int, error) {

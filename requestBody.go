@@ -28,7 +28,7 @@ var (
 	// maxFileMemory is the live multipart file-content memory threshold, read per
 	// request and capped by the per-file upload limit before parsing.
 	maxFileMemory atomic.Int64
-	// maxUploadFileSize is the live per-file upload cap, read per file.
+	// maxUploadFileSize is the live per-file upload cap, loaded once per multipart parse.
 	maxUploadFileSize atomic.Int64
 )
 
@@ -96,6 +96,8 @@ func releaseRecordedRequestBody(recorded *recordedRequestBody) {
 		recorded.prefix = bytes.Buffer{}
 		return
 	}
+	// Reset preserves backing bytes; erase the recorded region before reuse.
+	clear(recorded.prefix.Bytes())
 	recorded.prefix.Reset()
 	recordedBodyPool.Put(recorded)
 }
@@ -139,10 +141,10 @@ func SetMaxBodySize(size ByteSize) {
 	unlock()
 }
 
-// SetMaxFileSize sets the multipart in-memory spill threshold for file content:
-// file content up to size stays in memory, and excess spills to temporary files.
-// The effective threshold is the smaller of size and SetMaxUploadFileSize's cap.
-// The parser also reserves memory for non-file form fields. This does not limit
+// SetMaxFileSize sets the aggregate multipart file-content memory threshold;
+// excess may spill to temporary files. The effective threshold is the smaller
+// of size and SetMaxUploadFileSize's cap. Non-file fields and the separately
+// buffered full request body use additional memory. This does not limit
 // the total upload size; see SetMaxBodySize for that. It may be called only once.
 // Panics on a non-positive size, a second call, and once Run is claimed.
 func SetMaxFileSize(size ByteSize) {
@@ -161,8 +163,8 @@ func SetMaxFileSize(size ByteSize) {
 	unlock()
 }
 
-// SetMaxUploadFileSize sets a hard, per-file cap on every uploaded file
-// (any field, any part): a multipart file whose size exceeds the cap aborts
+// SetMaxUploadFileSize sets a hard cap on each framework-parsed multipart file
+// (any field or part), not raw-stream uploads. A file exceeding the cap aborts
 // the request with 413, before the handler runs. It defaults to
 // defaultMaxUploadFileSize (1 MiB). Distinct from SetMaxFileSize, which is
 // only the in-memory spill threshold, and from SetMaxBodySize, which caps the
@@ -286,7 +288,7 @@ func (b *recordedRequestBody) replay() io.ReadCloser {
 type preparedRequestBody struct {
 	// ReadCloser is the bounded request stream.
 	io.ReadCloser
-	// recorded is installed only when Context.Body is read before parsing.
+	// recorded is installed on pre-parse Context.Body calls for needsParse routes; Read records bytes.
 	recorded *recordedRequestBody
 }
 

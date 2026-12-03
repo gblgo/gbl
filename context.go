@@ -81,7 +81,7 @@ type Context struct {
 	index int
 	// pathValues holds matched dynamic segments in compiled parameter order.
 	pathValues *pathValueSource
-	// params is the lazy map materialized by PathParam.
+	// params is the lazy PathParam lookup map for larger routes.
 	params map[string]string
 	// rh is the immutable-matched route handler
 	rh *routeHandler
@@ -278,6 +278,12 @@ func (c *Context) PathParam(name string) string {
 		return empty
 	}
 	if c.params == nil {
+		// Small routes avoid building a map; larger routes retain cached repeated lookups.
+		if len(c.pathValues.params) <= 4 {
+			src := nameSources{path: c.pathValues}
+			value, _ := src.pathGet(name)
+			return value
+		}
 		c.params = pathParamsPool.Get().(map[string]string)
 		for i, param := range c.pathValues.params {
 			c.params[param.name] = c.pathValues.values[i]
@@ -345,8 +351,7 @@ func (c *Context) queryValues() url.Values {
 	return c.query
 }
 
-// FormValue returns the first value from the framework-parsed form view. It
-// falls back to the URL query and never starts a new body parse.
+// FormValue reads Request.Form when initialized, otherwise Query; it never parses the body.
 func (c *Context) FormValue(name string) string {
 	if c.request.Form != nil {
 		return c.request.Form.Get(name)
@@ -364,8 +369,8 @@ func (c *Context) ContentType() string { return c.Header(contentType) }
 func (c *Context) ContentLength() int64 { return c.request.ContentLength }
 
 // Body returns the bounded request body stream. It must not outlive the request.
-// On routes that bind parameters, reads made before terminal parsing are recorded
-// within the existing body limit and replayed before the remaining stream. Raw
+// On POST/PUT/PATCH parameter-parsing routes, reads before terminal parsing are
+// recorded within the body limit and replayed before the remaining stream. Raw
 // routes keep the original streaming path and pay no recording cost.
 func (c *Context) Body() io.ReadCloser {
 	wrapRequestBody(c.writer, c.request, requestBodyLimit())
@@ -655,11 +660,13 @@ func abortResponseSerialization(logger Logger, err error) {
 	abort(http.StatusInternalServerError, responseSerializationFailed)
 }
 
-// stageHandlerResult serializes one return value for deferred response writeback.
+// stageHandlerResult retains the raw return and serializes it only for pending writeback.
 func (c *Context) stageHandlerResult(result reflect.Value) {
 	// Retain the raw return; Result boxes it only if a middleware asks.
 	c.ret = result
-	if c.writer.hijacked() || !bodyAllowedForStatus(c.writer.status()) {
+	// A body write owns the response, so return-value serializers and their side effects are skipped;
+	// a header-only Flush still permits return-value writeback.
+	if c.writer.hijacked() || c.writer.written() || !bodyAllowedForStatus(c.writer.status()) {
 		c.writer.writeHeader()
 		c.handled = true
 		return

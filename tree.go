@@ -31,9 +31,7 @@ type routeNode struct {
 	handler *routeHandler
 	// literal children, keyed by exact segment text
 	staticNode map[string]*routeNode
-	// structural wildcard child, matched against any segment. Marker spelling and
-	// parameter names do not create distinct branches, so a generated node has at
-	// most one entry.
+	// single wildcard child shared across marker spellings and parameter names
 	varNode *routeNode
 }
 
@@ -194,9 +192,7 @@ func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 	}
 }
 
-// segmentPool recycles the per-request slice of path segments so matchNode
-// allocates nothing once warm. A pointer to the slice is stored to keep the
-// Get/Put boxing itself allocation-free.
+// segmentPool reuses normalization slices; storing pointers avoids boxing slice headers on Get/Put.
 var segmentPool = sync.Pool{
 	New: func() any { s := make([]string, 0, 8); return &s },
 }
@@ -406,8 +402,7 @@ func (e *engine) matchRequestNode(
 	return handler, source, nil
 }
 
-// matchNode finds the handler registered for method and path. It returns nil
-// when the method has no tree yet or nothing under it matches.
+// matchNode probes static and dynamic routes for method and path, without HEAD fallback.
 //
 // Exact static routes keep the allocation-free map fast path. A non-normalized
 // request is normalized and rechecked against that map before the dynamic tree,
@@ -457,9 +452,7 @@ func (e *engine) matchRouteTree(method httpMethod, path string) *routeHandler {
 	return searchNode(root, path, 0, 0)
 }
 
-// isNormalized reports whether the path already stores itself: no trailing
-// separator and no doubled one inside. Exact requests, which are the overwhelming
-// majority, therefore never reach the join the normalized probe needs.
+// isNormalized accepts paths of at least two bytes without repeated or trailing slashes; it does not check a leading slash.
 func isNormalized(path string) bool {
 	if len(path) < 2 || path[len(path)-1] == '/' {
 		return false
@@ -506,11 +499,7 @@ func (e *engine) allowFor(path string) []string {
 	return allowed
 }
 
-// searchNode recursively matches segments[index:] starting at root, preferring
-// a static child over the single structural variable child at every level.
-// Parameters are bound only after a terminal handler is found, using that
-// handler route-specific names; failed branches therefore leave no stray keys
-// and shared wildcard nodes need no backtracking cleanup.
+// searchNode scans path from offset, trying the static subtree before the wildcard; parameter capture follows a complete match.
 func searchNode(root *routeNode, path string, offset, segmentIndex int) *routeHandler {
 	if root == nil || segmentIndex > maxRoutePathSegments {
 		return nil
@@ -554,7 +543,7 @@ func nextPathSegment(path string, offset int) (string, int, bool) {
 	return path[offset:end], end + 1, true
 }
 
-// fillPathValues copies dynamic segments into the compiled handler parameter order.
+// fillPathValues copies dynamic segments in route-path order, as recorded by params.
 func fillPathValues(params []pathParam, path string, values []string) {
 	paramIndex, segmentIndex, offset := 0, 0, 0
 	for paramIndex < len(params) {

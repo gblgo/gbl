@@ -17,7 +17,8 @@ import (
 	"time"
 )
 
-// loggerFailureFileName names the diagnostic file written beside the executable.
+// loggerFailureFileName prefixes uniquely created diagnostic files beside the
+// executable, with a system temp directory fallback.
 const loggerFailureFileName = "gbl-logger-errors.log"
 
 // loggerFailure retains only the failed stage and recovered panic. Diagnostic
@@ -49,7 +50,7 @@ var (
 	loggerFailureStateMu sync.Mutex
 	// loggerFailureReporting records whether another goroutine is writing a diagnostic.
 	loggerFailureReporting bool
-	// loggerFailureDone is closed after the active diagnostic has been written.
+	// loggerFailureDone is closed after the active diagnostic attempt finishes.
 	loggerFailureDone chan struct{}
 )
 
@@ -113,7 +114,8 @@ func safePanicValue(value any) (string, bool) {
 	}
 }
 
-// reportLoggerFailure writes one timestamped diagnostic and falls back to stderr on file failure.
+// reportLoggerFailure makes a best-effort timestamped diagnostic file write,
+// falling back to a best-effort stderr write on file failure.
 func reportLoggerFailure(failure *loggerFailure) {
 	var b strings.Builder
 	b.WriteString(time.Now().UTC().Format(time.RFC3339Nano))

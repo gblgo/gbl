@@ -22,10 +22,10 @@ const (
   ┃╺┓  ┣┻┓  ┃
   ┗━┛  ┗━┛  ┗━╸`
 
-	// startupSuccessMessage is the one-line confirmation emitted after the
-	// banner block and logger probes. Unlike the art it is an ordinary Info
-	// record, so it carries the Logger timestamp and level (and console tint) as
-	// an explicit "we are live" event.
+	// startupSuccessMessage is the one-line Info confirmation emitted after
+	// listener publication, the banner block and logger probes, but before Serve.
+	// Unlike the art it is an ordinary Info record; the installed Logger controls
+	// its formatting.
 	startupSuccessMessage = "started successfully, ready to accept requests"
 
 	// module path of the framework itself, matching go.mod: the key for
@@ -49,8 +49,7 @@ func (e *engine) logStartupSuccess() {
 
 // renderBanner assembles the display block: the logo, then an aligned status
 // table. It is layout only; the actual sink is chosen by printBanner. The
-// trailing blank line separates the status table from later startup logs so the
-// block does not crowd them.
+// block ends with one newline, not a trailing blank line.
 func (e *engine) renderBanner(cfg *Config, addr net.Addr) string {
 	scheme := "http"
 	if cfg.useTLS {

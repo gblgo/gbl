@@ -17,24 +17,25 @@ import (
 )
 
 // Logger is the minimal, zero-dependency logging contract of gbl. The framework
-// routes every message it emits internally — a recovered panic, a validation
-// failure — through the engine Logger. It never binds
-// hard to a specific package. So the destination, the format and (where the
-// implementation supports them) the structured fields are all the
+// routes normal framework events — a recovered panic, a validation failure —
+// through the engine Logger; emergency custom-Logger-panic diagnostics bypass it.
+// It never binds hard to a specific package. So the destination, the format and
+// (where the implementation supports them) the structured fields are all the
 // application choice.
 //
 // Each method takes trailing key/value pairs: msg describes the event, then
 // alternating keys and their values. A structured backend such as zap or slog
 // can consume them directly, while the default keeps a plain-text shape.
 // Implement the interface and install it with SetLogger; a one-line adapter is
-// enough. File logging is one such integration: the framework itself only
-// prints to the console, and an application that wants files installs a Logger
-// that writes there. Logger methods must return promptly and must not call back
-// into gbl.Info, gbl.Warn, gbl.Error or gbl.Print. Print writes preformatted text
-// without a timestamp or level. Run probes the Warn and Error methods of a custom
-// Logger after the banner and before startup Info logging. A panic from a custom
-// Logger is recorded with its stage, safe panic value/type and stack, then
-// terminates the process with exit status 1.
+// enough. File logging is one such integration: the default logger writes to
+// stderr, and an application that wants files installs a Logger that writes there.
+// Emergency diagnostics may create files. Logger methods must return promptly and
+// must not call back into gbl.Info, gbl.Warn, gbl.Error or gbl.Print. Print writes
+// preformatted text without a timestamp or level. Run probes the Warn and Error
+// methods of a custom Logger after the banner and before startup Info logging.
+// A panic from a custom Logger triggers a best-effort diagnostic with its stage,
+// safe panic type/scalar value and stack, then exits with status 1 without running
+// pending defers. Concurrent failures wait for the first diagnostic attempt.
 type Logger interface {
 	// Info reports a routine event with optional key-value pairs.
 	Info(msg string, keysAndValues ...any)
@@ -157,10 +158,7 @@ type stdLogger struct {
 	mu sync.Mutex
 }
 
-// newStdLogger builds the default logger. The tinting decision is made once,
-// here: consoleWriter hands back the bare os.Stderr when the destination is
-// not a color-capable terminal (or NO_COLOR is set), so pipes, redirects and
-// CI carry no wrapper layer and no escape codes at all.
+// newStdLogger decides tinting once from terminal detection, VT support, TERM=dumb and nonempty NO_COLOR.
 func newStdLogger() *stdLogger {
 	raw := os.Stderr
 	return &stdLogger{l: log.New(consoleWriter(raw), "", log.LstdFlags), raw: raw}

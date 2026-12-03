@@ -117,11 +117,7 @@ func equalMethodName(name, upper string) bool {
 	return name == upper
 }
 
-// isBodyMethod reports whether GBL parses a request body for this method.
-//
-// GET, HEAD, DELETE and OPTIONS never touch the body, whatever Content-Type the
-// client sent. PATCH joins POST and PUT here because partial updates are its
-// whole purpose.
+// isBodyMethod permits automatic body binding for POST, PUT and PATCH; other methods may still read Context.Body.
 func (m httpMethod) isBodyMethod() bool {
 	return m == methodPost || m == methodPut || m == methodPatch
 }
@@ -162,10 +158,11 @@ type routeHandler struct {
 // Grammar: a path consists of slash-separated segments. A segment is either a
 // literal or a variable written as :name or {name}; both forms bind identically.
 // The marker must lead the segment and appear exactly once: no nesting such as
-// :: or {{, no marker in the middle as in a:b or a{b, no empty name as in a lone
-// colon or {}, and braces must be paired. Variable names must be non-keyword Go
-// identifiers and unique within the path, because one params map key cannot
-// represent two positions. Paths exceeding maxRoutePathSegments are rejected
+// doubled colons or doubled opening braces, no marker after a literal prefix,
+// no empty name as in a lone colon or an empty variable marker, and braces must
+// be paired. Variable names must be non-keyword Go
+// identifiers and unique within the path: one name identifies one position.
+// Paths exceeding maxRoutePathSegments are rejected
 // before full allocation. Any violation aborts startup; the reason is logged
 // through the engine before the panic, so a bad registration stays explainable
 // after deploy. In error texts, *** stands for any offending characters.
@@ -208,7 +205,7 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 		}
 
 		// The name has to be usable as a Go parameter name, or it could never
-		// match any handler argument: a stray character in :id} would register
+		// match any handler argument: a stray closing brace in a variable segment would register
 		// silently and bind the zero value on every request.
 		if meta.isVar {
 			if !isGoIdentifier(meta.paramName) {
@@ -241,8 +238,7 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 const (
 	// methodValueSuffix marks a bound method value such as hs.Lookup.
 	methodValueSuffix = "-fm"
-	// genericArgsMask is the type-argument mask in a generic instantiation name
-	// such as echo[int].
+	// genericArgsMask is the runtime type-argument mask, as in echo[...].
 	genericArgsMask = "[...]"
 )
 
@@ -250,7 +246,7 @@ const (
 // the handler, chooses a response content type from its return kind, builds the
 // bind plan and recovers parameter names (aborting at startup if name-based
 // binding would be unreliable), freezes the request middleware chain, and
-// inserts the route into the method tree. It runs once, at startup, then
+// publishes it in the static map or dynamic tree. It runs once at startup, then
 // releases the registration queue and DWARF cache.
 func (e *engine) generateRoute() {
 	// Collect every handler position so DWARF indexes only these file:line keys.
@@ -331,7 +327,11 @@ func (e *engine) validateRouteSignature(
 			))
 		}
 	}
-	if isMethodExpression(v, t) {
+	if method, err := e.isMethodExpression(v, t); err != nil {
+		e.failStartup(fmt.Errorf("gbl: handler for %s %s has ambiguous handler identity: "+
+			"cannot distinguish a closure from a method expression: %w; "+
+			"keep DWARF debug information or rename the shadowing local type", methodName, path, err))
+	} else if method {
 		e.failStartup(fmt.Errorf(
 			"gbl: handler for %s %s is not supported: method expression",
 			methodName, path,
@@ -340,14 +340,14 @@ func (e *engine) validateRouteSignature(
 	return t
 }
 
-// routeContentType derives the provisional response media type from the handler
-// return type. An empty result defers the choice to the concrete response value.
+// routeContentType requires supported concrete or error return types and derives a provisional media type.
 func (e *engine) routeContentType(
 	t reflect.Type, methodName, path string,
 ) string {
 	if t.NumOut() == 0 {
 		return empty
 	}
+	// Pointer chains are allowed, but recursive or excessive-depth types are rejected before error checks.
 	out, ok := derefType(t.Out(0))
 	if !ok {
 		e.failStartup(fmt.Sprintf(
@@ -355,6 +355,7 @@ func (e *engine) routeContentType(
 			methodName, path, t.Out(0),
 		))
 	}
+	// Interfaces and concrete types implementing error are allowed for plain-text Error message rendering.
 	if t.Out(0).Implements(responseErrorType) {
 		return textPlainCharset
 	}
@@ -364,18 +365,31 @@ func (e *engine) routeContentType(
 	if pointerComposite {
 		return empty
 	}
+	// Composite returns are accepted by kind; their contents and JSON validity are checked at runtime.
 	switch out.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array:
 		return applicationJsonCharset
-	case reflect.Interface:
-		return empty
 	case reflect.Slice:
 		if out.Elem().Kind() == reflect.Uint8 {
 			return textPlainCharset
 		}
 		return applicationJsonCharset
-	default:
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
 		return textPlainCharset
+	default:
+		// Inner pointer or element types implementing error remain valid, including named channels and functions.
+		for responseType := t.Out(0); responseType.Kind() == reflect.Pointer; {
+			responseType = responseType.Elem()
+			if responseType.Implements(responseErrorType) {
+				return textPlainCharset
+			}
+		}
+		// Without an error implementation, reject any, other interfaces, channels, functions, and unsafe.Pointer, even via pointers.
+		e.failStartup(fmt.Sprintf("unsupported handler return type for %s %s: %s", methodName, path, t.Out(0)))
+		return empty
 	}
 }
 
@@ -494,44 +508,96 @@ func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 	statics[path] = handler
 }
 
-// isMethodExpression reports whether v is a method expression such as T.M. Its
-// runtime name ends in Type.Method and its reflected first parameter is the
-// receiver, unlike a normal function whose name has only the package/function
-// separator.
-func isMethodExpression(v reflect.Value, t reflect.Type) bool {
+// isMethodExpression resolves name collisions using compiler type identity, never a .funcN exemption.
+func (e *engine) isMethodExpression(v reflect.Value, t reflect.Type) (bool, error) {
 	if t.NumIn() == 0 {
-		return false
+		return false, nil
 	}
 	fun := runtime.FuncForPC(v.Pointer())
 	if fun == nil {
-		return false
+		return false, nil
 	}
-	return isMethodExpressionName(fun.Name(), t.In(0))
+	// Anonymous receiver methods use the compiler's go: pseudo-package, never a user package.
+	if strings.HasPrefix(fun.Name(), "go:") {
+		receiver, ok := derefType(t.In(0))
+		if ok && receiver.Name() == empty && (receiver.Kind() == reflect.Struct || receiver.Kind() == reflect.Interface) {
+			return true, nil
+		}
+	}
+	if !isMethodExpressionName(fun.Name(), t.In(0)) {
+		return false, nil
+	}
+	// Reflection erases local type scope suffixes; only colliding names need DWARF to distinguish them.
+	entry, found, _ := e.lookupHandlerDWARF(v)
+	if !found || entry.ambiguous || entry.firstType == empty {
+		// Public reflection omits private methods, so missing identity cannot safely prove a closure.
+		if e.dwarfIndexErr != nil {
+			return false, e.dwarfIndexErr
+		}
+		return false, fmt.Errorf("DWARF has no unique first-parameter type")
+	}
+	return isMethodExpressionTypeName(fun.Name(), entry.firstType), nil
 }
 
-// isMethodExpressionName parses a runtime function name independently of its
-// reflected value. The receiver must match the full package-qualified type
-// identity: comparing only the final component misclassifies ordinary functions
-// from packages whose final import-path element contains a dot.
+// isMethodExpressionName is only a candidate filter: a local type can shadow its enclosing function name.
 func isMethodExpressionName(name string, receiverType reflect.Type) bool {
-	lastDot := strings.LastIndex(name, ".")
-	if lastDot < 0 {
-		return false
-	}
-	prefix := name[:lastDot]
 	receiver, ok := derefType(receiverType)
 	if !ok {
 		return false
 	}
-	identity := receiver.PkgPath() + "." + receiver.Name()
-	pointerIdentity := receiver.PkgPath() + ".(*" + receiver.Name() + ")"
-	return runtimeReceiverHasIdentity(prefix, identity) || runtimeReceiverHasIdentity(prefix, pointerIdentity)
+	// Promoted methods on local types retain ·N in symbols but lose it in reflection.
+	if scope := strings.Index(name, "·"); scope >= 0 {
+		end := scope + len("·")
+		for end < len(name) && name[end] >= '0' && name[end] <= '9' {
+			end++
+		}
+		if end > scope+len("·") {
+			name = name[:scope] + name[end:]
+		}
+	}
+	return isMethodExpressionTypeName(name, runtimePackagePrefix(receiver.PkgPath())+"."+receiver.Name())
 }
 
-// runtimeReceiverHasIdentity accepts an exact receiver spelling or one with an
-// additional dot-delimited prefix while retaining the complete type identity.
-func runtimeReceiverHasIdentity(runtimeReceiver, identity string) bool {
-	return runtimeReceiver == identity || strings.HasSuffix(runtimeReceiver, "."+identity)
+// isMethodExpressionTypeName keeps package identity and local scope suffixes, including for private methods.
+func isMethodExpressionTypeName(name, typeName string) bool {
+	methodDot := strings.LastIndexByte(name, '.')
+	if methodDot < 0 {
+		return false
+	}
+	prefix := name[:methodDot]
+	identity := strings.TrimLeft(typeName, "*")
+	typeDot := strings.LastIndexByte(identity, '.')
+	if typeDot < 0 {
+		return false
+	}
+	pointerIdentity := identity[:typeDot+1] + "(*" + identity[typeDot+1:] + ")"
+	// Prefix and suffix matches can confuse other packages or closures nested inside methods with the receiver.
+	return prefix == identity || prefix == pointerIdentity
+}
+
+// runtimePackagePrefix mirrors Go's symbol escaping; reflection retains the unescaped import path.
+func runtimePackagePrefix(path string) string {
+	lastSlash := strings.LastIndexByte(path, '/')
+	var escaped strings.Builder
+	const hex = "0123456789abcdef"
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c <= ' ' || c == '.' && i > lastSlash || c == '%' || c == '"' || c >= 0x7f {
+			if escaped.Cap() == 0 {
+				escaped.Grow(len(path) + 2)
+				escaped.WriteString(path[:i])
+			}
+			escaped.WriteByte('%')
+			escaped.WriteByte(hex[c>>4])
+			escaped.WriteByte(hex[c&0xf])
+		} else if escaped.Cap() != 0 {
+			escaped.WriteByte(c)
+		}
+	}
+	if escaped.Cap() == 0 {
+		return path
+	}
+	return escaped.String()
 }
 
 // resolveParamNames recovers handler parameter names from DWARF.
@@ -540,13 +606,23 @@ func (e *engine) resolveParamNames(v reflect.Value) ([]string, bool, string, str
 	return names, resolved, ambiguous, "DWARF"
 }
 
-// lookupParamNamesDWARF recovers handler parameter names only from binary DWARF.
-// The index uses the runtime source position as a stable key for closures and
-// function literals. Missing or stripped debug information fails route generation.
-//
-// The second return reports whether DWARF yielded names. The third return marks
-// duplicate positions whose handler identity is ambiguous.
+// lookupParamNamesDWARF reports unresolved names or their ambiguous source position without guessing.
 func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string) {
+	entry, found, key := e.lookupHandlerDWARF(v)
+	if !found {
+		return nil, false, empty
+	}
+	if entry.ambiguous {
+		return nil, false, key
+	}
+	if len(entry.names) == 0 {
+		return nil, false, empty
+	}
+	return entry.names, true, empty
+}
+
+// lookupHandlerDWARF shares one lazy, source-position index between name binding and identity checks.
+func (e *engine) lookupHandlerDWARF(v reflect.Value) (dwarfParamNames, bool, string) {
 	if e.dwarfIndex == nil {
 		index, err := buildDWARFIndexFor(e.dwarfTargets)
 		e.dwarfIndexErr = err
@@ -559,28 +635,19 @@ func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string)
 		e.dwarfIndex = index
 	}
 	if len(e.dwarfIndex) == 0 {
-		return nil, false, empty
+		return dwarfParamNames{}, false, empty
 	}
 
 	pc := v.Pointer()
 	funPc := runtime.FuncForPC(pc)
 	if funPc == nil {
-		return nil, false, empty
+		return dwarfParamNames{}, false, empty
 	}
 
 	file, line := funPc.FileLine(pc)
 	key := file + colon + strconv.Itoa(line)
-	entry, ok := e.dwarfIndex[key]
-	if !ok {
-		return nil, false, empty
-	}
-	if entry.ambiguous {
-		return nil, false, key
-	}
-	if len(entry.names) == 0 {
-		return nil, false, empty
-	}
-	return entry.names, true, empty
+	entry, found := e.dwarfIndex[key]
+	return entry, found, key
 }
 
 // normalizeParamNames copies recovered names to exactly count entries without

@@ -13,16 +13,15 @@ import (
 	"sync"
 )
 
-// responseWriter is the internal response sink of gbl, handed to handlers,
-// middleware and the panic path. It embeds http.ResponseWriter and adds
-// unexported accessors the framework uses to coordinate deferred writeback:
-// whether a status or body has been committed, the effective status and the
-// byte count.
+// responseWriter is the framework's internal response sink; business handlers
+// receive public capability-aware views instead. It embeds http.ResponseWriter
+// and adds unexported accessors for deferred writeback: status and write state,
+// effective status and byte count.
 // The type stays unexported so none of those internals surface in the public API.
 type responseWriter interface {
 	// ResponseWriter http.ResponseWriter provides the base header, status and body methods.
 	http.ResponseWriter
-	// written reports whether Write has been called, including a zero-length write.
+	// written reports pre-hijack Write/WriteString attempts, including empty or body-policy-rejected writes.
 	written() bool
 	// flushed reports whether the final status has reached the underlying writer.
 	flushed() bool
@@ -52,10 +51,10 @@ type pooledResponseWriter struct {
 
 	// statusCode is the recorded status code.
 	statusCode int
-	// bytesWritten is the total body byte count passed to the underlying writer.
+	// bytesWritten sums the byte counts returned by underlying writes.
 	bytesWritten int
 
-	// writtenStatus records Write calls, including zero-length writes.
+	// writtenStatus records pre-hijack Write/WriteString attempts, including empty or body-policy-rejected writes.
 	writtenStatus bool
 	// headedStatus records whether WriteHeader has recorded a status.
 	headedStatus bool
@@ -163,9 +162,9 @@ func (rw *pooledResponseWriter) WriteHeader(code int) {
 	rw.statusCode = code
 }
 
-// Header exposes the underlying writer live header map. Headers are not staged
-// like the status and byte count: net/http snapshots them when the status is
-// flushed, so they must already be on the underlying writer by then.
+// Header exposes the underlying writer's live header map; only final status is
+// staged, not headers or byte counts. net/http snapshots headers when the status
+// is flushed, so they must already be on the underlying writer by then.
 func (rw *pooledResponseWriter) Header() http.Header {
 	return rw.w.Header()
 }
@@ -272,7 +271,7 @@ func resetRepresentationHeadersForStatus(header http.Header, status int) {
 // size reports how many body bytes have been written so far.
 func (rw *pooledResponseWriter) size() int { return rw.bytesWritten }
 
-// written reports whether Write has been called, including a zero-length write.
+// written reports pre-hijack Write/WriteString attempts, including empty or body-policy-rejected writes.
 func (rw *pooledResponseWriter) written() bool {
 	return rw.writtenStatus
 }
