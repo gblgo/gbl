@@ -1,2 +1,0 @@
-go test fuzz v1
-[]byte("line1\r\nline2\r\n")

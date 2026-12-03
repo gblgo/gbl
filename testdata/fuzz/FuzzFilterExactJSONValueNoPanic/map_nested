@@ -1,3 +1,0 @@
-go test fuzz v1
-[]byte("{\"key\":{\"value\":7},\"other\":[{\"value\":8}]}")
-uint8(4)
