@@ -380,6 +380,12 @@ func (e *engine) shutdown(ctx context.Context) error {
 		return http.ErrServerClosed
 	}
 
+	return e.drainServer(ctx, server, listener)
+}
+
+// drainServer owns the fixed shutdown sequence after the drain lock is held.
+// A failed drain leaves shutdownDone unset so a later call can retry it.
+func (e *engine) drainServer(ctx context.Context, server *http.Server, listener net.Listener) error {
 	// Publish shutdown before touching the server so a Run blocked in startup
 	// logging can observe the request and skip Serve after the Logger returns.
 	e.shutdownStarted.Store(true)
