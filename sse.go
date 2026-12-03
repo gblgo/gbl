@@ -461,7 +461,7 @@ func (s *sseWriter) fail(err error) error {
 	s.callbackMu.Unlock()
 
 	if started && s.logger != nil {
-		s.logger.Error("SSE stream failed", "error", err)
+		go logSSEFailure(s.logger, err)
 	}
 	if callback != nil {
 		go s.runCallback("error", func() { callback(err) })
@@ -469,6 +469,11 @@ func (s *sseWriter) fail(err error) error {
 		go s.notifyErrorAfterDrain()
 	}
 	return err
+}
+
+// logSSEFailure runs custom Logger code outside stream locks and completion paths.
+func logSSEFailure(logger Logger, err error) {
+	logger.Error("SSE stream failed", "error", err)
 }
 
 // notifyErrorAfterDrain delays OnError until every in-flight Send has finished.

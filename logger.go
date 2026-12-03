@@ -29,12 +29,12 @@ import (
 // Implement the interface and install it with SetLogger; a one-line adapter is
 // enough. File logging is one such integration: the framework itself only
 // prints to the console, and an application that wants files installs a Logger
-// that writes there. Logger methods must not call back into gbl.Info, gbl.Warn,
-// gbl.Error or gbl.Print. Print writes preformatted text without a timestamp or
-// level. Run probes the Warn and Error methods of a custom Logger after the banner and
-// before startup Info logging. A panic from a custom Logger is recorded with its
-// stage, safe panic value/type and stack, then terminates the process with exit
-// status 1.
+// that writes there. Logger methods must return promptly and must not call back
+// into gbl.Info, gbl.Warn, gbl.Error or gbl.Print. Print writes preformatted text
+// without a timestamp or level. Run probes the Warn and Error methods of a custom
+// Logger after the banner and before startup Info logging. A panic from a custom
+// Logger is recorded with its stage, safe panic value/type and stack, then
+// terminates the process with exit status 1.
 type Logger interface {
 	// Info reports a routine event with optional key-value pairs.
 	Info(msg string, keysAndValues ...any)
