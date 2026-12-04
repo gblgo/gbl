@@ -73,8 +73,11 @@ type CorsConfig struct {
 // validate enforces the CORS security policy at wiring time. The CORS
 // specification forbids Access-Control-Allow-Credentials: true together with
 // a wildcard Access-Control-Allow-Origin value: browsers reject such a response
-// instead of making it readable. The configuration is therefore a startup error
-// rather than a runtime condition or a silently downgraded policy.
+// instead of making it readable. A wildcard Access-Control-Allow-Headers value
+// has the same restriction, and the preflight matcher cannot honour it either,
+// so it would reject every preflight that names a real header. Both combinations
+// are therefore a startup error rather than a runtime condition or a silently
+// downgraded policy.
 func (cc *CorsConfig) validate() error {
 	// A negative MaxAge has no representable CORS meaning. Reject it as a
 	// configuration error during startup rather than omitting the header and
@@ -88,6 +91,13 @@ func (cc *CorsConfig) validate() error {
 				return errors.New("gbl: invalid CORS config: AllowCredentials cannot be " +
 					"true while AllowedOrigins contains \"*\"; list the explicit origins " +
 					"allowed to send credentials instead")
+			}
+		}
+		for _, header := range cc.AllowedHeaders {
+			if strings.EqualFold(strings.TrimSpace(header), asterisk) {
+				return errors.New("gbl: invalid CORS config: AllowCredentials cannot be " +
+					"true while AllowedHeaders contains \"*\"; list the explicit headers " +
+					"allowed to be sent with credentials instead")
 			}
 		}
 	}
@@ -203,10 +213,32 @@ func (e *engine) useCors(cc *CorsConfig) {
 			e.failStartup(err)
 			return
 		}
+		warnExposedWildcardWithCredentials(e.logger, &owned)
 		cc = &owned
 	}
 	e.cors = cc
 	unlock()
+}
+
+// warnExposedWildcardWithCredentials reports a policy that starts and serves
+// normally but has no effect on credentialed requests. Browsers do not expand a
+// wildcard Access-Control-Expose-Headers value when the request credentials mode
+// is include, so a client that sends cookies reads no header outside the
+// CORS-safelisted set. Configuration alone does not reveal whether a client sends
+// credentials, so this warns instead of failing startup.
+func warnExposedWildcardWithCredentials(logger Logger, cc *CorsConfig) {
+	if !cc.AllowCredentials {
+		return
+	}
+	for _, header := range cc.ExposedHeaders {
+		if header == asterisk {
+			logger.Warn("gbl: CORS ExposedHeaders contains \"*\" while AllowCredentials is " +
+				"true; browsers do not expand that wildcard for a request that sends " +
+				"credentials, so such a client reads no response header outside the " +
+				"CORS-safelisted set; list the explicit response headers to expose instead")
+			return
+		}
+	}
 }
 
 // isPreflightRequest reports whether r is a CORS preflight request.
@@ -539,7 +571,10 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 
 	header.Set(accessControlAllowMethods, ch.allowMethods)
-	header.Set(accessControlAllowHeaders, ch.allowHeaders)
+	// An empty allow-list stays absent: an empty field would still claim a header policy.
+	if ch.allowHeaders != empty {
+		header.Set(accessControlAllowHeaders, ch.allowHeaders)
+	}
 	if ch.maxAge != empty {
 		header.Set(accessControlMaxAge, ch.maxAge)
 	}
