@@ -73,11 +73,13 @@ type CorsConfig struct {
 // validate enforces the CORS security policy at wiring time. The CORS
 // specification forbids Access-Control-Allow-Credentials: true together with
 // a wildcard Access-Control-Allow-Origin value: browsers reject such a response
-// instead of making it readable. A wildcard Access-Control-Allow-Headers value
-// has the same restriction, and the preflight matcher cannot honour it either,
-// so it would reject every preflight that names a real header. Both combinations
-// are therefore a startup error rather than a runtime condition or a silently
-// downgraded policy.
+// instead of making it readable. Wildcard Access-Control-Allow-Methods and
+// Access-Control-Allow-Headers values carry the same restriction, and a
+// credentialed preflight matcher cannot honor either one, so both would reject
+// every preflight that names a real method or header. All three combinations are
+// therefore a startup error rather than a runtime condition or a silently
+// downgraded policy. Without credentials a wildcard stays valid and is honored
+// by the matcher itself.
 func (cc *CorsConfig) validate() error {
 	// A negative MaxAge has no representable CORS meaning. Reject it as a
 	// configuration error during startup rather than omitting the header and
@@ -91,6 +93,13 @@ func (cc *CorsConfig) validate() error {
 				return errors.New("gbl: invalid CORS config: AllowCredentials cannot be " +
 					"true while AllowedOrigins contains \"*\"; list the explicit origins " +
 					"allowed to send credentials instead")
+			}
+		}
+		for _, method := range cc.AllowedMethods {
+			if strings.EqualFold(strings.TrimSpace(method), asterisk) {
+				return errors.New("gbl: invalid CORS config: AllowCredentials cannot be " +
+					"true while AllowedMethods contains \"*\"; list the explicit methods " +
+					"allowed to be called with credentials instead")
 			}
 		}
 		for _, header := range cc.AllowedHeaders {
@@ -213,31 +222,33 @@ func (e *engine) useCors(cc *CorsConfig) {
 			e.failStartup(err)
 			return
 		}
-		warnExposedWildcardWithCredentials(e.logger, &owned)
 		cc = &owned
 	}
 	e.cors = cc
 	unlock()
+	// The warning runs a custom Logger method, so it must stay outside the
+	// assembly lock: a Logger that re-enters an assembling API would deadlock.
+	if cc != nil {
+		warnExposedWildcardWithCredentials(e.logger, cc)
+	}
 }
 
 // warnExposedWildcardWithCredentials reports a policy that starts and serves
 // normally but has no effect on credentialed requests. Browsers do not expand a
 // wildcard Access-Control-Expose-Headers value when the request credentials mode
-// is include, so a client that sends cookies reads no header outside the
-// CORS-safelisted set. Configuration alone does not reveal whether a client sends
-// credentials, so this warns instead of failing startup.
+// is set to the literal value "include", so a client that sends cookies reads
+// only response headers included in the browser's default CORS-safe set.
+// Configuration alone does not reveal whether a client sends credentials, so this
+// warns instead of failing startup.
 func warnExposedWildcardWithCredentials(logger Logger, cc *CorsConfig) {
 	if !cc.AllowCredentials {
 		return
 	}
-	for _, header := range cc.ExposedHeaders {
-		if header == asterisk {
-			logger.Warn("gbl: CORS ExposedHeaders contains \"*\" while AllowCredentials is " +
-				"true; browsers do not expand that wildcard for a request that sends " +
-				"credentials, so such a client reads no response header outside the " +
-				"CORS-safelisted set; list the explicit response headers to expose instead")
-			return
-		}
+	if slices.Contains(cc.ExposedHeaders, asterisk) {
+		logger.Warn("gbl: CORS ExposedHeaders contains \"*\" while AllowCredentials is " +
+			"true; browsers do not expand that wildcard for a request that sends " +
+			"credentials, so such a client reads only response headers included in the " +
+			"browser's default CORS-safe set; list the explicit response headers to expose instead")
 	}
 }
 
@@ -263,7 +274,10 @@ type corsHandler struct {
 	// maxAge is the preflight cache lifetime in seconds
 	maxAge string
 	// wildcard records whether any allowed origin is unrestricted
-	wildcard        bool
+	wildcard bool
+	// methodsWildcard records whether every method is permitted; credentials forbid it
+	methodsWildcard bool
+	// headersWildcard records whether every request header is permitted; credentials forbid it
 	headersWildcard bool
 	// expose records whether response headers should be exposed
 	expose bool
@@ -450,6 +464,7 @@ func newCorsHandler(e *engine, cc *CorsConfig) *corsHandler {
 		exposeHeaders:     strings.Join(cc.ExposedHeaders, headerComma),
 		maxAge:            maxAge,
 		wildcard:          wildcard,
+		methodsWildcard:   !cc.AllowCredentials && slices.Contains(cc.AllowedMethods, asterisk),
 		headersWildcard:   !cc.AllowCredentials && slices.Contains(cc.AllowedHeaders, asterisk),
 		expose:            len(cc.ExposedHeaders) > 0,
 		originVary:        originVary,
@@ -500,14 +515,11 @@ func containsInMap(m map[string]struct{}, target string) bool {
 }
 
 // matchOrigin resolves the Access-Control-Allow-Origin value for an origin and
-// reports whether it is permitted. A wildcard yields the same literal value (unless
-// credentials are enabled, which forbids wildcards); an allow-listed origin is
-// echoed back verbatim.
+// reports whether it is permitted. A wildcard yields the same literal value; an
+// allow-listed origin is echoed back verbatim. Credentials never coexist with a
+// wildcard origin, because validate rejects that combination at startup.
 func (ch *corsHandler) matchOrigin(origin string) (string, bool) {
 	if ch.wildcard {
-		if ch.config.AllowCredentials {
-			return empty, false
-		}
 		return asterisk, true
 	}
 	var allowed bool
@@ -522,8 +534,13 @@ func (ch *corsHandler) matchOrigin(origin string) (string, bool) {
 	return empty, false
 }
 
-// allowsMethod applies the same configured method policy to preflight and simple requests.
+// allowsMethod applies the same configured method policy to preflight and simple
+// requests. A credential-free wildcard permits every method; credentials forbid
+// that combination at startup, so the matcher never has to narrow it.
 func (ch *corsHandler) allowsMethod(method string) bool {
+	if ch.methodsWildcard {
+		return true
+	}
 	if len(ch.config.AllowedMethods) <= corsLinearScanLimit {
 		return containsFold(ch.config.AllowedMethods, method)
 	}
@@ -593,27 +610,20 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if preflight {
 		varyFields = ch.preflightVary
 	}
-	var corsWriter *corsResponseWriter
-	if len(varyFields) > 0 {
-		for _, field := range varyFields {
-			ensureVaryHeader(header, field)
-		}
-		corsWriter = acquireCorsResponseWriter(w)
-		corsWriter.varyFields = varyFields
-		defer releaseCorsResponseWriter(corsWriter)
-		w = corsWriter
+	// Both vary sets are non-empty, so every request borrows a policy writer that
+	// restores or clears the policy headers at the commit boundary.
+	for _, field := range varyFields {
+		ensureVaryHeader(header, field)
 	}
+	corsWriter := acquireCorsResponseWriter(w)
+	corsWriter.varyFields = varyFields
+	defer releaseCorsResponseWriter(corsWriter)
+	w = corsWriter
 
 	// Without Origin there is no CORS permission request to evaluate.
 	if origin == empty {
 		ch.engine.serveHTTP(w, r)
 		return
-	}
-
-	if corsWriter == nil {
-		corsWriter = acquireCorsResponseWriter(w)
-		defer releaseCorsResponseWriter(corsWriter)
-		w = corsWriter
 	}
 
 	// Match Origin
