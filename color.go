@@ -114,12 +114,15 @@ func (c colorWriter) Write(p []byte) (int, error) {
 }
 
 // noColorRequested reports whether the de facto NO_COLOR convention asks for
-// plain output: the variable is set and non-empty, whatever it holds.
+// plain output: the variable is set and non-empty, whatever it holds. It is
+// consulted once, while the package-level engine builds its default logger.
 func noColorRequested() bool {
 	return os.Getenv("NO_COLOR") != empty
 }
 
 // consoleWriter disables level tinting for non-terminals, TERM=dumb, nonempty NO_COLOR, or failed Windows VT setup.
+// The decision is made once during package initialization, so the environment
+// must already be set before the process starts.
 func consoleWriter(f *os.File) io.Writer {
 	if noColorRequested() || os.Getenv("TERM") == "dumb" || !detectTerminal(f) {
 		return f
