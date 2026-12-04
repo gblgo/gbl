@@ -43,47 +43,33 @@ func (e *engine) registerWith(method httpMethod, path string, fn any, group *rou
 	)
 }
 
-// Get registers a handler for GET requests at path.
-func Get(path string, fn any) {
-	defer defaultEngine.assertAssembling("Get")()
-	defaultEngine.register(methodGet, path, fn)
+// registerVerb queues an engine-level route while holding the assembly lock, so
+// the read-only-after-Run guard and the registration itself cannot drift apart.
+func (e *engine) registerVerb(method httpMethod, op, path string, fn any) {
+	defer e.assertAssembling(op)()
+	e.register(method, path, fn)
 }
+
+// Get registers a handler for GET requests at path.
+func Get(path string, fn any) { defaultEngine.registerVerb(methodGet, "Get", path, fn) }
 
 // Head registers a handler for HEAD.
 //
 // Registering it is optional: an unregistered HEAD automatically reuses the GET
 // route for the same path.
-func Head(path string, fn any) {
-	defer defaultEngine.assertAssembling("Head")()
-	defaultEngine.register(methodHead, path, fn)
-}
+func Head(path string, fn any) { defaultEngine.registerVerb(methodHead, "Head", path, fn) }
 
 // Post registers a POST handler; automatic body binding follows Content-Type when needed.
-func Post(path string, fn any) {
-	defer defaultEngine.assertAssembling("Post")()
-	defaultEngine.register(methodPost, path, fn)
-}
+func Post(path string, fn any) { defaultEngine.registerVerb(methodPost, "Post", path, fn) }
 
 // Put registers a PUT handler; automatic body binding follows Content-Type when needed.
-func Put(path string, fn any) {
-	defer defaultEngine.assertAssembling("Put")()
-	defaultEngine.register(methodPut, path, fn)
-}
+func Put(path string, fn any) { defaultEngine.registerVerb(methodPut, "Put", path, fn) }
 
 // Patch registers a PATCH handler; automatic body binding follows Content-Type when needed.
-func Patch(path string, fn any) {
-	defer defaultEngine.assertAssembling("Patch")()
-	defaultEngine.register(methodPatch, path, fn)
-}
+func Patch(path string, fn any) { defaultEngine.registerVerb(methodPatch, "Patch", path, fn) }
 
 // Delete registers a DELETE handler; automatic binding uses path and query values, not the body.
-func Delete(path string, fn any) {
-	defer defaultEngine.assertAssembling("Delete")()
-	defaultEngine.register(methodDelete, path, fn)
-}
+func Delete(path string, fn any) { defaultEngine.registerVerb(methodDelete, "Delete", path, fn) }
 
 // Options registers an OPTIONS handler; absent a match, reachable paths get 204 with Allow and unknown paths get 404.
-func Options(path string, fn any) {
-	defer defaultEngine.assertAssembling("Options")()
-	defaultEngine.register(methodOptions, path, fn)
-}
+func Options(path string, fn any) { defaultEngine.registerVerb(methodOptions, "Options", path, fn) }
