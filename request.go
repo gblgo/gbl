@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -149,6 +150,12 @@ func parseRequestParameters(
 		if r.Body != nil {
 			buf := bodyBufferPool.Get().(*bytes.Buffer)
 			buf.Reset()
+			if n := r.ContentLength; n > 0 {
+				// Reserving the declared length removes the repeated regrowth of
+				// ReadFrom. The bound keeps the conversion in range on a platform
+				// whose int is narrower than int64.
+				buf.Grow(int(min(n, int64(math.MaxInt))))
+			}
 			if _, err = buf.ReadFrom(r.Body); err != nil {
 				releaseBodyBuffer(buf)
 			} else {
@@ -191,20 +198,13 @@ func parseRequestParameters(
 		// Multipart ParseForm keeps query values before body values. PostForm
 		// retains every body field, while binding remains body-first and selective.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(r.PostForm)))
-		if selective {
-			form = acquirePooledForm(keyCount)
-			form.appendSelectedValues(r.PostForm, keySet)
-			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
-				releasePooledForm(form)
-				return nil, nil, nil, false, &requestClientError{err: err}
-			}
-		} else if err := appendQueryValues(r.Form, r.URL.RawQuery); err != nil {
+		form = acquirePooledForm(keyCount)
+		form.appendSelectedValues(r.PostForm, keySet)
+		if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
+			releasePooledForm(form)
 			return nil, nil, nil, false, &requestClientError{err: err}
 		}
 		appendFormValues(r.Form, r.PostForm)
-		if !selective {
-			form = &pooledForm{values: r.Form, valuesExternal: true, large: true}
-		}
 		files = r.MultipartForm.File
 
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:
@@ -226,18 +226,9 @@ func parseRequestParameters(
 		// URL-encoded parsing keeps body values before query values in Request.Form.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(postForm)))
 		appendFormValuesSize(r.Form, postForm, nativeCount)
-		if selective {
-			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
-				releasePooledForm(form)
-				return nil, nil, nil, false, &requestClientError{err: err}
-			}
-		} else {
-			if err := appendQueryValues(r.Form, r.URL.RawQuery); err != nil {
-				releasePooledForm(form)
-				return nil, nil, nil, false, &requestClientError{err: err}
-			}
-			form.values = r.Form
-			form.valuesExternal = true
+		if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
+			releasePooledForm(form)
+			return nil, nil, nil, false, &requestClientError{err: err}
 		}
 
 	default:
@@ -299,6 +290,12 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 
 	buf := bodyBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
+	if n := r.ContentLength; n > 0 {
+		// Reserving the declared length removes the repeated regrowth of the two
+		// reads below. The bound keeps the conversion in range on a platform
+		// whose int is narrower than int64.
+		buf.Grow(int(min(n, int64(math.MaxInt))))
+	}
 	defer releaseBodyBuffer(buf)
 
 	probeLimit := maxUpload
