@@ -76,7 +76,6 @@ func releaseJSONFields(fields *pooledJSONFields) {
 	}
 	clear(fields.values)
 	if fields.duplicates != nil {
-		clear(fields.duplicates)
 		fields.duplicates = nil
 	}
 	if !fields.large {
@@ -134,8 +133,10 @@ func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 		return nil, errors.New("invalid JSON body: expected an object")
 	}
 
-	// The root object is validated here; nested values use the same bounded parser
-	// as exact filtering so malformed input never reaches the unchecked skipper.
+	// This walk validates the root object itself. Every member value goes through
+	// validRawValue, the depth-bounded validating parser, so malformed input is
+	// rejected here and never reaches skipJSONValueEnd, which only scans data that
+	// already passed validation.
 	parser := jsonExactParser{data: body, index: index + 1, depth: 1}
 	parser.index = skipJSONSpace(body, parser.index)
 	if parser.index < len(body) && body[parser.index] == '}' {
@@ -426,10 +427,8 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
 	}
-	if plan := flatExactPlanOf(t); plan.ok {
-		if value, ok := decodeFlatJSONExact(plan, data); ok {
-			return value, nil
-		}
+	if value, ok := decodeFlatJSONExactValue(t, data); ok {
+		return value, nil
 	}
 	result := reflect.New(t)
 	if err := unmarshalJSONExact(data, result.Elem()); err != nil {
@@ -438,20 +437,73 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	return result.Elem(), nil
 }
 
-// decodeFlatJSONExact decodes a supported flat struct and reports false for standard fallback.
-func decodeFlatJSONExact(plan *flatExactPlan, data []byte) (reflect.Value, bool) {
-	result := reflect.New(plan.typ).Elem()
+// decodeFlatJSONExactValue decodes data through the flat exact plan of t's element
+// struct. A pointer chain is allocated from its outermost level and decoded into
+// directly, so a pointer parameter keeps the zero-reflection path instead of degrading
+// to validation plus standard decoding. The plan builder already refuses an element
+// whose pointer type owns a JSON or text decoder, and Go forbids methods on
+// pointer-to-pointer types, so no level of the chain can own a representation the
+// plan would ignore.
+func decodeFlatJSONExactValue(t reflect.Type, data []byte) (reflect.Value, bool) {
+	if t.Kind() != reflect.Pointer {
+		plan := flatExactPlanOf(t)
+		if !plan.ok {
+			return reflect.Value{}, false
+		}
+		value := reflect.New(t).Elem()
+		if !decodeFlatJSONInto(plan, data, value) {
+			return reflect.Value{}, false
+		}
+		return value, true
+	}
+	terminal, ok := derefType(t)
+	if !ok || terminal.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	plan := flatExactPlanOf(terminal)
+	if !plan.ok {
+		return reflect.Value{}, false
+	}
+	outer, element := flatExactTarget(t)
+	if !decodeFlatJSONInto(plan, data, element) {
+		return reflect.Value{}, false
+	}
+	return outer, true
+}
+
+// flatExactTarget allocates the pointer chain of t around its element and returns
+// the outermost value of type t together with the addressable element the flat plan
+// writes into. An unnamed pointer chain is allocated from its outermost level, so no
+// separate slot holds the pointer itself; a named pointer type keeps its own identity
+// and is allocated through reflect.New.
+func flatExactTarget(t reflect.Type) (reflect.Value, reflect.Value) {
+	var outer, element reflect.Value
+	if t.Kind() == reflect.Pointer && reflect.PointerTo(t.Elem()) == t {
+		outer = reflect.New(t.Elem())
+		element = outer.Elem()
+	} else {
+		outer = reflect.New(t).Elem()
+		element = outer
+	}
+	for element.Kind() == reflect.Pointer {
+		element.Set(reflect.New(element.Type().Elem()))
+		element = element.Elem()
+	}
+	return outer, element
+}
+
+// decodeFlatJSONInto decodes one supported flat object into result and reports false
+// for standard fallback. Members absent from data keep whatever result already holds,
+// so repeated occurrences merge the way encoding/json merges them.
+func decodeFlatJSONInto(plan *flatExactPlan, data []byte, result reflect.Value) bool {
 	parser := jsonExactParser{data: data}
 	parser.index = skipJSONSpace(data, 0)
 	if parser.index == len(data) || data[parser.index] != '{' ||
 		!parser.decodeFlatObject(plan, result) {
-		return reflect.Value{}, false
+		return false
 	}
 	parser.index = skipJSONSpace(data, parser.index)
-	if parser.index != len(data) {
-		return reflect.Value{}, false
-	}
-	return result, true
+	return parser.index == len(data)
 }
 
 // decodeFlatObject decodes one flat object into result within the parser nesting budget.
@@ -618,14 +670,15 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 	terminal, ok := derefType(t)
 	if ok && !hasCustomJSONDecoder(terminal) {
-		valid, needsFilter := jsonValidAndNeedsExactFilter(data, terminal)
-		if needsFilter && (valid || json.Valid(data)) {
+		if jsonNeedsExactFilter(data, terminal) && json.Valid(data) {
 			return filterExactJSONValue(data, terminal)
 		}
 	}
 	return data, false
 }
 
+// unmarshalJSONExact decodes data into dst, rewriting case-mismatched members
+// first and decoding a standard-library-hidden field through the identity decoder.
 func unmarshalJSONExact(data []byte, dst reflect.Value) error {
 	filtered, direct := filterJSONExactForType(dst.Type(), data)
 	if !direct {
@@ -934,6 +987,23 @@ func decodeJSONSequence(
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")
 	}
+	if exact {
+		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct {
+			if plan := flatExactPlanOf(terminal); plan.ok {
+				outer, element := flatExactTarget(t)
+				merged := true
+				for _, raw := range values {
+					if !decodeFlatJSONInto(plan, raw, element) {
+						merged = false
+						break
+					}
+				}
+				if merged {
+					return outer, nil
+				}
+			}
+		}
+	}
 	result := reflect.New(t)
 	for _, raw := range values {
 		var err error
@@ -954,18 +1024,15 @@ func hasCustomJSONDecoder(t reflect.Type) bool {
 	return t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType)
 }
 
-// jsonValidAndNeedsExactFilter validates one JSON value while checking whether
+// jsonNeedsExactFilter validates one JSON value while checking whether
 // exact-field filtering would change it. A detected change stops the scan early;
 // callers then use json.Valid before filtering. Invalid input without a detected
 // change is left to json.Unmarshal for the standard syntax error type and position.
-func jsonValidAndNeedsExactFilter(data []byte, t reflect.Type) (bool, bool) {
+func jsonNeedsExactFilter(data []byte, t reflect.Type) bool {
 	parser := jsonExactParser{data: data}
 	parser.index = skipJSONSpace(data, 0)
-	if !parser.validValue(t) {
-		return false, parser.changed
-	}
-	parser.index = skipJSONSpace(data, parser.index)
-	return parser.index == len(data), parser.changed
+	parser.validValue(t)
+	return parser.changed
 }
 
 // maxJSONNestingDepth bounds recursive descent through JSON containers.
@@ -1295,17 +1362,11 @@ type jsonExactParser struct {
 	index int
 	// changed records exact-field differences during validation.
 	changed bool
-	direct  bool
+	// direct records that a member is hidden from the standard decoder and must
+	// be written by the identity decoder instead.
+	direct bool
 	// depth bounds recursive container validation.
 	depth int
-}
-
-// parse consumes one value and its trailing JSON whitespace.
-func (p *jsonExactParser) parse(t reflect.Type, out *bytes.Buffer) bool {
-	p.index = skipJSONSpace(p.data, 0)
-	changed := p.value(t, out)
-	p.index = skipJSONSpace(p.data, p.index)
-	return changed
 }
 
 // value consumes one value, recursing directly into matching known containers.
