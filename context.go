@@ -20,9 +20,10 @@ import (
 
 // HandlerFunc is one link in the middleware chain. It receives the per-request
 // Context; calling c.Next() runs the remaining chain (and, at its end, the
-// matched handler), while returning without calling c.Next() lets the driver
-// continue. To stop the chain outright — after writing a denial, for example —
-// call one of the Abort methods.
+// matched handler). Returning without calling c.Next() skips the remaining
+// middleware and terminal handler, while deferred functions and final response
+// writeback still run. To stop the chain through the abort unwind — after writing
+// a denial, for example — call one of the Abort methods.
 type HandlerFunc func(c *Context)
 
 const (
@@ -61,8 +62,6 @@ type Context struct {
 	writer responseWriter
 	// writerViews holds capability-aware views acquired for writer parameters.
 	writerViews []http.ResponseWriter
-	// runtime media type chosen after the handler result is serialized
-	contentType string
 	// memoized boxed ret, filled only once Result is called
 	result any
 	// engine log sink, so middleware logging honors SetLogger
@@ -117,36 +116,6 @@ var contextPool = sync.Pool{
 	New: func() any { return &Context{} },
 }
 
-// clearReferences drops every request-owned reference without releasing pooled
-// resources. recycle performs resource cleanup first, then calls this method.
-func (c *Context) clearReferences() {
-	c.handlers = nil
-	c.bytes = nil
-	c.ret = reflect.Value{}
-	c.src = nameSources{}
-	c.writer = nil
-	c.contentType = empty
-	c.result = nil
-	c.logger = nil
-	c.request = nil
-	c.query = nil
-	c.queryForm = nil
-	c.queryLoaded = false
-	c.index = 0
-	c.pathValues = nil
-	c.params = nil
-	c.rh = nil
-	c.keys = nil
-	c.responseBuf = nil
-	c.form = nil
-	c.sse = nil
-	c.bodyRecorder = nil
-	c.method = 0
-	c.handled = false
-	c.skipWriteback = false
-	c.bodyParsed = false
-}
-
 // newContext fetches a Context primed for one request. handlers already holds
 // the merged chain with the endpoint appended, so the caller only runs Next.
 func newContext(w *pooledResponseWriter,
@@ -165,7 +134,6 @@ func newContext(w *pooledResponseWriter,
 	c.pathValues = pathValues
 	c.rh = rh
 	c.method = method
-	c.contentType = rh.contentType
 	c.logger = logger
 	return c
 }
@@ -204,18 +172,27 @@ func (c *Context) recycle() {
 		c.writerViews = c.writerViews[:0]
 	}
 	if c.bodyRecorder != nil {
-		// net/http closes Request.Body after the chain unwinds, so detach the
-		// recorder before its storage can be reused by another request.
+		// The recorder's prefix storage is cleared and pooled here, so detach every
+		// body shape still holding it: the prepared wrapper records through it, and
+		// a terminal-parse replay hands its bytes out directly. A replay that kept
+		// the prefix would later read cleared or already-reused bytes.
 		if c.request != nil {
-			if prepared, ok := c.request.Body.(*preparedRequestBody); ok &&
-				prepared.recorded == c.bodyRecorder {
-				prepared.ReadCloser = c.bodyRecorder.ReadCloser
-				prepared.recorded = nil
+			switch body := c.request.Body.(type) {
+			case *preparedRequestBody:
+				if body.recorded == c.bodyRecorder {
+					body.ReadCloser = c.bodyRecorder.ReadCloser
+					body.recorded = nil
+				}
+			case *recordedBodyReplay:
+				body.prefix = nil
+				body.offset = 0
 			}
 		}
 		releaseRecordedRequestBody(c.bodyRecorder)
 	}
-	c.clearReferences()
+	writerViews := c.writerViews
+	*c = Context{}
+	c.writerViews = writerViews
 	contextPool.Put(c)
 }
 
@@ -351,7 +328,10 @@ func (c *Context) queryValues() url.Values {
 	return c.query
 }
 
-// FormValue reads Request.Form when initialized, otherwise Query; it never parses the body.
+// FormValue returns the first value for name from Request.Form, which the
+// framework fills with both query and body values on a body-parsing route. It
+// never parses the body itself: until that fill, and on every other route, it
+// reads the URL query instead.
 func (c *Context) FormValue(name string) string {
 	if c.request.Form != nil {
 		return c.request.Form.Get(name)
@@ -359,7 +339,9 @@ func (c *Context) FormValue(name string) string {
 	return c.Query(name)
 }
 
-// PostFormValue returns the first value from the parsed request-body form.
+// PostFormValue returns the first value for name from Request.PostForm, which
+// holds only body values. It returns an empty string when the framework did not
+// parse the request body.
 func (c *Context) PostFormValue(name string) string { return c.request.PostForm.Get(name) }
 
 // ContentType returns the request Content-Type header.
@@ -374,7 +356,7 @@ func (c *Context) ContentLength() int64 { return c.request.ContentLength }
 // routes keep the original streaming path and pay no recording cost.
 func (c *Context) Body() io.ReadCloser {
 	wrapRequestBody(c.writer, c.request, requestBodyLimit())
-	if c.rh != nil && c.rh.plan.needsParse && !c.bodyParsed {
+	if c.rh != nil && c.rh.plan.needsParse && !c.bodyParsed && c.method.isBodyMethod() {
 		if prepared, ok := c.request.Body.(*preparedRequestBody); ok {
 			if prepared.recorded == nil {
 				prepared.recorded = acquireRecordedRequestBody(prepared.ReadCloser)
@@ -462,6 +444,10 @@ func validateFinalAbortStatus(status int) {
 
 // AbortWithStatusString writes a plain-text response and terminates the current
 // chain, including upstream post-Next code. Deferred functions still run.
+// The status and body apply only while no response status has been recorded yet.
+// Once a handler or middleware has recorded a status, written a body, flushed or
+// hijacked, this call keeps that response, discards both arguments and only
+// terminates the chain.
 func (c *Context) AbortWithStatusString(status int, body string) {
 	if c.writer.headed() || c.writer.flushed() || c.writer.written() || c.writer.hijacked() {
 		c.commitPendingResponse()
@@ -482,7 +468,10 @@ func (c *Context) AbortWithStatusString(status int, body string) {
 // AbortWithStatusJSON writes a JSON response and terminates the current chain,
 // including upstream post-Next code. Deferred functions still run. A marshaling
 // failure is a server-side fault, so it aborts with a generic 500 rather than
-// echoing detail.
+// echoing detail. The status and body apply only while no response status has
+// been recorded yet. Once a handler or middleware has recorded a status, written
+// a body, flushed or hijacked, this call keeps that response, discards both
+// arguments and only terminates the chain.
 func (c *Context) AbortWithStatusJSON(status int, body any) {
 	if c.writer.headed() || c.writer.flushed() || c.writer.written() || c.writer.hijacked() {
 		c.commitPendingResponse()
@@ -583,8 +572,10 @@ func (c *Context) invokeHandler() {
 		}
 	}
 
-	// The pooled body buffer is needed only while binding; the decoded
-	// parameters are independent copies, so release it before the handler runs.
+	// The pooled body buffer is needed only while binding; every binder copies the
+	// values it decodes out of it, so releasing it before the handler runs is safe.
+	// A custom UnmarshalJSON or encoding.TextUnmarshaler receives a slice that
+	// aliases the buffer, so it must copy what it retains.
 	var body []byte
 	if bodyBuf != nil {
 		body = bodyBuf.Bytes()
@@ -682,7 +673,6 @@ func (c *Context) stageHandlerResult(result reflect.Value) {
 		abortResponseSerialization(c.logger, convertErr)
 		return
 	}
-	c.contentType = mediaType
 	// The startup type is provisional; an explicit handler or middleware value wins.
 	currentContentType := c.writer.Header().Get(contentType)
 	if !c.writer.flushed() && !c.writer.hijacked() &&

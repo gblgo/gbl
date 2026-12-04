@@ -392,10 +392,10 @@ func structFieldsOf(t reflect.Type) []structField {
 }
 
 // jsonStructFieldsCache stores exact JSON member names and their field types.
-// encoding/json otherwise matches struct fields case-insensitively, so the
-// single-struct binder filters objects against this map before unmarshalling.
-// The lookup follows JSON promotion and dominance rules rather than the flat
-// form-binding field list.
+// encoding/json otherwise matches struct fields case-insensitively, so exact
+// validation, exact filtering and the identity decoder look members up here. The
+// flat exact decoder uses its own startup plan instead. The lookup follows JSON
+// promotion and dominance rules rather than the flat form-binding field list.
 var jsonStructFieldsCache sync.Map
 
 // jsonStructFieldsOf returns the cached exact-member lookup for t, including
@@ -670,13 +670,11 @@ func lowerFirst(s string) string {
 	return s
 }
 
-// structFieldBindName returns the form/path bind key for a direct field.
-// It preserves non-empty tag names; JSON separately validates them with parseJSONTag.
+// structFieldBindName returns the form/path bind key for a direct field. It
+// applies the same tag rules as parseJSONTag, so one field binds under one key
+// whether its value arrives from a form, a path segment or JSON: a tag name
+// encoding/json rejects falls back to the lowercased Go field name everywhere.
 func structFieldBindName(field reflect.StructField) (string, bool) {
-	if tag, ok := field.Tag.Lookup("json"); ok {
-		if name, _, _ := strings.Cut(tag, ","); name != "" {
-			return name, true
-		}
-	}
-	return lowerFirst(field.Name), false
+	info := parseJSONTag(field)
+	return info.name, info.tagged
 }

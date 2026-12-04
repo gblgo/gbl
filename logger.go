@@ -124,16 +124,20 @@ func (l *loggerDecorator) Print(msg string, keysAndValues ...any) {
 }
 
 // probeLogger verifies the warn and error paths of an installed custom logger.
+// It emits two self-test records — one WARN and one ERROR — into the third-party
+// Logger installed by SetLogger, and each record states in its own text that it
+// only exercises that Logger and reports no real warning or failure. An alerting
+// Logger must therefore tolerate them at every startup. The default stdLogger is
+// never probed.
 func (e *engine) probeLogger() {
 	if !e.loggerCustom.Load() {
 		return
 	}
-	if _, custom := e.logger.(*loggerDecorator); !custom {
-		return
-	}
 	logger := e.logger
-	logger.Warn("gbl logger startup probe: warn")
-	logger.Error("gbl logger startup probe: error")
+	logger.Warn("gbl logger self-test: this WARN record only verifies the third-party " +
+		"Logger installed by SetLogger; it is a test statement, not a warning")
+	logger.Error("gbl logger self-test: this ERROR record only verifies the third-party " +
+		"Logger installed by SetLogger; it is a test statement, not a failure")
 }
 
 // stdLogger is the default Logger and a deliberate development aid: it prints
@@ -159,6 +163,9 @@ type stdLogger struct {
 }
 
 // newStdLogger decides tinting once from terminal detection, VT support, TERM=dumb and nonempty NO_COLOR.
+// It runs while the package-level engine is initialized, so both environment
+// variables are read before main starts: setting NO_COLOR or TERM from main has
+// no effect on the default logger, and only SetLogger replaces it.
 func newStdLogger() *stdLogger {
 	raw := os.Stderr
 	return &stdLogger{l: log.New(consoleWriter(raw), "", log.LstdFlags), raw: raw}
@@ -330,14 +337,16 @@ func appendLogFieldString(b *strings.Builder, value string) {
 }
 
 // SetLogger installs a Logger on the default engine. It may be called only once;
-// a second call panics. Passing nil or a typed-nil pointer also panics. Until it
-// is called the default engine logs through the console helper described above:
-// that console logger is a development aid, and integrating a real logging
-// component simply means plugging its adapter in here. SetLogger must complete
-// during serial initialization before concurrent logging starts. Logger methods
-// may be called concurrently by request goroutines, SSE heartbeat and callback
-// goroutines, and package-level logging calls. The implementation must be safe for
-// concurrent use; SetLogger does not serialize calls to the underlying logger.
+// a second call panics. Passing a nil or typed-nil pointer also panics. The
+// single-use slot is claimed before validation, so either failure prevents later
+// replacement. Until it is called the default engine logs through the console
+// helper described above: that console logger is a development aid, and
+// integrating a real logging component simply means plugging its adapter in here.
+// SetLogger must complete during serial initialization before concurrent logging
+// starts. Logger methods may be called concurrently by request goroutines, SSE
+// heartbeat and callback goroutines, and package-level logging calls. The
+// implementation must be safe for concurrent use; SetLogger does not serialize
+// calls to the underlying logger.
 func SetLogger(l Logger) { defaultEngine.setLogger(l) }
 
 // Info logs at info level through the Logger installed on the default engine.

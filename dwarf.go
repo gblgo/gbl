@@ -126,19 +126,26 @@ func dwarfSubprogramKey(info *dwarfSubprogramInfo,
 }
 
 // dwarfSubprogramInputs follows abstract origins so names and type identity come from the same declaration.
+// It reports false when the chain cannot be resolved within the same bound dwarfSubprogramKey uses.
+//
+// Following the origin unconditionally stays consistent with dwarfSubprogramKey, which prefers
+// the entry's own declaration position: a subprogram that carries an abstract origin has no
+// declaration position of its own in Go's DWARF output, so both walks settle on the same entry.
+// A toolchain that emitted both attributes would key the subprogram from one declaration and
+// take its names from another; that shape does not occur today.
 func dwarfSubprogramInputs(info *dwarfSubprogramInfo,
-	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) ([]string, dwarf.Offset) {
+	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) ([]string, dwarf.Offset, bool) {
 	for range 16 {
 		origin, ok := dwarfSubprogramOrigin(info.entry)
 		if !ok {
-			return info.names, info.firstType
+			return info.names, info.firstType, true
 		}
 		info = byOffset[origin]
 		if info == nil {
-			return nil, 0
+			return nil, 0, false
 		}
 	}
-	return nil, 0
+	return nil, 0, false
 }
 
 // buildDWARFIndexFromData parses an already loaded DWARF data set. Keeping the
@@ -208,7 +215,14 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 				continue
 			}
 		}
-		names, firstTypeOffset := dwarfSubprogramInputs(info, byOffset)
+		names, firstTypeOffset, resolved := dwarfSubprogramInputs(info, byOffset)
+		if !resolved {
+			// An unresolvable origin chain could take names from a different
+			// declaration than the key. Skip the subprogram like an unresolvable
+			// key. This keeps an empty name list from poisoning a shared source
+			// position.
+			continue
+		}
 		var firstType string
 		if firstTypeOffset != 0 {
 			// Read only the type's name, without decoding its potentially recursive structure.
@@ -217,9 +231,10 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 			if typeErr != nil {
 				return nil, typeErr
 			}
-			if entry != nil {
-				firstType, _ = entry.Val(dwarf.AttrName).(string)
+			if entry == nil {
+				return nil, fmt.Errorf("gbl: DWARF type reference at offset %d has no entry", firstTypeOffset)
 			}
+			firstType, _ = entry.Val(dwarf.AttrName).(string)
 		}
 		if existing, exists := index[key]; exists {
 			if !existing.ambiguous && !slices.Equal(existing.names, names) {
@@ -294,7 +309,9 @@ func collectDWARFSubprogramInfos(
 	data *dwarf.Data, needed map[dwarf.Offset]struct{},
 ) ([]*dwarfSubprogramInfo, error) {
 	reader := data.Reader()
+	var unit *dwarf.Entry
 	var files []*dwarf.LineFile
+	filesLoaded := false
 	var infos []*dwarfSubprogramInfo
 	var current *dwarfSubprogramInfo
 	var depth, subprogramDepth int
@@ -316,16 +333,25 @@ func collectDWARFSubprogramInfos(
 		switch entry.Tag {
 		case dwarf.TagCompileUnit:
 			current = nil
+			unit = entry
 			files = nil
-			if lr, lErr := data.LineReader(entry); lErr == nil && lr != nil {
-				files = lr.Files()
-			}
+			filesLoaded = false
 		case dwarf.TagSubprogram:
 			current = nil
-			if needed == nil {
-				current = &dwarfSubprogramInfo{entry: entry, files: files}
-				infos = append(infos, current)
-			} else if _, ok := needed[entry.Offset]; ok {
+			keep := needed == nil
+			if !keep {
+				_, keep = needed[entry.Offset]
+			}
+			if keep {
+				// The file table is decoded only for units that own a retained
+				// subprogram: declaration attributes are the only consumer, so units
+				// this pass keeps nothing from never pay for their line program.
+				if !filesLoaded && unit != nil {
+					if lr, lErr := data.LineReader(unit); lErr == nil && lr != nil {
+						files = lr.Files()
+					}
+					filesLoaded = true
+				}
 				current = &dwarfSubprogramInfo{entry: entry, files: files}
 				infos = append(infos, current)
 			}

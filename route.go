@@ -139,7 +139,8 @@ type routeHandler struct {
 	// once at startup and reused verbatim by every request.
 	handlers []HandlerFunc
 
-	// plan is the immutable parameter-binding blueprint.
+	// plan is the parameter-binding blueprint. It is built once here and only
+	// rewritten by prepareKeys during this same startup pass.
 	plan bindPlan
 
 	// contentType is the provisional media type derived from the return type.
@@ -157,15 +158,14 @@ type routeHandler struct {
 //
 // Grammar: a path consists of slash-separated segments. A segment is either a
 // literal or a variable written as :name or {name}; both forms bind identically.
-// The marker must lead the segment and appear exactly once: no nesting such as
-// doubled colons or doubled opening braces, no marker after a literal prefix,
-// no empty name as in a lone colon or an empty variable marker, and braces must
-// be paired. Variable names must be non-keyword Go
-// identifiers and unique within the path: one name identifies one position.
-// Paths exceeding maxRoutePathSegments are rejected
-// before full allocation. Any violation aborts startup; the reason is logged
-// through the engine before the panic, so a bad registration stays explainable
-// after deploy. In error texts, *** stands for any offending characters.
+// A marker only counts at the head of a segment, so a colon after the first
+// character is an ordinary literal: /v1:beta is a static segment. A leading
+// colon appears exactly once and the name must be a non-keyword Go identifier;
+// braces must wrap the whole segment as one pair. Variable names must be unique
+// within the path: one name identifies one position. Paths exceeding
+// maxRoutePathSegments are rejected before full allocation. Any violation aborts
+// startup; the reason is logged through the engine before the panic, so a bad
+// registration stays explainable after deploy.
 func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	path = strings.TrimSpace(path)
 	if path == empty {
@@ -186,31 +186,38 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	for _, part := range parts {
 		meta := segmentMeta{segment: part}
 		switch {
-		case strings.Contains(part, colon):
-			if len(part) == 1 || part[0] != ':' ||
+		case strings.HasPrefix(part, colon):
+			if len(part) == 1 ||
 				strings.ContainsAny(part[1:], colon+leftCurlyBrace+rightCurlyBrace) {
-				e.failStartup("when registering a route, the path cannot be '/:' " +
-					"or '/:***:***:' or '/::', etc")
+				e.failStartup("when registering a route, a ':' parameter marker must lead a segment " +
+					"and appear once, so the path cannot be '/:' or '/::' or '/:id:id'")
 			}
 			meta.isVar = true
 			meta.paramName = part[1:]
 		case strings.ContainsAny(part, leftCurlyBrace+rightCurlyBrace):
 			if len(part) < 3 || part[0] != '{' || part[len(part)-1] != '}' ||
 				strings.ContainsAny(part[1:len(part)-1], leftCurlyBrace+rightCurlyBrace) {
-				e.failStartup("when registering a route, the path cannot be '/{' or '/{***{***{' " +
-					"or '/{{', an unclosed '/{id', or an unpaired '}', etc")
+				e.failStartup("when registering a route, a '{name}' parameter marker must wrap the " +
+					"whole segment, so the path cannot be '/{}' or '/{id' or '/{{id}}' " +
+					"or '/v1{id}'")
 			}
 			meta.isVar = true
 			meta.paramName = part[1 : len(part)-1]
 		}
 
 		// The name has to be usable as a Go parameter name, or it could never
-		// match any handler argument: a stray closing brace in a variable segment would register
-		// silently and bind the zero value on every request.
+		// match any handler argument: a keyword or a name carrying characters Go
+		// identifiers forbid would register silently and bind the zero value on
+		// every request. The blank identifier is rejected for the same reason:
+		// a handler parameter named "_" has no usable name, so nothing can bind it.
 		if meta.isVar {
 			if !isGoIdentifier(meta.paramName) {
 				e.failStartup("when registering a route, the parameter name in '/" + part +
 					"' must be a valid Go identifier, like ':id' or '{id}'; Go keywords are not allowed")
+			}
+			if meta.paramName == blankIdentifier {
+				e.failStartup("when registering a route, the parameter name in '/" + part +
+					"' cannot be the blank identifier '_', because no handler parameter can bind it")
 			}
 			if paramNames == nil {
 				paramNames = make(map[string]struct{})
@@ -232,15 +239,107 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	return segmentMetas, slash + strings.Join(parts, slash)
 }
 
-// Name signals from runtime.FuncForPC that identify an unsupported handler
-// shape: the suffix on the synthesized forwarder behind a bound method value,
-// and the type-argument mask the runtime reports for a generic instantiation.
+// Name signals from runtime.FuncForPC that classify a handler's identity. Only a
+// declared function and a function literal are supported; every other shape is
+// rejected at startup.
 const (
 	// methodValueSuffix marks a bound method value such as hs.Lookup.
 	methodValueSuffix = "-fm"
-	// genericArgsMask is the runtime type-argument mask, as in echo[...].
-	genericArgsMask = "[...]"
+	// reflectFuncPrefix marks reflect-synthesized functions such as reflect.MakeFunc.
+	reflectFuncPrefix = "reflect."
+	// goPseudoPackage marks compiler-generated wrappers, never a user package.
+	goPseudoPackage = "go:"
+	// literalNameMarker separates an enclosing function from its literal index.
+	literalNameMarker = ".func"
+	// nameSeparator divides the package path from the final identifier.
+	nameSeparator = "."
 )
+
+// isFunctionLiteralName reports whether name identifies a function literal such
+// as main.main.func1, main.wrap.func2 or TestX.func1.1.1, where the runtime
+// appends one decimal index per nesting level.
+func isFunctionLiteralName(name string) bool {
+	index := strings.LastIndex(name, literalNameMarker)
+	if index < 0 {
+		return false
+	}
+	suffix := name[index+len(literalNameMarker):]
+	if suffix == empty {
+		return false
+	}
+	for part := range strings.SplitSeq(suffix, nameSeparator) {
+		if part == empty {
+			return false
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isDeclaredFunctionName reports whether name identifies a declared function
+// such as main.hello or example.com/pkg.Handler. A method expression shares this
+// shape and is separated later by its first parameter type.
+func isDeclaredFunctionName(name string) bool {
+	dot := strings.LastIndex(name, nameSeparator)
+	if dot < 0 || dot == len(name)-1 {
+		return false
+	}
+	return isGoIdentifier(name[dot+1:])
+}
+
+// isCompilerWrapperName reports nested compiler wrappers such as pkg.outer.deferwrap1.
+func isCompilerWrapperName(name string) bool {
+	// Inlining may append a #...# suffix to compiler-generated symbols.
+	if first := strings.IndexByte(name, '#'); first >= 0 {
+		if last := strings.LastIndexByte(name, '#'); last > first {
+			name = name[:first]
+		}
+	}
+	for _, marker := range []string{".deferwrap", ".gowrap"} {
+		index := strings.LastIndex(name, marker)
+		if index < 0 {
+			continue
+		}
+		suffix := name[index+len(marker):]
+		if suffix == empty {
+			continue
+		}
+		digits := true
+		for _, r := range suffix {
+			if r < '0' || r > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits && isDeclaredFunctionName(name[:index]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGenericInstantiationName reports whether name is a compiler-generated
+// instantiation symbol such as pkg.Handler[go.shape.int] or pkg.G[...].M.
+// Instantiated generic functions, method expressions, and .funcN closures are
+// all rejected: compiler-synthesized method-value closures can have the same
+// .funcN shape as source literals, so the name alone cannot distinguish them.
+func isGenericInstantiationName(name string) bool {
+	return strings.Contains(name, "[")
+}
+
+// inliningAdvice names the fix available for an inlined handler. A function
+// literal cannot carry a //go:noinline directive, so it only has one option.
+func inliningAdvice(v reflect.Value) string {
+	if fun := runtime.FuncForPC(v.Pointer()); fun != nil && isFunctionLiteralName(fun.Name()) {
+		return "a function literal cannot carry //go:noinline, so move the call site out of " +
+			"its package or declare the handler as a function"
+	}
+	return "add //go:noinline to the handler or move the call site out of its package"
+}
 
 // generateRoute turns every queued registration into live routing: it validates
 // the handler, chooses a response content type from its return kind, builds the
@@ -269,7 +368,7 @@ func (e *engine) generateRoute() {
 		segmentMetas, path := e.dealPath(meta.path)
 		method := meta.method
 		methodName := methodNames[method]
-		handler := e.compileRouteHandler(meta, method, methodName)
+		handler := e.compileRouteHandler(meta, method, methodName, segmentMetas)
 		handler.handlers = e.freezeRouteChain(meta.group)
 		e.insertCompiledRoute(method, methodName, path, segmentMetas, handler)
 	}
@@ -281,7 +380,7 @@ func (e *engine) generateRoute() {
 // compileRouteHandler validates one registration, derives its response media
 // type, and constructs its reusable handler and binding plan.
 func (e *engine) compileRouteHandler(
-	meta *routeMeta, method httpMethod, methodName string,
+	meta *routeMeta, method httpMethod, methodName string, segmentMetas []segmentMeta,
 ) *routeHandler {
 	v := reflect.ValueOf(meta.fn)
 	t := e.validateRouteSignature(v, methodName, meta.path)
@@ -292,13 +391,16 @@ func (e *engine) compileRouteHandler(
 		streamCtx:    e.streamCtx,
 		writeTimeout: e.cfg.WriteTimeout,
 	}
-	e.compileRouteBinding(handler, method, methodName, meta.path)
+	e.compileRouteBinding(handler, method, methodName, meta.path, segmentMetas)
 	return handler
 }
 
 // validateRouteSignature rejects unsupported handler shapes and returns the
 // reflected function type after checking returns, variadic parameters, and
-// runtime function identity.
+// runtime function identity. These restrictions only make the handler's runtime
+// identity classifiable; they do not replace DWARF. Reflection exposes parameter
+// types but not names, so a bind plan that needs names still recovers them from
+// DWARF in resolveRouteParamNames.
 func (e *engine) validateRouteSignature(
 	v reflect.Value, methodName, path string,
 ) reflect.Type {
@@ -312,20 +414,44 @@ func (e *engine) validateRouteSignature(
 	if t.IsVariadic() {
 		e.failStartup("variadic handlers are not supported")
 	}
-	if fun := runtime.FuncForPC(v.Pointer()); fun != nil {
-		name := fun.Name()
-		switch {
-		case strings.HasSuffix(name, methodValueSuffix):
-			e.failStartup(fmt.Errorf(
-				"gbl: handler for %s %s is not supported: method value",
-				methodName, path,
-			))
-		case strings.Contains(name, genericArgsMask):
-			e.failStartup(fmt.Errorf(
-				"gbl: handler for %s %s is not supported: generic instantiation",
-				methodName, path,
-			))
-		}
+	fun := runtime.FuncForPC(v.Pointer())
+	if fun == nil {
+		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: "+
+			"runtime function identity is unavailable; register a declared function "+
+			"or a function literal instead", methodName, path))
+	}
+	name := fun.Name()
+	switch {
+	case strings.HasSuffix(name, methodValueSuffix):
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: method value; "+
+				"register a declared function or a function literal instead",
+			methodName, path,
+		))
+	case isGenericInstantiationName(name):
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: generic instantiation; "+
+				"register a declared function or a function literal instead",
+			methodName, path,
+		))
+	case isCompilerWrapperName(name):
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: compiler-generated wrapper %q; "+
+				"register a declared function or a function literal instead",
+			methodName, path, name,
+		))
+	case strings.HasPrefix(name, reflectFuncPrefix), strings.HasPrefix(name, goPseudoPackage):
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: synthesized function %q; "+
+				"register a declared function or a function literal instead",
+			methodName, path, name,
+		))
+	case !isFunctionLiteralName(name) && !isDeclaredFunctionName(name):
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: unrecognized handler shape %q; "+
+				"register a declared function or a function literal instead",
+			methodName, path, name,
+		))
 	}
 	if method, err := e.isMethodExpression(v, t); err != nil {
 		e.failStartup(fmt.Errorf("gbl: handler for %s %s has ambiguous handler identity: "+
@@ -359,12 +485,10 @@ func (e *engine) routeContentType(
 	if t.Out(0).Implements(responseErrorType) {
 		return textPlainCharset
 	}
-	pointerComposite := t.Out(0).Kind() == reflect.Pointer &&
-		(out.Kind() == reflect.Struct || out.Kind() == reflect.Map || out.Kind() == reflect.Array ||
-			(out.Kind() == reflect.Slice && out.Elem().Kind() != reflect.Uint8))
-	if pointerComposite {
-		return empty
-	}
+	// A pointer to a composite may still be nil at runtime, which serializes as an
+	// empty plain-text body; the runtime media type overrides this provisional
+	// value while headers are replaceable. Leaving it unset instead would send a
+	// staged JSON body with no Content-Type at all once a handler flushed early.
 	// Composite returns are accepted by kind; their contents and JSON validity are checked at runtime.
 	switch out.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array:
@@ -395,7 +519,7 @@ func (e *engine) routeContentType(
 
 // compileRouteBinding builds the parameter plan and validates writer and SSE constraints.
 func (e *engine) compileRouteBinding(
-	handler *routeHandler, method httpMethod, methodName, path string,
+	handler *routeHandler, method httpMethod, methodName, path string, segmentMetas []segmentMeta,
 ) {
 	t := handler.t
 	if t.NumIn() == 0 {
@@ -421,6 +545,34 @@ func (e *engine) compileRouteBinding(
 		}
 	}
 	e.resolveRouteParamNames(handler, methodName, path)
+	e.validateRoutePathBinding(handler, segmentMetas, methodName, path)
+	if err := handler.plan.validateTextBinding(handler.paramNames, method); err != nil {
+		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: %w", methodName, path, err))
+	}
+}
+
+// validateRoutePathBinding rejects a route whose path parameter name collides
+// with a bind name the path value cannot fill. Such a route fails on every
+// matching request, so the contradiction is reported at startup instead.
+func (e *engine) validateRoutePathBinding(
+	handler *routeHandler, segmentMetas []segmentMeta, methodName, path string,
+) {
+	var pathNames map[string]struct{}
+	for _, seg := range segmentMetas {
+		if !seg.isVar {
+			continue
+		}
+		if pathNames == nil {
+			pathNames = make(map[string]struct{}, len(segmentMetas))
+		}
+		pathNames[seg.paramName] = struct{}{}
+	}
+	if pathNames == nil {
+		return
+	}
+	if err := handler.plan.validatePathBinding(handler.paramNames, pathNames); err != nil {
+		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: %w", methodName, path, err))
+	}
 }
 
 // resolveRouteParamNames resolves and validates handler names, then precomputes binding keys.
@@ -446,11 +598,11 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 					"`-ldflags \"-w\"` or `\"-s\"`, or bind through a struct / *struct "+
 					"parameter whose field names come from reflection", methodName, path, err))
 			}
-			e.failStartup(fmt.Errorf("gbl: handler for %s %s binds parameters by name, "+
-				"but the binary has no usable DWARF parameter names. Production builds with "+
-				"`-ldflags \"-w\"` or `\"-s\"` are unsupported because they strip DWARF; "+
-				"rebuild without them, or bind through a struct / *struct parameter whose "+
-				"field names come from reflection", methodName, path))
+			e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: DWARF carries no "+
+				"declaration entry with parameter names for it, because the handler was inlined "+
+				"inside its own package or its debug information omits parameter names; %s, or "+
+				"bind through a struct / *struct parameter whose field names come from "+
+				"reflection", methodName, path, inliningAdvice(handler.v)))
 		}
 	} else {
 		handler.paramNames = normalizeParamNames(nil, t.NumIn())
@@ -515,14 +667,7 @@ func (e *engine) isMethodExpression(v reflect.Value, t reflect.Type) (bool, erro
 	}
 	fun := runtime.FuncForPC(v.Pointer())
 	if fun == nil {
-		return false, nil
-	}
-	// Anonymous receiver methods use the compiler's go: pseudo-package, never a user package.
-	if strings.HasPrefix(fun.Name(), "go:") {
-		receiver, ok := derefType(t.In(0))
-		if ok && receiver.Name() == empty && (receiver.Kind() == reflect.Struct || receiver.Kind() == reflect.Interface) {
-			return true, nil
-		}
+		return false, fmt.Errorf("runtime function identity is unavailable")
 	}
 	if !isMethodExpressionName(fun.Name(), t.In(0)) {
 		return false, nil

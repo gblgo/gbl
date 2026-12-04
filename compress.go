@@ -9,7 +9,6 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -105,13 +104,6 @@ func (e *engine) setCompress(level int) {
 // making it a normal middleware argument would permit stacking and per-group
 // policies that the engine-wide contract excludes.
 func compress(level int) HandlerFunc {
-	// Validate the level once here rather than per request, and let the pool
-	// below create writers at the same known-valid level. These bounds match
-	// gzip.NewWriterLevel, so the pool constructor can ignore its error.
-	if level < gzip.HuffmanOnly || level > gzip.BestCompression {
-		return func(c *Context) { c.Next() }
-	}
-
 	// gzip.Writers are heavy (a deflate window each), so one middleware
 	// instance recycles its own across requests; Reset rebinds a writer to
 	// the current response buffer.
@@ -146,7 +138,7 @@ func compress(level int) HandlerFunc {
 		}
 
 		// The handler may have replaced the provisional Content-Type, so the
-		// response header rather than Context.contentType decides eligibility.
+		// response header decides eligibility.
 		if !isCompressible(c.writer.Header().Get(contentType)) {
 			return
 		}
@@ -214,9 +206,11 @@ func writeGzipAndClose(gw io.WriteCloser, data []byte) (error, error) {
 }
 
 // ensureVaryHeader adds one cache-key field once, preserving other Vary tokens
-// and recognizing combined or repeated field lines.
+// and recognizing combined or repeated field lines. The token constant is
+// already in canonical form, so the map is indexed directly instead of paying
+// for canonicalization on every call.
 func ensureVaryHeader(header http.Header, token string) {
-	for _, value := range header.Values(vary) {
+	for _, value := range header[vary] {
 		for existing := range strings.SplitSeq(value, comma) {
 			if strings.EqualFold(strings.TrimSpace(existing), token) {
 				return
@@ -311,8 +305,20 @@ func parseEncodingQuality(params string) (float64, bool) {
 		if !validEncodingQValue(value) {
 			return 0, false
 		}
-		parsed, _ := strconv.ParseFloat(value, 64)
-		weight = parsed
+		// The grammar is already validated, so compute the bounded decimal directly.
+		if value == "0" {
+			weight = 0
+		} else if value[0] == '0' {
+			parsed := 0.0
+			scale := 1.0
+			for i := 2; i < len(value); i++ {
+				parsed = parsed*10 + float64(value[i]-'0')
+				scale *= 10
+			}
+			weight = parsed / scale
+		} else {
+			weight = 1
+		}
 	}
 	return weight, true
 }

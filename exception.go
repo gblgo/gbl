@@ -92,6 +92,11 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 	}
 
 	val := reflect.ValueOf(err)
+	if isByteSliceValue(val) {
+		// A byte slice is already a rendered body, exactly as the normal return
+		// path treats it, so it must not be re-encoded as a JSON base64 string.
+		return val.Bytes(), textPlainCharset
+	}
 	switch val.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 		data, marshalErr := json.Marshal(val.Interface())
@@ -101,15 +106,18 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 		return data, applicationJsonCharset
 	case reflect.String:
 		return []byte(val.String()), textPlainCharset
-	case reflect.Pointer, reflect.Interface:
+	case reflect.Pointer:
 		if depth >= maxResponseDerefDepth {
 			return typeRecognitionError, textPlainCharset
 		}
-		// A nil pointer/interface has no element to unwrap.
+		// A nil pointer has no element to unwrap.
 		if val.IsNil() {
 			return []byte(empty), textPlainCharset
 		}
 		elem := val.Elem()
+		if isByteSliceValue(elem) {
+			return elem.Bytes(), textPlainCharset
+		}
 		switch elem.Kind() {
 		case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 			data, marshalErr := json.Marshal(err)
@@ -118,7 +126,7 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 			}
 			return data, applicationJsonCharset
 		default:
-			// Other kinds continue through pointer and interface unwrapping.
+			// Other kinds continue through pointer unwrapping.
 		}
 		return errorWritebackDepth(elem.Interface(), depth+1)
 	case reflect.Bool:
@@ -142,8 +150,14 @@ func errorMediaType(err any) string {
 	return errorMediaTypeDepth(err, 0)
 }
 
+// isByteSliceValue reports whether val already holds rendered bytes, which the
+// normal return path writes verbatim as plain text.
+func isByteSliceValue(val reflect.Value) bool {
+	return val.Kind() == reflect.Slice && val.Type().Elem().Kind() == reflect.Uint8
+}
+
 // errorMediaTypeDepth chooses an error representation through bounded pointer
-// and interface traversal.
+// traversal.
 func errorMediaTypeDepth(err any, depth int) string {
 	if err == nil {
 		return textPlainCharset
@@ -152,10 +166,13 @@ func errorMediaTypeDepth(err any, depth int) string {
 		return textPlainCharset
 	}
 	value := reflect.ValueOf(err)
+	if isByteSliceValue(value) {
+		return textPlainCharset
+	}
 	switch value.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 		return applicationJsonCharset
-	case reflect.Pointer, reflect.Interface:
+	case reflect.Pointer:
 		if value.IsNil() || depth >= maxResponseDerefDepth {
 			return textPlainCharset
 		}

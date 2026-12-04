@@ -96,7 +96,7 @@ func queryMapCapacity(raw string, base int) int {
 // parseAllQuery adds every valid query pair to pooled request-scoped storage.
 // This is the Context.Query accessor path, which has no error channel, so it
 // keeps net/http's tolerant pair skipping. Request binding never uses this path:
-// parseQuery/mergeQueryViews/appendQueryValues reject malformed syntax instead.
+// parseQuery/mergeQueryViews reject malformed syntax instead.
 func (form *pooledForm) parseAllQuery(raw string) {
 	iterator := queryIterator{raw: raw}
 	for {
@@ -105,26 +105,6 @@ func (form *pooledForm) parseAllQuery(raw string) {
 			return
 		}
 		form.appendValue(key, value)
-	}
-}
-
-// appendQueryValues decodes every query pair into dst unless the limit is
-// exceeded. Malformed pairs return an error so query parameters follow the same
-// strict contract as urlencoded bodies.
-func appendQueryValues(dst url.Values, raw string) error {
-	if !queryWithinParameterLimit(raw) {
-		return nil
-	}
-	iterator := queryIterator{raw: raw}
-	for {
-		key, value, ok, err := iterator.nextDecodedStrict()
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return nil
-		}
-		dst[key] = append(dst[key], value)
 	}
 }
 
@@ -277,9 +257,9 @@ func (it *queryIterator) nextDecodedStrict() (string, string, bool, error) {
 }
 
 // nextSelected returns only decoded pairs present in keys and rejects malformed
-// syntax anywhere in the query. Unselected values are validated by
-// splitStrictQueryPair without being decoded, so strictness does not add an
-// allocation for unrelated escaped noise.
+// syntax anywhere in the query. A key must be decoded before it can be matched
+// against keys, so an escaped unselected key still costs one unescape; only the
+// unselected value is skipped without being decoded.
 func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool, error) {
 	for {
 		part, ok := it.next()
@@ -346,8 +326,6 @@ type pooledForm struct {
 	body []byte
 	// bodyBuffer owns the mutable URL-encoded request data.
 	bodyBuffer bytes.Buffer
-	// valuesExternal records a full view owned by Request instead of the form pool.
-	valuesExternal bool
 	// large marks key counts or body storage that must not be retained by pools.
 	large bool
 }
@@ -371,7 +349,6 @@ func acquirePooledForm(keyCount int) *pooledForm {
 	form.sets = form.sets[:0]
 	form.bodyBuffer.Reset()
 	form.body = form.body[:0]
-	form.valuesExternal = false
 	form.large = keyCount > maxPooledFormKeys
 	return form
 }
@@ -429,18 +406,14 @@ func releasePooledForm(form *pooledForm) {
 			formValueSlicePool.Put(set)
 		}
 	}
-	if form.valuesExternal {
-		form.values = nil
-	} else {
-		clear(form.values)
-	}
+	clear(form.values)
 	clear(form.objects)
 	clear(form.sets)
 	// ReadFrom can fill the owned buffer before failing, without assigning body.
 	clear(form.bodyBuffer.Bytes())
 	form.bodyBuffer.Reset()
 	form.body = form.body[:0]
-	if form.valuesExternal || form.large ||
+	if form.large ||
 		cap(form.sets) > maxPooledFormKeys ||
 		form.bodyBuffer.Cap() > maxPooledFormBytes {
 		return
@@ -498,6 +471,9 @@ const maxNativeStackBody = 4 << 10
 // nativeStackSlotCap bounds repeated values stored per stack-backed native key.
 const nativeStackSlotCap = 2
 
+// nativeArenaChunk bounds each shared value block in the general native path.
+const nativeArenaChunk = 128
+
 // parseNativeAndSelected decodes the complete urlencoded body for the native
 // Request.PostForm view and, when requested, the independent binding selection.
 // Small forms use stack-backed scratch slices and one native value arena; larger
@@ -508,7 +484,7 @@ func (form *pooledForm) parseNativeAndSelected(
 ) (url.Values, int, error) {
 	raw := string(form.body)
 	if !queryWithinParameterLimit(raw) {
-		return nil, 0, errors.New("number of URL query parameters exceeded limit")
+		return nil, 0, errQueryParameterLimit
 	}
 	if len(raw) > maxNativeStackBody {
 		return form.parseNativeAndSelectedGeneral(raw, keys, selective)
@@ -642,6 +618,7 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 	}
 	values := make(url.Values)
 	count := 0
+	arena := make([]string, 0, min(strings.Count(raw, "&")+1, nativeArenaChunk))
 	iterator := queryIterator{raw: raw}
 	for {
 		part, ok := iterator.next()
@@ -665,10 +642,22 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 			}
 			value, _ = url.QueryUnescape(rawValue)
 		}
-		if repeatedCount != 0 && key == repeatedKey {
+		existing, seen := values[key]
+		switch {
+		case repeatedCount != 0 && key == repeatedKey:
 			repeatedValues = append(repeatedValues, value)
-		} else {
-			values[key] = append(values[key], value)
+		case seen:
+			values[key] = append(existing, value)
+		default:
+			// A single-value key takes one slot from the shared block with its
+			// capacity clamped to one, so later appends to the block cannot
+			// overwrite it and a repeat of this key reallocates instead.
+			if len(arena) == cap(arena) {
+				arena = make([]string, 0, nativeArenaChunk)
+			}
+			start := len(arena)
+			arena = append(arena, value)
+			values[key] = arena[start : start+1 : start+1]
 		}
 		count++
 	}

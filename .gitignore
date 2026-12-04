@@ -8,6 +8,9 @@
 *.so
 *.dylib
 
+# Local audit tests
+*_test.go
+
 # Test binary, built with `go test -c`
 *.test
 

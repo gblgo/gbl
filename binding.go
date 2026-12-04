@@ -227,7 +227,8 @@ func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
 	if !ok || terminal.Kind() != reflect.Struct || hasCustomJSONDecoder(terminal) {
 		return nil
 	}
-	needed, err := jsonPathTargetsStruct(terminal, fields, src, state)
+	memo := make(map[reflect.Type]bool)
+	needed, err := jsonPathTargetsStruct(terminal, fields, src, state, memo)
 	if err != nil || !needed {
 		return err
 	}
@@ -235,21 +236,38 @@ func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
 	if err != nil {
 		return err
 	}
-	return applyJSONPathFields(root, fields, src, state)
+	return applyJSONPathFields(root, fields, src, state, memo)
 }
 
 // jsonPathTargetsStruct checks the type before allocating any nil pointer, so an
 // unrelated path parameter cannot change the shape of a decoded JSON value.
 func jsonPathTargetsStruct(t reflect.Type, fields []structField,
-	src *nameSources, state *formBindState) (bool, error) {
+	src *nameSources, state *formBindState, memo map[reflect.Type]bool) (bool, error) {
+	matched, _, err := jsonPathTargetsStructWalk(t, fields, src, state, memo)
+	return matched, err
+}
+
+// jsonPathTargetsStructWalk caches only context-independent results. A scan cut
+// short by a recursive back-edge is incomplete and must not cache a false result.
+func jsonPathTargetsStructWalk(t reflect.Type, fields []structField,
+	src *nameSources, state *formBindState, memo map[reflect.Type]bool) (matched bool, complete bool, err error) {
 	if state.contains(t) {
-		return false, nil
+		return false, false, nil
+	}
+	if result, ok := memo[t]; ok {
+		return result, true, nil
 	}
 	if err := state.push(t); err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer state.pop()
+	defer func() {
+		if err == nil && (matched || complete) {
+			memo[t] = matched
+		}
+	}()
 
+	complete = true
 	for _, field := range fields {
 		fieldType, ok := derefType(field.typ)
 		if !ok {
@@ -259,17 +277,22 @@ func jsonPathTargetsStruct(t reflect.Type, fields []structField,
 			if hasCustomJSONDecoder(fieldType) {
 				continue
 			}
-			matched, err := jsonPathTargetsStruct(fieldType, structFieldsOf(fieldType), src, state)
-			if err != nil || matched {
-				return matched, err
+			childMatched, childComplete, err := jsonPathTargetsStructWalk(
+				fieldType, structFieldsOf(fieldType), src, state, memo)
+			if err != nil {
+				return false, false, err
 			}
+			if childMatched {
+				return true, complete, nil
+			}
+			complete = complete && childComplete
 			continue
 		}
 		if _, ok := src.pathGet(field.name); ok {
-			return true, nil
+			return true, complete, nil
 		}
 	}
-	return false, nil
+	return false, complete, nil
 }
 
 // jsonPathStructValue dereferences a struct value, allocating pointer levels only
@@ -292,7 +315,7 @@ func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
 
 // applyJSONPathFields writes matching leaves into an already decoded struct.
 func applyJSONPathFields(value reflect.Value, fields []structField,
-	src *nameSources, state *formBindState) error {
+	src *nameSources, state *formBindState, memo map[reflect.Type]bool) error {
 	t := value.Type()
 	if state.contains(t) {
 		return nil
@@ -315,7 +338,7 @@ func applyJSONPathFields(value reflect.Value, fields []structField,
 			if hasCustomJSONDecoder(fieldType) {
 				continue
 			}
-			needed, err := jsonPathTargetsStruct(fieldType, structFieldsOf(fieldType), src, state)
+			needed, err := jsonPathTargetsStruct(fieldType, structFieldsOf(fieldType), src, state, memo)
 			if err != nil {
 				return err
 			}
@@ -330,7 +353,7 @@ func applyJSONPathFields(value reflect.Value, fields []structField,
 			if err != nil {
 				return err
 			}
-			if err := applyJSONPathFields(child, structFieldsOf(fieldType), src, state); err != nil {
+			if err := applyJSONPathFields(child, structFieldsOf(fieldType), src, state, memo); err != nil {
 				return err
 			}
 			continue

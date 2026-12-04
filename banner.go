@@ -68,7 +68,7 @@ func (e *engine) renderBanner(cfg *Config, addr net.Addr) string {
 		lines[i] = fmt.Sprintf("  %-10s %s", row[0], row[1])
 	}
 
-	return strings.TrimRight(bannerArt, "\n") + "\n\n" + strings.Join(lines, "\n") + "\n"
+	return bannerArt + "\n\n" + strings.Join(lines, "\n") + "\n"
 }
 
 // bannerVersion reports the framework version embedded in the running binary.
@@ -117,9 +117,7 @@ func buildModuleVersion(module debug.Module) string {
 
 // countRoutes totals every handler serveHTTP can reach: the terminal nodes of
 // all method trees plus every entry of the static-route maps. It runs after
-// generateRoute, so the number counts per concrete route rather than per
-// registration (a Match across several verbs installs one line per verb, each
-// genuinely routable).
+// generateRoute, so the number counts each registered method/path pair once.
 func (e *engine) countRoutes() int {
 	var total int
 	for _, root := range e.roots {

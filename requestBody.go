@@ -15,8 +15,8 @@ import (
 
 // This file holds request body limits, buffering, replay, and read tracking.
 
-// ByteSize is a human-readable byte count used by the size setters: the
-// exported type name tells a caller, at the signature, that the value is bytes.
+// ByteSize is a byte count expressed in bytes, so a size setter signature
+// states its unit without a separate suffix or conversion helper.
 type ByteSize int
 
 var (
@@ -112,7 +112,8 @@ func releaseBodyBuffer(buf *bytes.Buffer) {
 	// bodies do not remain in the backing array until reuse or garbage collection.
 	// Within the 1 MiB limit, clearing is a linear memory-bandwidth operation whose
 	// cost is negligible compared with reading and parsing the body. Larger buffers
-	// are discarded instead of pooled, so they do not require clearing.
+	// are discarded instead of pooled, so later reuse cannot expose their contents;
+	// discarding does not erase them before garbage collection.
 	clear(buf.Bytes())
 	buf.Reset()
 	bodyBufferPool.Put(buf)
@@ -163,13 +164,13 @@ func SetMaxFileSize(size ByteSize) {
 	unlock()
 }
 
-// SetMaxUploadFileSize sets a hard cap on each framework-parsed multipart file
-// (any field or part), not raw-stream uploads. A file exceeding the cap aborts
-// the request with 413, before the handler runs. It defaults to
-// defaultMaxUploadFileSize (1 MiB). Distinct from SetMaxFileSize, which is
-// only the in-memory spill threshold, and from SetMaxBodySize, which caps the
-// total body. It may be called only once. Panics on a non-positive size, a second
-// call, and once Run is claimed.
+// SetMaxUploadFileSize sets a hard cap on each framework-parsed multipart part
+// that carries a filename, not raw-stream uploads and not non-file fields. A file
+// exceeding the cap aborts the request with 413, before the handler runs. It
+// defaults to defaultMaxUploadFileSize (1 MiB). Non-file fields are bounded only
+// by SetMaxBodySize, which caps the total body. Distinct from SetMaxFileSize,
+// which is only the in-memory spill threshold. It may be called only once. Panics
+// on a non-positive size, a second call, and once Run is claimed.
 func SetMaxUploadFileSize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxUploadFileSize")
 	if !defaultEngine.maxUploadFileSizeSet.CompareAndSwap(false, true) {
@@ -288,7 +289,7 @@ func (b *recordedRequestBody) replay() io.ReadCloser {
 type preparedRequestBody struct {
 	// ReadCloser is the bounded request stream.
 	io.ReadCloser
-	// recorded is installed on pre-parse Context.Body calls for needsParse routes; Read records bytes.
+	// recorded is installed on pre-parse Context.Body calls for body-parsing routes; Read records bytes.
 	recorded *recordedRequestBody
 }
 

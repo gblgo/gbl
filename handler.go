@@ -83,6 +83,11 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		return
 	}
 	if method == methodOptions && r.RequestURI == asterisk {
+		// OPTIONS * asks about the server itself, so Allow advertises every
+		// supported method instead of the methods one path can reach. The engine
+		// disables net/http's general options handler, which would otherwise answer
+		// this request with an empty 200 and no Allow.
+		rw.Header().Set(allow, strings.Join(methodNames[:], headerComma))
 		rw.WriteHeader(http.StatusNoContent)
 		rw.writeHeader()
 		return
@@ -128,7 +133,9 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 
 	// Set a provisional media type when known before middleware or handler flushes.
 	// Error implementations, including interfaces, use text; non-error interface
-	// returns are rejected, while pointers to composites may leave the type unset.
+	// returns are rejected. A pointer to a composite gets the same JSON type as the
+	// composite itself, because the runtime type can no longer be applied once a
+	// handler has flushed the headers.
 	if rh.contentType != empty {
 		rw.Header().Set(contentType, rh.contentType)
 	}

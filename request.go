@@ -149,6 +149,14 @@ func parseRequestParameters(
 		if r.Body != nil {
 			buf := bodyBufferPool.Get().(*bytes.Buffer)
 			buf.Reset()
+			if n := r.ContentLength; n > 0 {
+				// Reserving the declared length removes the repeated regrowth of
+				// ReadFrom, but never beyond the largest capacity the pool retains:
+				// a larger reservation is dropped after the request, so a declared
+				// length alone would force a fresh multi-megabyte allocation for a
+				// body that never arrives. A real body of that size still grows.
+				buf.Grow(int(min(n, int64(maxPooledBodyCapacity))))
+			}
 			if _, err = buf.ReadFrom(r.Body); err != nil {
 				releaseBodyBuffer(buf)
 			} else {
@@ -188,23 +196,17 @@ func parseRequestParameters(
 		if err := parseMultipartBody(r, boundary, maxUpload, memory); err != nil {
 			return nil, nil, nil, false, err
 		}
-		// Multipart ParseForm keeps query values before body values. PostForm
-		// retains every body field, while binding remains body-first and selective.
+		// GBL keeps multipart values body-first in both Request.Form and the binding
+		// selection. PostForm retains every body field; mergeQueryViews appends query
+		// values after the body values.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(r.PostForm)))
-		if selective {
-			form = acquirePooledForm(keyCount)
-			form.appendSelectedValues(r.PostForm, keySet)
-			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
-				releasePooledForm(form)
-				return nil, nil, nil, false, &requestClientError{err: err}
-			}
-		} else if err := appendQueryValues(r.Form, r.URL.RawQuery); err != nil {
+		form = acquirePooledForm(keyCount)
+		form.appendSelectedValues(r.PostForm, keySet)
+		if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
+			releasePooledForm(form)
 			return nil, nil, nil, false, &requestClientError{err: err}
 		}
 		appendFormValues(r.Form, r.PostForm)
-		if !selective {
-			form = &pooledForm{values: r.Form, valuesExternal: true, large: true}
-		}
 		files = r.MultipartForm.File
 
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:
@@ -226,18 +228,9 @@ func parseRequestParameters(
 		// URL-encoded parsing keeps body values before query values in Request.Form.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(postForm)))
 		appendFormValuesSize(r.Form, postForm, nativeCount)
-		if selective {
-			if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
-				releasePooledForm(form)
-				return nil, nil, nil, false, &requestClientError{err: err}
-			}
-		} else {
-			if err := appendQueryValues(r.Form, r.URL.RawQuery); err != nil {
-				releasePooledForm(form)
-				return nil, nil, nil, false, &requestClientError{err: err}
-			}
-			form.values = r.Form
-			form.valuesExternal = true
+		if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
+			releasePooledForm(form)
+			return nil, nil, nil, false, &requestClientError{err: err}
 		}
 
 	default:
@@ -299,6 +292,14 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 
 	buf := bodyBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
+	if n := r.ContentLength; n > 0 {
+		// Reserving the declared length removes the repeated regrowth of the two
+		// reads below, but never beyond the largest capacity the pool retains: a
+		// larger reservation is dropped after the request, so a declared length
+		// alone would force a fresh multi-megabyte allocation for a body that never
+		// arrives. A real body of that size still grows.
+		buf.Grow(int(min(n, int64(maxPooledBodyCapacity))))
+	}
 	defer releaseBodyBuffer(buf)
 
 	probeLimit := maxUpload

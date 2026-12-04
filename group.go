@@ -43,8 +43,11 @@ type routeGroup struct {
 }
 
 // Group returns a route group on the default engine; every path registered
-// through it is prefixed with group.
+// through it is prefixed with group. Like every assembling API, it panics once
+// Run is claimed.
 func Group(group string) RouteGroup {
+	unlock := defaultEngine.assertAssembling("Group")
+	defer unlock()
 	return defaultEngine.group(group)
 }
 
@@ -82,51 +85,45 @@ func (rg *routeGroup) GroupUse(middleware ...HandlerFunc) RouteGroup {
 	return rg
 }
 
+// verb queues a prefixed route while holding the assembly lock and returns the
+// group so registration calls keep chaining.
+func (rg *routeGroup) verb(method httpMethod, op, path string, fn any) RouteGroup {
+	defer rg.engine.assertAssembling("Group." + op)()
+	rg.engine.registerWith(method, joinGroupPath(rg.group, path), fn, rg)
+	return rg
+}
+
 // Get registers a GET handler under the group prefix.
 func (rg *routeGroup) Get(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Get")()
-	rg.engine.registerWith(methodGet, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodGet, "Get", path, fn)
 }
 
 // Head registers a HEAD handler under the group prefix.
 func (rg *routeGroup) Head(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Head")()
-	rg.engine.registerWith(methodHead, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodHead, "Head", path, fn)
 }
 
 // Post registers a POST handler under the group prefix.
 func (rg *routeGroup) Post(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Post")()
-	rg.engine.registerWith(methodPost, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodPost, "Post", path, fn)
 }
 
 // Put registers a PUT handler under the group prefix.
 func (rg *routeGroup) Put(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Put")()
-	rg.engine.registerWith(methodPut, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodPut, "Put", path, fn)
 }
 
 // Patch registers a PATCH handler under the group prefix.
 func (rg *routeGroup) Patch(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Patch")()
-	rg.engine.registerWith(methodPatch, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodPatch, "Patch", path, fn)
 }
 
 // Delete registers a DELETE handler under the group prefix.
 func (rg *routeGroup) Delete(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Delete")()
-	rg.engine.registerWith(methodDelete, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodDelete, "Delete", path, fn)
 }
 
 // Options registers an OPTIONS handler under the group prefix.
 func (rg *routeGroup) Options(path string, fn any) RouteGroup {
-	defer rg.engine.assertAssembling("Group.Options")()
-	rg.engine.registerWith(methodOptions, joinGroupPath(rg.group, path), fn, rg)
-	return rg
+	return rg.verb(methodOptions, "Options", path, fn)
 }
