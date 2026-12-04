@@ -148,7 +148,9 @@ var (
 	validatableType = reflect.TypeFor[Validatable]()
 )
 
-// maxTypePointerDepth bounds walks through recursive named pointer types.
+// maxTypePointerDepth bounds pointer-chain walks in every binder path and the
+// active struct-type stack form binding keeps. Go rejects a directly recursive
+// pointer type, so the limit only caps a long declared chain.
 const maxTypePointerDepth = 64
 
 // maxFormPointerExpansion bounds the nodes a non-recursive struct pointer tree
@@ -158,6 +160,11 @@ const maxFormPointerExpansion = 4096
 // maxFormPointerExpansionSteps bounds startup graph traversal independently of
 // node count so cyclic or highly branching graphs cannot consume unbounded work.
 const maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
+
+// pathCapabilityAdvice explains in a startup error why a route path parameter
+// cannot fill the type it collides with.
+const pathCapabilityAdvice = "a path segment is a single string, so only scalars, " +
+	"pointers to scalars and byte slices can be bound from it"
 
 // formPointerExpansion returns a conservative startup node estimate,
 // bounded by the given traversal step budget. The explicit budget lets startup
@@ -277,6 +284,29 @@ func selfDescribing(t reflect.Type) bool {
 	return ok && terminal.Kind() == reflect.Struct
 }
 
+// pathValueCapable reports whether one path segment can fill t. A path segment
+// is a single string, so only the kinds setTextValueDepth accepts from one text
+// value qualify: scalars, pointers to scalars and byte slices. Every other shape
+// needs several values or a key structure the path cannot supply, and would fail
+// on every matching request.
+func pathValueCapable(t reflect.Type) bool {
+	terminal, ok := derefType(t)
+	if !ok {
+		return false
+	}
+	switch terminal.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return true
+	case reflect.Slice:
+		return terminal.Elem().Kind() == reflect.Uint8
+	default:
+		return false
+	}
+}
+
 // jsonTypeNeedsExactFilter reports whether a JSON target contains a struct whose
 // exact member names must be enforced. The result is computed once per bind plan.
 func jsonTypeNeedsExactFilter(t reflect.Type) bool {
@@ -306,8 +336,7 @@ func jsonTypeNeedsExactFilterSeen(t reflect.Type, seen map[reflect.Type]bool) bo
 }
 
 // classifyParam decides a parameter binding class once, at route-generation
-// time. It mirrors the old per-request isSpecialParameter checks but runs the
-// costlier interface-satisfaction probe (t.Implements) only during startup.
+// time, so the interface-satisfaction probe (t.Implements) runs only at startup.
 func classifyParam(t reflect.Type) paramClass {
 	if t == contextType {
 		return classContext
@@ -342,10 +371,10 @@ func requiredWriterCapabilities(t reflect.Type) writerCapability {
 	return capabilities
 }
 
-// buildBindPlan turns a handler signature into its immutable binding blueprint.
-// It records each parameter type and class, collects the business-parameter
-// indexes, rejects ambiguous struct fields in every reachable business type,
-// caches the struct field lookups, and flags whether request parsing is needed.
+// buildBindPlan turns a handler signature into its binding blueprint. It records
+// each parameter type and class, collects the business-parameter indexes,
+// rejects ambiguous struct fields in every reachable business type, caches the
+// struct field lookups, and flags whether request parsing is needed.
 func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 	n := rt.NumIn()
 	plan := bindPlan{
@@ -499,4 +528,52 @@ func appendStructQueryKeys(keys requestKeySet, t reflect.Type, visited map[refle
 			keys[field.name] = struct{}{}
 		}
 	}
+}
+
+// validatePathBinding reports the first bind name whose route path parameter
+// cannot produce its type. It mirrors the binder exactly: a path value reaches a
+// top-level parameter only when pathBindable holds, and a struct field only when
+// the field is a path leaf and is not one of the multipart file-header shapes.
+func (p *bindPlan) validatePathBinding(names []string, pathNames map[string]struct{}) error {
+	for _, index := range p.businessIndexes {
+		name := paramNameAt(names, index)
+		if p.pathBindable[index] {
+			if _, hit := pathNames[name]; hit && !pathValueCapable(p.types[index]) {
+				return fmt.Errorf("path parameter %q cannot bind %s: %s", name, p.types[index],
+					pathCapabilityAdvice)
+			}
+			continue
+		}
+		if err := validateStructPathBinding(p.types[index], pathNames, make(map[reflect.Type]bool)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateStructPathBinding applies the path-capability rule to every leaf field
+// a struct parameter binds, at the same nesting depths the binder reaches.
+func validateStructPathBinding(t reflect.Type, pathNames map[string]struct{},
+	visited map[reflect.Type]bool) error {
+	t, ok := derefType(t)
+	if !ok || t.Kind() != reflect.Struct || visited[t] {
+		return nil
+	}
+	visited[t] = true
+	for _, field := range structFieldsOf(t) {
+		if terminal, ok := derefType(field.typ); ok && terminal.Kind() == reflect.Struct {
+			if err := validateStructPathBinding(terminal, pathNames, visited); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, hit := pathNames[field.name]; !hit || isFileHeaderType(field.typ) {
+			continue
+		}
+		if !pathValueCapable(field.typ) {
+			return fmt.Errorf("path parameter %q cannot bind field %s: %s",
+				field.name, field.typ, pathCapabilityAdvice)
+		}
+	}
+	return nil
 }

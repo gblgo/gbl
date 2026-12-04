@@ -239,11 +239,7 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 				return nil
 			}
 			data := values[0]
-			slice := reflect.MakeSlice(t, len(data), len(data))
-			for i := range len(data) {
-				slice.Index(i).SetUint(uint64(data[i]))
-			}
-			dst.Set(slice)
+			dst.SetBytes([]byte(data))
 			return nil
 		}
 		if len(values) == 0 {
@@ -371,9 +367,9 @@ func bindFileHeaders(t reflect.Type, headers []*multipart.FileHeader) (reflect.V
 	}
 }
 
-// bindTextValue converts raw request strings into a scalar (or pointer to
-// scalar) of type t. Only the first value is used; repeated values should be
-// bound to a slice or array parameter instead.
+// bindTextValue converts one path segment into a scalar, byte slice (or pointer
+// to either) of type t. A path segment is a single string, so a slice or array
+// parameter is rejected at startup rather than bound here.
 func bindTextValue(t reflect.Type, values []string) (reflect.Value, error) {
 	return bindTextValueDepth(t, values, 0)
 }
@@ -393,7 +389,8 @@ func bindTextValueDepth(t reflect.Type, values []string, depth int) (reflect.Val
 	return result, nil
 }
 
-// setTextValue writes a scalar or scalar pointer directly into an existing field.
+// setTextValue writes a scalar, byte slice or pointer to either directly into an
+// existing field.
 func setTextValue(dst reflect.Value, values []string) error {
 	return setTextValueDepth(dst, values, 0)
 }
@@ -453,6 +450,11 @@ func setTextValueDepth(dst reflect.Value, values []string, depth int) error {
 			return err
 		}
 		dst.SetComplex(v)
+	case reflect.Slice:
+		if dst.Type().Elem().Kind() != reflect.Uint8 {
+			return fmt.Errorf("unsupported parameter type: %s", dst.Type())
+		}
+		dst.SetBytes([]byte(value))
 	default:
 		return fmt.Errorf("unsupported parameter type: %s", dst.Type())
 	}
