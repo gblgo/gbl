@@ -49,6 +49,10 @@ const (
 	comma = ","
 	// asterisk is the wildcard token in CORS lists and Accept-Encoding.
 	asterisk = "*"
+	// blankIdentifier is the Go blank identifier: it declares a name that can
+	// never be referenced, so it can neither be a route parameter name nor a
+	// handler parameter name.
+	blankIdentifier = "_"
 	// textPlainCharset is the default body type for plain text and error
 	// replies.
 	textPlainCharset = "text/plain; charset=utf-8"

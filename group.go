@@ -43,8 +43,11 @@ type routeGroup struct {
 }
 
 // Group returns a route group on the default engine; every path registered
-// through it is prefixed with group.
+// through it is prefixed with group. Like every assembling API, it panics once
+// Run is claimed.
 func Group(group string) RouteGroup {
+	unlock := defaultEngine.assertAssembling("Group")
+	defer unlock()
 	return defaultEngine.group(group)
 }
 

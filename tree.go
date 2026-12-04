@@ -275,15 +275,11 @@ func appendNormalizedPath(dst []byte, path string) []byte {
 
 // normalizeRequestPath gives routing and middleware the same path view while
 // preserving RequestURI as the original request target for logging. The boolean
-// reports whether the input was already normalized.
+// reports whether the input was already normalized. The caller rejects encoded
+// slashes before reaching this function.
 func normalizeRequestPath(r *http.Request) (bool, error) {
-	if hasEncodedPathSlash(r.URL.RawPath) {
-		return false, errRequestPathEncodedSlash
-	}
-
-	// Encoded slashes can only be detected in the request layer. Path string
-	// normalization uses the common rules above so request matching and allowFor
-	// probing stay consistent.
+	// Path string normalization uses the common rules above so request matching and
+	// allowFor probing stay consistent.
 	needs, err := pathNeedsNormalization(r.URL.Path)
 	if err != nil {
 		return false, err

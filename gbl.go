@@ -80,7 +80,7 @@ type engine struct {
 
 	// sync primitives
 	// assemblyMu serializes the Run claim with every assembling mutation.
-	assemblyMu sync.RWMutex
+	assemblyMu sync.Mutex
 	// guards server and startup-listener publication; net.Listen deliberately runs outside this lock
 	startMu sync.Mutex
 	// serializes shutdown attempts so Run can wait for an in-progress drain
@@ -228,6 +228,9 @@ func (e *engine) run() {
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		WriteTimeout:      cfg.WriteTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
+		// net/http would answer OPTIONS * with an empty 200; the engine answers it
+		// with 204 and an Allow header listing every supported method.
+		DisableGeneralOptionsHandler: true,
 	}
 	if cfg.useTLS {
 		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{certificate}}
