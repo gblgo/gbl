@@ -58,7 +58,10 @@ type SSEWriter interface {
 	// Send encodes v as event data, writes it and flushes immediately. SSE framing
 	// replaces invalid UTF-8 and normalizes CR/CRLF to LF in strings and byte slices.
 	// Other values follow normal gbl serialization, including JSON for composites.
-	// A serialization panic terminates the stream and reports OnError after in-flight sends drain.
+	// A serialization panic terminates the stream: the failure is logged and
+	// delivered to a registered OnError, which also receives it when it registers
+	// after the failure. An ordinary serialization error is returned to the caller
+	// and leaves the stream open.
 	Send(v any) error
 	// Done closes when the client disconnects, a write fails or the handler exits.
 	Done() <-chan struct{}
@@ -511,7 +514,8 @@ func (s *sseWriter) complete() {
 	s.handlerDone = true
 	onError := s.onError
 	onComplete := s.onComplete
-	if s.terminalErr == nil || s.errorNotified {
+	terminalErr := s.terminalErr
+	if terminalErr == nil || s.errorNotified {
 		onError = nil
 	} else if onError != nil {
 		s.errorNotified = true
@@ -524,7 +528,7 @@ func (s *sseWriter) complete() {
 	s.callbackMu.Unlock()
 
 	if onError != nil {
-		go s.runCallback("error", func() { onError(s.terminalErr) })
+		go s.runCallback("error", func() { onError(terminalErr) })
 	}
 	if onComplete != nil {
 		go s.runCallback("complete", onComplete)
