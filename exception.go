@@ -101,11 +101,11 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 		return data, applicationJsonCharset
 	case reflect.String:
 		return []byte(val.String()), textPlainCharset
-	case reflect.Pointer, reflect.Interface:
+	case reflect.Pointer:
 		if depth >= maxResponseDerefDepth {
 			return typeRecognitionError, textPlainCharset
 		}
-		// A nil pointer/interface has no element to unwrap.
+		// A nil pointer has no element to unwrap.
 		if val.IsNil() {
 			return []byte(empty), textPlainCharset
 		}
@@ -118,7 +118,7 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 			}
 			return data, applicationJsonCharset
 		default:
-			// Other kinds continue through pointer and interface unwrapping.
+			// Other kinds continue through pointer unwrapping.
 		}
 		return errorWritebackDepth(elem.Interface(), depth+1)
 	case reflect.Bool:
@@ -143,7 +143,7 @@ func errorMediaType(err any) string {
 }
 
 // errorMediaTypeDepth chooses an error representation through bounded pointer
-// and interface traversal.
+// traversal.
 func errorMediaTypeDepth(err any, depth int) string {
 	if err == nil {
 		return textPlainCharset
@@ -155,7 +155,7 @@ func errorMediaTypeDepth(err any, depth int) string {
 	switch value.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 		return applicationJsonCharset
-	case reflect.Pointer, reflect.Interface:
+	case reflect.Pointer:
 		if value.IsNil() || depth >= maxResponseDerefDepth {
 			return textPlainCharset
 		}

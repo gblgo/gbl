@@ -392,10 +392,10 @@ func structFieldsOf(t reflect.Type) []structField {
 }
 
 // jsonStructFieldsCache stores exact JSON member names and their field types.
-// encoding/json otherwise matches struct fields case-insensitively, so the
-// single-struct binder filters objects against this map before unmarshalling.
-// The lookup follows JSON promotion and dominance rules rather than the flat
-// form-binding field list.
+// encoding/json otherwise matches struct fields case-insensitively, so exact
+// validation, exact filtering and the identity decoder look members up here. The
+// flat exact decoder uses its own startup plan instead. The lookup follows JSON
+// promotion and dominance rules rather than the flat form-binding field list.
 var jsonStructFieldsCache sync.Map
 
 // jsonStructFieldsOf returns the cached exact-member lookup for t, including

@@ -128,9 +128,6 @@ func (e *engine) probeLogger() {
 	if !e.loggerCustom.Load() {
 		return
 	}
-	if _, custom := e.logger.(*loggerDecorator); !custom {
-		return
-	}
 	logger := e.logger
 	logger.Warn("gbl logger startup probe: warn")
 	logger.Error("gbl logger startup probe: error")

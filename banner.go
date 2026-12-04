@@ -68,7 +68,7 @@ func (e *engine) renderBanner(cfg *Config, addr net.Addr) string {
 		lines[i] = fmt.Sprintf("  %-10s %s", row[0], row[1])
 	}
 
-	return strings.TrimRight(bannerArt, "\n") + "\n\n" + strings.Join(lines, "\n") + "\n"
+	return bannerArt + "\n\n" + strings.Join(lines, "\n") + "\n"
 }
 
 // bannerVersion reports the framework version embedded in the running binary.

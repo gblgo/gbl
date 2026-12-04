@@ -216,7 +216,7 @@ func releaseSegments(bufPool *[]string, segments []string) {
 // maxPooledPathBytes bounds temporary normalized-path storage.
 const maxPooledPathBytes = 4 << 10
 
-// pathBufPool reuses byte storage for static-route normalization probes.
+// pathBufPool reuses byte storage for request-path normalization.
 var pathBufPool = sync.Pool{
 	New: func() any {
 		buffer := make([]byte, 0, 64)
@@ -234,9 +234,8 @@ func normalizePathBytes(dst []byte, segments []string) []byte {
 }
 
 // pathNeedsNormalization reports whether path needs normalization and applies
-// the shared segment limit. Request matching (matchRequestNode) and Allow
-// probing for 404/405 responses (matchNode) use it so handwritten paths, the
-// root path, and segment limits follow the same rules:
+// the shared segment limit. Request matching (matchRequestNode) uses it so
+// handwritten paths, the root path, and segment limits follow the same rules:
 //   - Oversized paths fail before normalization even when already canonical,
 //     so the request layer still returns 414 instead of degrading to 404.
 //   - The root path and already normalized paths return false without allocating
@@ -257,9 +256,6 @@ func pathNeedsNormalization(path string) (bool, error) {
 // limit first, so this function does not repeat that check: oversized paths
 // return before this call, and splitPathIntoLimited never sees a truncated
 // result.
-// Returning []byte instead of string lets matchNode use
-// statics[string(normalized)] directly while preserving the compiler's
-// zero-allocation map lookup optimization.
 func appendNormalizedPath(dst []byte, path string) []byte {
 	dst = dst[:0]
 	// Share the request normalization pools to avoid allocations from full
@@ -404,42 +400,13 @@ func (e *engine) matchRequestNode(
 
 // matchNode probes static and dynamic routes for method and path, without HEAD fallback.
 //
-// Exact static routes keep the allocation-free map fast path. A non-normalized
-// request is normalized and rechecked against that map before the dynamic tree,
-// so repeated or trailing separators cannot let a variable route shadow a
-// static one.
+// It only serves allowFor's 404/405 probe, which receives the path matchRequestNode
+// already normalized, so both the static map and the segment trie are queried with
+// a canonical path.
 func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
-	// Fast path: try static route map first (O(1))
-	statics := e.staticRoutes[method]
-	if handler, ok := statics[path]; ok {
+	if handler, ok := e.staticRoutes[method][path]; ok {
 		return handler
 	}
-
-	if len(statics) > 0 {
-		// Share pathNeedsNormalization/appendNormalizedPath with request
-		// normalization. Normalize handwritten paths with repeated or trailing
-		// separators before rechecking the static map so variable routes cannot
-		// match before static routes.
-		needs, err := pathNeedsNormalization(path)
-		if err != nil {
-			// matchNode only serves allowFor's 404/405 probe and has no error channel, so
-			// an oversized path is treated as unmatched.
-			return nil
-		}
-		if needs {
-			pathBuf := pathBufPool.Get().(*[]byte)
-			normalized := appendNormalizedPath((*pathBuf)[:0], path)
-			// string(normalized) is used only for the map lookup; the compiler does
-			// not allocate a new string.
-			handler, ok := statics[string(normalized)]
-			releasePathBytes(pathBuf, normalized)
-			if ok {
-				return handler
-			}
-		}
-	}
-
-	// Slow path: fall back to the segment trie for dynamic routes.
 	return e.matchRouteTree(method, path)
 }
 
