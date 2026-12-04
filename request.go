@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -152,9 +151,11 @@ func parseRequestParameters(
 			buf.Reset()
 			if n := r.ContentLength; n > 0 {
 				// Reserving the declared length removes the repeated regrowth of
-				// ReadFrom. The bound keeps the conversion in range on a platform
-				// whose int is narrower than int64.
-				buf.Grow(int(min(n, int64(math.MaxInt))))
+				// ReadFrom, but never beyond the largest capacity the pool retains:
+				// a larger reservation is dropped after the request, so a declared
+				// length alone would force a fresh multi-megabyte allocation for a
+				// body that never arrives. A real body of that size still grows.
+				buf.Grow(int(min(n, int64(maxPooledBodyCapacity))))
 			}
 			if _, err = buf.ReadFrom(r.Body); err != nil {
 				releaseBodyBuffer(buf)
@@ -195,8 +196,9 @@ func parseRequestParameters(
 		if err := parseMultipartBody(r, boundary, maxUpload, memory); err != nil {
 			return nil, nil, nil, false, err
 		}
-		// Multipart ParseForm keeps query values before body values. PostForm
-		// retains every body field, while binding remains body-first and selective.
+		// GBL keeps multipart values body-first in both Request.Form and the binding
+		// selection. PostForm retains every body field; mergeQueryViews appends query
+		// values after the body values.
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(r.PostForm)))
 		form = acquirePooledForm(keyCount)
 		form.appendSelectedValues(r.PostForm, keySet)
@@ -292,9 +294,11 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 	buf.Reset()
 	if n := r.ContentLength; n > 0 {
 		// Reserving the declared length removes the repeated regrowth of the two
-		// reads below. The bound keeps the conversion in range on a platform
-		// whose int is narrower than int64.
-		buf.Grow(int(min(n, int64(math.MaxInt))))
+		// reads below, but never beyond the largest capacity the pool retains: a
+		// larger reservation is dropped after the request, so a declared length
+		// alone would force a fresh multi-megabyte allocation for a body that never
+		// arrives. A real body of that size still grows.
+		buf.Grow(int(min(n, int64(maxPooledBodyCapacity))))
 	}
 	defer releaseBodyBuffer(buf)
 

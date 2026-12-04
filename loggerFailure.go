@@ -147,6 +147,9 @@ func writeLoggerFailureFile(message string) error {
 		if createErr != nil {
 			firstErr = createErr
 		} else if writeErr := writeLoggerFailureTo(file, message); writeErr != nil {
+			// A failed write leaves a truncated diagnostic nobody can read, so the
+			// file is removed before the temp-directory fallback reports its own.
+			_ = os.Remove(file.Name())
 			firstErr = writeErr
 		} else {
 			_, _ = io.WriteString(os.Stderr, "gbl logger diagnostic written to "+file.Name()+"\n")
@@ -161,6 +164,7 @@ func writeLoggerFailureFile(message string) error {
 		return errors.Join(firstErr, tempErr)
 	}
 	if writeErr := writeLoggerFailureTo(file, message); writeErr != nil {
+		_ = os.Remove(file.Name())
 		return errors.Join(firstErr, writeErr)
 	}
 	_, _ = io.WriteString(os.Stderr, "gbl logger diagnostic written to "+file.Name()+"\n")

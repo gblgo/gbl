@@ -670,13 +670,11 @@ func lowerFirst(s string) string {
 	return s
 }
 
-// structFieldBindName returns the form/path bind key for a direct field.
-// It preserves non-empty tag names; JSON separately validates them with parseJSONTag.
+// structFieldBindName returns the form/path bind key for a direct field. It
+// applies the same tag rules as parseJSONTag, so one field binds under one key
+// whether its value arrives from a form, a path segment or JSON: a tag name
+// encoding/json rejects falls back to the lowercased Go field name everywhere.
 func structFieldBindName(field reflect.StructField) (string, bool) {
-	if tag, ok := field.Tag.Lookup("json"); ok {
-		if name, _, _ := strings.Cut(tag, ","); name != "" {
-			return name, true
-		}
-	}
-	return lowerFirst(field.Name), false
+	info := parseJSONTag(field)
+	return info.name, info.tagged
 }

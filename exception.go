@@ -92,6 +92,11 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 	}
 
 	val := reflect.ValueOf(err)
+	if isByteSliceValue(val) {
+		// A byte slice is already a rendered body, exactly as the normal return
+		// path treats it, so it must not be re-encoded as a JSON base64 string.
+		return val.Bytes(), textPlainCharset
+	}
 	switch val.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 		data, marshalErr := json.Marshal(val.Interface())
@@ -110,6 +115,9 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 			return []byte(empty), textPlainCharset
 		}
 		elem := val.Elem()
+		if isByteSliceValue(elem) {
+			return elem.Bytes(), textPlainCharset
+		}
 		switch elem.Kind() {
 		case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 			data, marshalErr := json.Marshal(err)
@@ -142,6 +150,12 @@ func errorMediaType(err any) string {
 	return errorMediaTypeDepth(err, 0)
 }
 
+// isByteSliceValue reports whether val already holds rendered bytes, which the
+// normal return path writes verbatim as plain text.
+func isByteSliceValue(val reflect.Value) bool {
+	return val.Kind() == reflect.Slice && val.Type().Elem().Kind() == reflect.Uint8
+}
+
 // errorMediaTypeDepth chooses an error representation through bounded pointer
 // traversal.
 func errorMediaTypeDepth(err any, depth int) string {
@@ -152,6 +166,9 @@ func errorMediaTypeDepth(err any, depth int) string {
 		return textPlainCharset
 	}
 	value := reflect.ValueOf(err)
+	if isByteSliceValue(value) {
+		return textPlainCharset
+	}
 	switch value.Kind() {
 	case reflect.Struct, reflect.Map, reflect.Array, reflect.Slice:
 		return applicationJsonCharset

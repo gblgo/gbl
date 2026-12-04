@@ -112,7 +112,8 @@ func releaseBodyBuffer(buf *bytes.Buffer) {
 	// bodies do not remain in the backing array until reuse or garbage collection.
 	// Within the 1 MiB limit, clearing is a linear memory-bandwidth operation whose
 	// cost is negligible compared with reading and parsing the body. Larger buffers
-	// are discarded instead of pooled, so they do not require clearing.
+	// are discarded instead of pooled, so later reuse cannot expose their contents;
+	// discarding does not erase them before garbage collection.
 	clear(buf.Bytes())
 	buf.Reset()
 	bodyBufferPool.Put(buf)
@@ -288,7 +289,7 @@ func (b *recordedRequestBody) replay() io.ReadCloser {
 type preparedRequestBody struct {
 	// ReadCloser is the bounded request stream.
 	io.ReadCloser
-	// recorded is installed on pre-parse Context.Body calls for needsParse routes; Read records bytes.
+	// recorded is installed on pre-parse Context.Body calls for body-parsing routes; Read records bytes.
 	recorded *recordedRequestBody
 }
 
