@@ -9,7 +9,6 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -306,8 +305,20 @@ func parseEncodingQuality(params string) (float64, bool) {
 		if !validEncodingQValue(value) {
 			return 0, false
 		}
-		parsed, _ := strconv.ParseFloat(value, 64)
-		weight = parsed
+		// The grammar is already validated, so compute the bounded decimal directly.
+		if value == "0" {
+			weight = 0
+		} else if value[0] == '0' {
+			parsed := 0.0
+			scale := 1.0
+			for i := 2; i < len(value); i++ {
+				parsed = parsed*10 + float64(value[i]-'0')
+				scale *= 10
+			}
+			weight = parsed / scale
+		} else {
+			weight = 1
+		}
 	}
 	return weight, true
 }

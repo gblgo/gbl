@@ -147,6 +147,23 @@ func hasStructLeafSource(t reflect.Type, src *nameSources,
 	if !ok || t.Kind() != reflect.Struct || state.contains(t) {
 		return false, nil
 	}
+	if state.size >= len(state.active) {
+		return false, fmt.Errorf("struct nesting exceeds %d levels", len(state.active))
+	}
+	// An empty source cannot match any leaf, so avoid walking recursive models.
+	if (src.path == nil || len(src.path.values) == 0) && len(src.form) == 0 && len(src.files) == 0 {
+		return false, nil
+	}
+	return hasStructLeafSourceFields(t, src, state)
+}
+
+// hasStructLeafSourceFields walks a non-empty source without repeating the
+// top-level emptiness check at every recursive edge.
+func hasStructLeafSourceFields(t reflect.Type, src *nameSources,
+	state *formBindState) (bool, error) {
+	if state.contains(t) {
+		return false, nil
+	}
 	if err := state.push(t); err != nil {
 		return false, err
 	}
@@ -164,7 +181,7 @@ func hasStructLeafSource(t reflect.Type, src *nameSources,
 			continue
 		}
 		if fieldType.Kind() == reflect.Struct {
-			present, err := hasStructLeafSource(fieldType, src, state)
+			present, err := hasStructLeafSourceFields(fieldType, src, state)
 			if err != nil || present {
 				return present, err
 			}

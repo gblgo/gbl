@@ -38,6 +38,9 @@ const maxPooledJSONFieldKeys = 64
 // force unbounded RawMessage retention and sequential unmarshaling.
 const maxJSONDuplicateValues = 1024
 
+// jsonNullLiteral is the JSON null token, compared without building a slice per request.
+var jsonNullLiteral = []byte("null")
+
 // errJSONDuplicateLimit reports exceeding the shared repeated-value budget
 // across all selected JSON members.
 var errJSONDuplicateLimit = errors.New("JSON duplicate key limit exceeded")
@@ -122,7 +125,7 @@ func jsonKeyIndexTableString(table map[string]int, name string) int {
 func decodeJSONFieldsIntoState(body []byte, keys []string, table map[string]int,
 	fields map[string]json.RawMessage) (map[string][]json.RawMessage, error) {
 	index := skipJSONSpace(body, 0)
-	if index+4 <= len(body) && bytes.Equal(body[index:index+4], []byte("null")) &&
+	if index+4 <= len(body) && bytes.Equal(body[index:index+4], jsonNullLiteral) &&
 		skipJSONSpace(body, index+4) == len(body) {
 		return nil, errMultipleRequire
 	}
@@ -589,7 +592,8 @@ func (p *jsonExactParser) scanValidKey() (rawKey []byte, escaped, valid bool) {
 	return
 }
 
-// decodeFlatScalar decodes a directly supported scalar; null leaves dst zeroed.
+// decodeFlatScalar decodes a directly supported scalar; a null literal is
+// validated and leaves dst holding whatever it already held, matching encoding/json.
 func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bool {
 	if p.index == len(p.data) {
 		return false
@@ -980,7 +984,8 @@ func (d *jsonIdentityDecoder) arrayInto(dst reflect.Value) error {
 }
 
 // decodeJSONSequence applies duplicate members in order to one target, matching
-// encoding/json merge behavior and retaining errors from earlier occurrences.
+// encoding/json merge behavior; the first occurrence that fails to decode aborts
+// the whole sequence.
 func decodeJSONSequence(
 	t reflect.Type, values []json.RawMessage, exact bool,
 ) (reflect.Value, error) {
@@ -1414,9 +1419,7 @@ func (p *jsonExactParser) object(
 	out *bytes.Buffer,
 ) bool {
 	p.index++
-	if out != nil {
-		out.WriteByte('{')
-	}
+	out.WriteByte('{')
 	p.index = skipJSONSpace(p.data, p.index)
 	first := true
 	changed := false
@@ -1445,22 +1448,14 @@ func (p *jsonExactParser) object(
 		if !exists {
 			changed = true
 			p.discardRawValue()
-			if out == nil {
-				return true
-			}
 		} else {
-			if out != nil {
-				if !first {
-					out.WriteByte(',')
-				}
-				out.Write(rawKey)
-				out.WriteByte(':')
+			if !first {
+				out.WriteByte(',')
 			}
+			out.Write(rawKey)
+			out.WriteByte(':')
 			if p.value(fieldType, out) {
 				changed = true
-			}
-			if out == nil && changed {
-				return true
 			}
 			first = false
 		}
@@ -1471,33 +1466,24 @@ func (p *jsonExactParser) object(
 		}
 	}
 	p.index++
-	if out != nil {
-		out.WriteByte('}')
-	}
+	out.WriteByte('}')
 	return changed
 }
 
 // array consumes an array and recursively handles each element.
 func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 	p.index++
-	if out != nil {
-		out.WriteByte('[')
-	}
+	out.WriteByte('[')
 	p.index = skipJSONSpace(p.data, p.index)
 	first := true
 	changed := false
 	for p.index < len(p.data) && p.data[p.index] != ']' {
-		if out != nil {
-			if !first {
-				out.WriteByte(',')
-			}
-			first = false
+		if !first {
+			out.WriteByte(',')
 		}
+		first = false
 		if p.value(elem, out) {
 			changed = true
-		}
-		if out == nil && changed {
-			return true
 		}
 		p.index = skipJSONSpace(p.data, p.index)
 		if p.index < len(p.data) && p.data[p.index] == ',' {
@@ -1505,9 +1491,7 @@ func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 		}
 	}
 	p.index++
-	if out != nil {
-		out.WriteByte(']')
-	}
+	out.WriteByte(']')
 	return changed
 }
 
@@ -1534,9 +1518,7 @@ func (p *jsonExactParser) scanKey() ([]byte, bool) {
 // copyRawValue consumes and retains one value without inspecting its target type.
 func (p *jsonExactParser) copyRawValue(out *bytes.Buffer) {
 	end := skipJSONValueEnd(p.data, p.index)
-	if out != nil {
-		out.Write(p.data[p.index:end])
-	}
+	out.Write(p.data[p.index:end])
 	p.index = end
 }
 
