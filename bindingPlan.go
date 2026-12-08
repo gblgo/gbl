@@ -148,9 +148,7 @@ var (
 	validatableType = reflect.TypeFor[Validatable]()
 )
 
-// maxTypePointerDepth bounds pointer-chain walks in every binder path and the
-// active struct-type stack form binding keeps. Go rejects a directly recursive
-// pointer type, so the limit only caps a long declared chain.
+// maxTypePointerDepth bounds pointer walks and form type stacks, including named pointer cycles.
 const maxTypePointerDepth = 64
 
 // maxFormPointerExpansion bounds the nodes a non-recursive struct pointer tree

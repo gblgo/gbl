@@ -129,14 +129,14 @@ func (e *engine) countRoutes() int {
 	return total
 }
 
-// countRouteNodes counts terminal (exist) nodes in the subtree rooted at node.
+// countRouteNodes counts nodes with a registered handler in the subtree rooted at node.
 func countRouteNodes(node *routeNode) int {
 	if node == nil {
 		return 0
 	}
 
 	count := 0
-	if node.exist {
+	if node.handler != nil {
 		count++
 	}
 	for _, child := range node.staticNode {

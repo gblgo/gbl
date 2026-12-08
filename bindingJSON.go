@@ -278,12 +278,7 @@ func skipJSONSpace(body []byte, index int) int {
 	return index
 }
 
-// scanJSONStringEnd returns the position after a valid JSON string.
-// Precondition: body[index] opens a string that is guaranteed to terminate,
-// because callers only reach this scanner after the bounded validator has
-// accepted the value (see decodeJSONFieldsIntoState and
-// jsonValidAndNeedsExactFilter). The loop therefore omits a length check per
-// byte; passing unvalidated input is out of contract, not handled.
+// scanJSONStringEnd requires body[index] to open a validated string, so it omits bounds checks.
 func scanJSONStringEnd(body []byte, index int) int {
 	index++
 	for body[index] != '"' {
@@ -440,13 +435,7 @@ func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	return result.Elem(), nil
 }
 
-// decodeFlatJSONExactValue decodes data through the flat exact plan of t's element
-// struct. A pointer chain is allocated from its outermost level and decoded into
-// directly, so a pointer parameter keeps the zero-reflection path instead of degrading
-// to validation plus standard decoding. The plan builder already refuses an element
-// whose pointer type owns a JSON or text decoder, and Go forbids methods on
-// pointer-to-pointer types, so no level of the chain can own a representation the
-// plan would ignore.
+// decodeFlatJSONExactValue keeps supported structs and pointer chains on the flat exact fast path.
 func decodeFlatJSONExactValue(t reflect.Type, data []byte) (reflect.Value, bool) {
 	if t.Kind() != reflect.Pointer {
 		plan := flatExactPlanOf(t)
@@ -698,8 +687,10 @@ func unmarshalJSONExact(data []byte, dst reflect.Value) error {
 	return decoder.saved
 }
 
+// jsonIdentityDecoder traverses validated JSON while preserving standard error continuation rules.
 type jsonIdentityDecoder struct {
 	jsonExactParser
+	// saved retains the first recoverable error until traversal ends; fatal errors return directly.
 	saved      error
 	structName string
 	fieldPath  string
@@ -716,6 +707,7 @@ type jsonIdentityError struct{ err error }
 
 func (e *jsonIdentityError) UnmarshalJSON([]byte) error { return e.err }
 
+// customError probes whether encoding/json would continue instead of classifying error types.
 func (d *jsonIdentityDecoder) customError(err error) error {
 	if err == nil {
 		return nil
@@ -811,6 +803,7 @@ func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, o
 		return err
 	}
 	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		// Remove the five-byte {"v": prefix and restore the original input offset and field path.
 		typeErr.Offset += int64(offset - 5)
 		typeErr.Field = strings.TrimPrefix(strings.TrimPrefix(typeErr.Field, "v"), ".")
 		if d.fieldPath != "" {

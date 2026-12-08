@@ -19,15 +19,11 @@ var (
 	errRequestPathEncodedSlash = errors.New("request path contains an encoded slash")
 )
 
-// routeNode is one segment in a method routing tree. A path is matched by
-// walking segments from the root; the node where the last segment lands either
-// terminates in a handler (exist) or is only a waypoint on a longer route.
+// routeNode is a method-tree segment; a non-nil handler marks a registered route.
 type routeNode struct {
 	// full route path, set only on a terminal node
 	path string
-	// true when a handler is registered at this node
-	exist bool
-	// handler reached at this node, valid when exist
+	// handler is nil for nodes that only lead to longer routes.
 	handler *routeHandler
 	// literal children, keyed by exact segment text
 	staticNode map[string]*routeNode
@@ -106,7 +102,7 @@ func findEquivalentRoute(node *routeNode, segments []segmentMeta, index int) (bo
 		return false, empty
 	}
 	if index == len(segments) {
-		return node.exist, node.path
+		return node.handler != nil, node.path
 	}
 	meta := segments[index]
 	if meta.isVar {
@@ -162,7 +158,6 @@ func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 			}
 
 			if isLast {
-				node.exist = true
 				node.handler = handler
 				node.path = path
 			}
@@ -182,7 +177,6 @@ func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 		}
 
 		if isLast {
-			node.exist = true
 			node.handler = handler
 			node.path = path
 		}
@@ -468,9 +462,6 @@ func searchNode(root *routeNode, path string, offset, segmentIndex int) *routeHa
 	}
 	segment, next, ok := nextPathSegment(path, offset)
 	if !ok {
-		if !root.exist {
-			return nil
-		}
 		return root.handler
 	}
 	if segmentIndex == maxRoutePathSegments {
