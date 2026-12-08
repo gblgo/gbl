@@ -322,8 +322,6 @@ type pooledForm struct {
 	objects map[string]*pooledFormValues
 	// sets records every pooled value slice for deterministic cleanup.
 	sets []*pooledFormValues
-	// body aliases bodyBuffer while form data is being parsed.
-	body []byte
 	// bodyBuffer owns the mutable URL-encoded request data.
 	bodyBuffer bytes.Buffer
 	// large marks key counts or body storage that must not be retained by pools.
@@ -348,7 +346,6 @@ func acquirePooledForm(keyCount int) *pooledForm {
 	clear(form.sets)
 	form.sets = form.sets[:0]
 	form.bodyBuffer.Reset()
-	form.body = form.body[:0]
 	form.large = keyCount > maxPooledFormKeys
 	return form
 }
@@ -409,17 +406,15 @@ func releasePooledForm(form *pooledForm) {
 	clear(form.values)
 	clear(form.objects)
 	clear(form.sets)
-	// ReadFrom can fill the owned buffer before failing, without assigning body.
+	// ReadFrom can fill the owned buffer before failing.
 	clear(form.bodyBuffer.Bytes())
 	form.bodyBuffer.Reset()
-	form.body = form.body[:0]
 	if form.large ||
 		cap(form.sets) > maxPooledFormKeys ||
 		form.bodyBuffer.Cap() > maxPooledFormBytes {
 		return
 	}
 	form.sets = form.sets[:0]
-	form.body = form.body[:0]
 	formPool.Put(form)
 }
 
@@ -437,7 +432,6 @@ func (form *pooledForm) readURLEncodedBody(r *http.Request) error {
 	if _, err := form.bodyBuffer.ReadFrom(r.Body); err != nil {
 		return err
 	}
-	form.body = form.bodyBuffer.Bytes()
 	return nil
 }
 
@@ -482,7 +476,7 @@ const nativeArenaChunk = 128
 func (form *pooledForm) parseNativeAndSelected(
 	keys requestKeySet, selective bool,
 ) (url.Values, int, error) {
-	raw := string(form.body)
+	raw := string(form.bodyBuffer.Bytes())
 	if !queryWithinParameterLimit(raw) {
 		return nil, 0, errQueryParameterLimit
 	}

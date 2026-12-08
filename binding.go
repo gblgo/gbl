@@ -5,7 +5,6 @@
 package gbl
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -286,9 +285,12 @@ func paramNameAt(names []string, index int) string {
 // is allocation-free and does not copy data; the difference is that TrimSpace
 // also treats Unicode whitespace as blank, while JSON does not.
 func hasNonWhitespace(data []byte) bool {
-	return bytes.ContainsFunc(data, func(r rune) bool {
-		return r != ' ' && r != '\t' && r != '\n' && r != '\r'
-	})
+	for _, b := range data {
+		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+			return true
+		}
+	}
+	return false
 }
 
 // isJSONMediaType reports whether a parsed media type is JSON — the exact

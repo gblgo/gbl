@@ -135,8 +135,8 @@ type routeHandler struct {
 	// name, allowing structurally shared variable nodes to bind different names.
 	pathParams []pathParam
 	// handlers is the frozen request chain for this route: engine middleware,
-	// then group middleware, then the terminal routeEndpoint. It is assembled
-	// once at startup and reused verbatim by every request.
+	// then group middleware, then the terminal routeEndpoint. Routes sharing a
+	// scope and method also share one chain.
 	handlers []HandlerFunc
 
 	// plan is the parameter-binding blueprint. It is built once here and only
@@ -365,12 +365,25 @@ func (e *engine) generateRoute() {
 		}
 	}
 
+	type routeChainKey struct {
+		group  *routeGroup
+		method httpMethod
+	}
+
+	chains := make(map[routeChainKey][]HandlerFunc)
 	for _, meta := range e.routeMetaSlice {
 		segmentMetas, path := e.dealPath(meta.path)
 		method := meta.method
 		methodName := methodNames[method]
 		handler := e.compileRouteHandler(meta, method, methodName, segmentMetas)
-		handler.handlers = e.freezeRouteChain(meta.group)
+		// Every route in one scope and method runs the same immutable chain.
+		key := routeChainKey{group: meta.group, method: method}
+		chain, exists := chains[key]
+		if !exists {
+			chain = e.freezeRouteChain(meta.group)
+			chains[key] = chain
+		}
+		handler.handlers = chain
 		e.insertCompiledRoute(method, methodName, path, segmentMetas, handler)
 	}
 	e.dwarfIndex = nil

@@ -318,7 +318,7 @@ func (c *Context) queryValues() url.Values {
 	if !c.queryLoaded {
 		raw := c.request.URL.RawQuery
 		if raw != empty && queryWithinParameterLimit(raw) {
-			form := acquirePooledForm(queryMapCapacity(raw, 0))
+			form := acquirePooledForm(0)
 			form.parseAllQuery(raw)
 			c.queryForm = form
 			c.query = form.values

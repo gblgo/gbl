@@ -417,12 +417,12 @@ type jsonFieldCandidate struct {
 	index []int
 	// typ is the value type used for recursive filtering.
 	typ reflect.Type
-	// tagged records whether name came from an explicit JSON tag.
-	tagged bool
 	// jsonName is the standard-library JSON name used for canonical decoding.
 	jsonName string
 	// jsonKey is the escaped canonical name used when filtering object members.
 	jsonKey []byte
+	// tagged records whether name came from an explicit JSON tag.
+	tagged bool
 	// rewrite records whether filtering must replace the request key with jsonKey.
 	rewrite bool
 	// direct records whether identity decoding is required to select this field.

@@ -451,7 +451,7 @@ func (w *responseWriterView) WriteString(data string) (int, error) {
 // flushResponseWriterView adds streaming flush support to the base view.
 type flushResponseWriterView struct {
 	// responseWriterView supplies the base writer behavior.
-	*responseWriterView
+	responseWriterView
 }
 
 // Flush commits buffered response data and ignores any flush error.
@@ -466,7 +466,7 @@ func (w *flushResponseWriterView) FlushError() error {
 // hijackResponseWriterView adds connection hijacking support to the base view.
 type hijackResponseWriterView struct {
 	// responseWriterView supplies the base writer behavior.
-	*responseWriterView
+	responseWriterView
 }
 
 // Hijack transfers connection ownership through the response controller. It
@@ -478,7 +478,7 @@ func (w *hijackResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, error)
 // pushResponseWriterView adds HTTP/2 server push support to the base view.
 type pushResponseWriterView struct {
 	// responseWriterView supplies the base writer behavior.
-	*responseWriterView
+	responseWriterView
 }
 
 // Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
@@ -490,7 +490,7 @@ func (w *pushResponseWriterView) Push(target string, opts *http.PushOptions) err
 // flushHijackResponseWriterView combines flush and hijack support.
 type flushHijackResponseWriterView struct {
 	// flushResponseWriterView supplies base and flush behavior.
-	*flushResponseWriterView
+	flushResponseWriterView
 }
 
 // Hijack transfers connection ownership through the response controller. It
@@ -502,7 +502,7 @@ func (w *flushHijackResponseWriterView) Hijack() (net.Conn, *bufio.ReadWriter, e
 // flushPushResponseWriterView combines flush and push support.
 type flushPushResponseWriterView struct {
 	// flushResponseWriterView supplies base and flush behavior.
-	*flushResponseWriterView
+	flushResponseWriterView
 }
 
 // Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
@@ -513,8 +513,8 @@ func (w *flushPushResponseWriterView) Push(target string, opts *http.PushOptions
 
 // hijackPushResponseWriterView combines hijack and push support.
 type hijackPushResponseWriterView struct {
-	// responseWriterView supplies the base writer behavior.
-	*responseWriterView
+	// hijackResponseWriterView supplies base and hijack behavior.
+	hijackResponseWriterView
 }
 
 // Hijack transfers connection ownership through the response controller. It
@@ -532,7 +532,7 @@ func (w *hijackPushResponseWriterView) Push(target string, opts *http.PushOption
 // flushHijackPushResponseWriterView combines flush, hijack and push support.
 type flushHijackPushResponseWriterView struct {
 	// flushHijackResponseWriterView supplies base, flush and hijack behavior.
-	*flushHijackResponseWriterView
+	flushHijackResponseWriterView
 }
 
 // Push forwards an HTTP/2 server push. It returns http.ErrNotSupported when
@@ -548,47 +548,19 @@ var (
 	// responseWriterViewPool pools views without optional capabilities.
 	responseWriterViewPool = sync.Pool{New: func() any { return new(responseWriterView) }}
 	// flushWriterViewPool pools views with flush support.
-	flushWriterViewPool = sync.Pool{New: func() any {
-		return &flushResponseWriterView{responseWriterView: new(responseWriterView)}
-	}}
+	flushWriterViewPool = sync.Pool{New: func() any { return new(flushResponseWriterView) }}
 	// hijackWriterViewPool pools views with hijack support.
-	hijackWriterViewPool = sync.Pool{New: func() any {
-		return &hijackResponseWriterView{responseWriterView: new(responseWriterView)}
-	}}
+	hijackWriterViewPool = sync.Pool{New: func() any { return new(hijackResponseWriterView) }}
 	// pushWriterViewPool pools views with push support.
-	pushWriterViewPool = sync.Pool{New: func() any {
-		return &pushResponseWriterView{responseWriterView: new(responseWriterView)}
-	}}
+	pushWriterViewPool = sync.Pool{New: func() any { return new(pushResponseWriterView) }}
 	// flushHijackWriterViewPool pools views with flush and hijack support.
-	flushHijackWriterViewPool = sync.Pool{New: func() any {
-		return &flushHijackResponseWriterView{
-			flushResponseWriterView: &flushResponseWriterView{
-				responseWriterView: new(responseWriterView),
-			},
-		}
-	}}
+	flushHijackWriterViewPool = sync.Pool{New: func() any { return new(flushHijackResponseWriterView) }}
 	// flushPushWriterViewPool pools views with flush and push support.
-	flushPushWriterViewPool = sync.Pool{New: func() any {
-		return &flushPushResponseWriterView{
-			flushResponseWriterView: &flushResponseWriterView{
-				responseWriterView: new(responseWriterView),
-			},
-		}
-	}}
+	flushPushWriterViewPool = sync.Pool{New: func() any { return new(flushPushResponseWriterView) }}
 	// hijackPushWriterViewPool pools views with hijack and push support.
-	hijackPushWriterViewPool = sync.Pool{New: func() any {
-		return &hijackPushResponseWriterView{responseWriterView: new(responseWriterView)}
-	}}
+	hijackPushWriterViewPool = sync.Pool{New: func() any { return new(hijackPushResponseWriterView) }}
 	// flushHijackPushWriterViewPool pools views with all optional capabilities.
-	flushHijackPushWriterViewPool = sync.Pool{New: func() any {
-		return &flushHijackPushResponseWriterView{
-			flushHijackResponseWriterView: &flushHijackResponseWriterView{
-				flushResponseWriterView: &flushResponseWriterView{
-					responseWriterView: new(responseWriterView),
-				},
-			},
-		}
-	}}
+	flushHijackPushWriterViewPool = sync.Pool{New: func() any { return new(flushHijackPushResponseWriterView) }}
 )
 
 // supportsHijack reports whether the Unwrap chain exposes http.Hijacker.

@@ -306,10 +306,10 @@ type corsResponseWriter struct {
 	varyFields []string
 	// allowOrigin is the computed origin value for this response.
 	allowOrigin string
-	// allowCredentials records whether credentials may be exposed to the origin.
-	allowCredentials bool
 	// exposeHeaders is the computed response-header exposure list.
 	exposeHeaders string
+	// allowCredentials records whether credentials may be exposed to the origin.
+	allowCredentials bool
 	// policySet records whether an allowed-origin policy must be written.
 	policySet bool
 	// clearPolicy requires removal of application-supplied CORS policy headers.
@@ -368,19 +368,28 @@ func (w *corsResponseWriter) ensurePolicy() {
 	}
 	if w.policySet {
 		header := w.Header()
-		header.Set(accessControlAllowOrigin, w.allowOrigin)
+		// A single unchanged canonical value needs no rewrite; duplicates and wrong values do.
+		setCorsPolicyHeader(header, accessControlAllowOrigin, w.allowOrigin)
 		if w.allowCredentials {
-			header.Set(accessControlAllowCredentials, headerTrue)
+			setCorsPolicyHeader(header, accessControlAllowCredentials, headerTrue)
 		} else {
 			header.Del(accessControlAllowCredentials)
 		}
 		if w.exposeHeaders != empty {
-			header.Set(accessControlExposeHeaders, w.exposeHeaders)
+			setCorsPolicyHeader(header, accessControlExposeHeaders, w.exposeHeaders)
 		} else {
 			header.Del(accessControlExposeHeaders)
 		}
 	}
 	w.ensured = true
+}
+
+// setCorsPolicyHeader writes value unless the canonical key already holds it once.
+func setCorsPolicyHeader(header http.Header, key, value string) {
+	if current := header[key]; len(current) == 1 && current[0] == value {
+		return
+	}
+	header.Set(key, value)
 }
 
 // WriteHeader applies policy before final and switching-protocol responses.
