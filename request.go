@@ -202,11 +202,11 @@ func parseRequestParameters(
 		r.Form = make(url.Values, queryMapCapacity(r.URL.RawQuery, len(r.PostForm)))
 		form = acquirePooledForm(keyCount)
 		form.appendSelectedValues(r.PostForm, keySet)
+		appendFormValues(r.Form, r.PostForm)
 		if err := mergeQueryViews(r, r.Form, form, keySet); err != nil {
 			releasePooledForm(form)
 			return nil, nil, nil, false, &requestClientError{err: err}
 		}
-		appendFormValues(r.Form, r.PostForm)
 		files = r.MultipartForm.File
 
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:

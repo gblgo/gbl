@@ -122,11 +122,7 @@ func findEquivalentRoute(node *routeNode, segments []segmentMeta, index int) (bo
 
 // newNode builds an empty, non-terminal node ready to receive children.
 func newNode() *routeNode {
-	return &routeNode{
-		exist:      false,
-		handler:    nil,
-		staticNode: make(map[string]*routeNode),
-	}
+	return &routeNode{}
 }
 
 // insertNode walks segmentMetas down the tree for method, creating static and
@@ -179,6 +175,9 @@ func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 		node := root.staticNode[meta.segment]
 		if node == nil {
 			node = newNode()
+			if root.staticNode == nil {
+				root.staticNode = make(map[string]*routeNode)
+			}
 			root.staticNode[meta.segment] = node
 		}
 

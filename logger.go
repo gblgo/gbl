@@ -136,6 +136,9 @@ func (e *engine) probeLogger() {
 	logger := e.logger
 	logger.Warn("gbl logger self-test: this WARN record only verifies the third-party " +
 		"Logger installed by SetLogger; it is a test statement, not a warning")
+	if e.shutdownStarted.Load() {
+		return
+	}
 	logger.Error("gbl logger self-test: this ERROR record only verifies the third-party " +
 		"Logger installed by SetLogger; it is a test statement, not a failure")
 }

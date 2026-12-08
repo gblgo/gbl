@@ -5,7 +5,6 @@
 package gbl
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -61,48 +60,22 @@ func releaseParams(bufPool *[]reflect.Value, params []reflect.Value) {
 	paramsPool.Put(bufPool)
 }
 
-// injectedParameters fills the reflection argument list for a handler call, driven
-// by the handler precomputed bind plan. Each parameter is injected directly
-// (Context, writer/SSE views, upload headers) or bound by name from path parameters
-// first, then JSON or form values, with no JSON-to-query/form fallback. Type classification already
-// happened in generateRoute, so nothing here re-inspects the signature with
-// reflection. params is the scratch slice owned by the caller, already sized to
-// parameter count; the caller recycles it. The jsonMedia flag already carries
-// the empty-body check, so the body is never re-scanned here.
-func injectedParameters(
-	c *Context,
-	form url.Values,
-	files filesMap,
-	body []byte,
-	jsonMedia bool,
-	params []reflect.Value,
-) error {
+func injectedParameters(c *Context, form url.Values, files filesMap,
+	body []byte, jsonMedia bool, params []reflect.Value) error {
+	if jsonMedia {
+		return injectedJSONParameters(c, body, params)
+	}
 	rh := c.rh
 	plan := &rh.plan
 	names := rh.paramNames
-
 	c.src = nameSources{path: c.pathValues, form: form, files: files}
 	src := &c.src
 	var formState formBindState
 
-	var jsonFields *pooledJSONFields
-	if jsonMedia && len(plan.businessIndexes) > 1 {
-		defer func() {
-			if jsonFields != nil {
-				releaseJSONFields(jsonFields)
-			}
-		}()
-	}
-
 	for i := range plan.types {
 		t := plan.types[i]
 		name := paramNameAt(names, i)
-
 		switch plan.classes[i] {
-		case classBind:
-			// The common case: a business parameter resolved from path/query/
-			// body/form by the code below this switch, so nothing to inject
-			// here. Breaking out (no continue) reaches that resolution path.
 		case classContext:
 			params[i] = reflect.ValueOf(c)
 			continue
@@ -123,11 +96,6 @@ func injectedParameters(
 			params[i] = v
 			continue
 		}
-
-		// classBind: a business parameter, resolved from request data. Path
-		// parameters take priority over query/body for scalar arguments too.
-		// Self-describing structs bind their fields and ignore an outer path value
-		// that happens to share the handler parameter name.
 		if plan.pathBindable[i] {
 			if pathValue, ok := src.pathGet(name); ok {
 				v, err := bindTextValue(t, []string{pathValue})
@@ -138,60 +106,6 @@ func injectedParameters(
 				continue
 			}
 		}
-
-		if jsonMedia {
-			// A lone business parameter decodes the whole body; several split
-			// the JSON object by parameter name. Decode only after path precedence
-			// has failed for the first parameter that actually needs JSON.
-			var duplicateValues []json.RawMessage
-			if len(plan.businessIndexes) > 1 {
-				if jsonFields == nil {
-					jsonFields = acquireJSONFields(len(plan.jsonKeySet))
-					var err error
-					jsonFields.duplicates, err = decodeJSONFieldsIntoState(
-						body, plan.jsonKeys, plan.jsonKeyTable, jsonFields.values)
-					if err != nil {
-						return err
-					}
-				}
-				duplicateValues = jsonFields.duplicates[name]
-			}
-			raw := body
-			found := true
-			if len(plan.businessIndexes) > 1 && len(duplicateValues) == 0 {
-				raw, found = jsonFields.values[name]
-			}
-			var v reflect.Value
-			if len(duplicateValues) > 0 {
-				var err error
-				v, err = decodeJSONSequence(t, duplicateValues, plan.jsonExact[i])
-				if err != nil {
-					return fmt.Errorf(jsonParameterErrFormat, name, err)
-				}
-			} else if found {
-				var decoded reflect.Value
-				var err error
-				if plan.jsonExact[i] {
-					decoded, err = decodeJSONExactStruct(t, raw)
-				} else {
-					decoded, err = decodeJSON(t, raw)
-				}
-				if err != nil {
-					return fmt.Errorf(jsonParameterErrFormat, name, err)
-				}
-				v = decoded
-			} else {
-				v = reflect.New(t).Elem()
-			}
-			if fields := plan.structFields[i]; len(fields) > 0 {
-				if err := applyJSONPathOverrides(t, v, fields, src, &formState); err != nil {
-					return fmt.Errorf(jsonParameterErrFormat, name, err)
-				}
-			}
-			params[i] = v
-			continue
-		}
-
 		var (
 			v   reflect.Value
 			err error
@@ -206,97 +120,140 @@ func injectedParameters(
 		}
 		params[i] = v
 	}
-
 	return nil
 }
 
-// applyJSONPathOverrides lets matched path leaves replace JSON values after the
-// standard decoder has populated the struct. Form values remain ignored for JSON.
-// The cached field list supplies promoted index paths, while setTextValue keeps
-// scalar and scalar-pointer conversion identical to path/form binding.
-// The caller supplies the request-wide formBindState so allocations consumed
-// here share the single budget the form and path binders already use, matching
-// the combined startup validation buildBindPlan performs per handler.
-// Recursive type back-edges stop traversal even through non-nil pointers; deeper nodes retain decoded values.
-func applyJSONPathOverrides(t reflect.Type, value reflect.Value,
-	fields []structField, src *nameSources, state *formBindState) error {
-	if src.path == nil || len(src.path.params) == 0 || len(fields) == 0 {
+// Missing JSON members never fall back to query or form values.
+func injectedJSONParameters(c *Context, body []byte, params []reflect.Value) error {
+	rh := c.rh
+	plan := &rh.plan
+	c.src = nameSources{path: c.pathValues}
+	src := &c.src
+	var formState formBindState
+	var jsonFields *pooledJSONFields
+	if len(plan.businessIndexes) > 1 {
+		defer func() {
+			if jsonFields != nil {
+				releaseJSONFields(jsonFields)
+			}
+		}()
+	}
+	for i, t := range plan.types {
+		name := paramNameAt(rh.paramNames, i)
+		switch plan.classes[i] {
+		case classContext:
+			params[i] = reflect.ValueOf(c)
+			continue
+		case classWriter:
+			view := c.writer.(*pooledResponseWriter).acquirePublicResponseWriter(plan.writerNeeds[i])
+			c.writerViews = append(c.writerViews, view)
+			params[i] = reflect.ValueOf(view)
+			continue
+		case classFiles:
+			v, err := bindFileHeaders(t, nil)
+			if err != nil {
+				return fmt.Errorf(injectParameterErrFormat, name, err)
+			}
+			params[i] = v
+			continue
+		}
+		if plan.pathBindable[i] {
+			if pathValue, ok := src.pathGet(name); ok {
+				v, err := bindTextValue(t, []string{pathValue})
+				if err != nil {
+					return fmt.Errorf("path parameter %q: %w", name, err)
+				}
+				params[i] = v
+				continue
+			}
+		}
+		var duplicateValues []json.RawMessage
+		if len(plan.businessIndexes) > 1 {
+			if jsonFields == nil {
+				jsonFields = acquireJSONFields(len(plan.jsonKeySet))
+				var err error
+				jsonFields.duplicates, err = decodeJSONFieldsIntoState(
+					body, plan.jsonKeys, plan.jsonKeyTable, jsonFields.values)
+				if err != nil {
+					return err
+				}
+			}
+			duplicateValues = jsonFields.duplicates[name]
+		}
+		raw, found := body, true
+		if len(plan.businessIndexes) > 1 && len(duplicateValues) == 0 {
+			raw, found = jsonFields.values[name]
+		}
+		var v reflect.Value
+		var err error
+		switch {
+		case len(duplicateValues) > 0:
+			v, err = decodeJSONSequence(t, duplicateValues, plan.jsonExact[i])
+		case !found:
+			v = reflect.New(t).Elem()
+		case plan.jsonExact[i]:
+			v, err = decodeJSONExactStruct(t, raw)
+		default:
+			v, err = decodeJSON(t, raw)
+		}
+		if err != nil {
+			return fmt.Errorf(jsonParameterErrFormat, name, err)
+		}
+		if len(rh.jsonPaths) > 0 {
+			if err := applyJSONPathPlan(rh.jsonPaths[i], v, c.pathValues, &formState); err != nil {
+				return fmt.Errorf(jsonParameterErrFormat, name, err)
+			}
+		}
+		params[i] = v
+	}
+	return nil
+}
+
+func applyJSONPathPlan(plan *jsonPathPlan, value reflect.Value,
+	path *pathValueSource, state *formBindState) error {
+	if plan == nil {
 		return nil
 	}
-	terminal, ok := derefType(t)
-	if !ok || terminal.Kind() != reflect.Struct || hasCustomJSONDecoder(terminal) {
-		return nil
-	}
-	memo := make(map[reflect.Type]bool)
-	needed, err := jsonPathTargetsStruct(terminal, fields, src, state, memo)
-	if err != nil || !needed {
-		return err
+	if plan.err != nil {
+		return plan.err
 	}
 	root, err := jsonPathStructValue(value)
 	if err != nil {
 		return err
 	}
-	return applyJSONPathFields(root, fields, src, state, memo)
+	return applyJSONPathOperations(root, plan.ops, 0, len(plan.ops), path.values, state)
 }
 
-// jsonPathTargetsStruct checks the type before allocating any nil pointer, so an
-// unrelated path parameter cannot change the shape of a decoded JSON value.
-func jsonPathTargetsStruct(t reflect.Type, fields []structField,
-	src *nameSources, state *formBindState, memo map[reflect.Type]bool) (bool, error) {
-	matched, _, err := jsonPathTargetsStructWalk(t, fields, src, state, memo)
-	return matched, err
-}
-
-// jsonPathTargetsStructWalk caches only context-independent results. A scan cut
-// short by a recursive back-edge is incomplete and must not cache a false result.
-func jsonPathTargetsStructWalk(t reflect.Type, fields []structField,
-	src *nameSources, state *formBindState, memo map[reflect.Type]bool) (matched bool, complete bool, err error) {
-	if state.contains(t) {
-		return false, false, nil
+func applyJSONPathOperations(value reflect.Value, ops []jsonPathOperation, start, end int,
+	values []string, state *formBindState) error {
+	if err := state.allocate(); err != nil {
+		return err
 	}
-	if result, ok := memo[t]; ok {
-		return result, true, nil
-	}
-	if err := state.push(t); err != nil {
-		return false, false, err
-	}
-	defer state.pop()
-	defer func() {
-		if err == nil && (matched || complete) {
-			memo[t] = matched
+	for i := start; i < end; {
+		op := &ops[i]
+		dst, err := fieldByIndex(value, op.field.index, state)
+		if err != nil {
+			return err
 		}
-	}()
-
-	complete = true
-	for _, field := range fields {
-		fieldType, ok := derefType(field.typ)
-		if !ok {
-			continue
-		}
-		if fieldType.Kind() == reflect.Struct {
-			if hasCustomJSONDecoder(fieldType) {
-				continue
+		if op.slot >= 0 {
+			if err := setTextValue(dst, values[op.slot:op.slot+1]); err != nil {
+				return fmt.Errorf("path field %q: %w", op.field.name, err)
 			}
-			childMatched, childComplete, err := jsonPathTargetsStructWalk(
-				fieldType, structFieldsOf(fieldType), src, state, memo)
+		} else {
+			child, err := jsonPathStructValue(dst)
 			if err != nil {
-				return false, false, err
+				return err
 			}
-			if childMatched {
-				return true, complete, nil
+			if err := applyJSONPathOperations(child, ops, i+1, op.end, values, state); err != nil {
+				return err
 			}
-			complete = complete && childComplete
-			continue
 		}
-		if _, ok := src.pathGet(field.name); ok {
-			return true, complete, nil
-		}
+		i = op.end
 	}
-	return false, complete, nil
+	return nil
 }
 
-// jsonPathStructValue dereferences a struct value, allocating pointer levels only
-// after a matching descendant path has been confirmed.
+// Pointer allocation is valid only after a matching descendant path has been confirmed.
 func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
 	for depth := 0; value.Kind() == reflect.Pointer; depth++ {
 		if depth >= maxTypePointerDepth {
@@ -311,65 +268,6 @@ func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
 		return reflect.Value{}, fmt.Errorf("unsupported parameter type: %s", value.Type())
 	}
 	return value, nil
-}
-
-// applyJSONPathFields writes matching leaves into an already decoded struct.
-func applyJSONPathFields(value reflect.Value, fields []structField,
-	src *nameSources, state *formBindState, memo map[reflect.Type]bool) error {
-	t := value.Type()
-	if state.contains(t) {
-		return nil
-	}
-	if err := state.push(t); err != nil {
-		return err
-	}
-	defer state.pop()
-	if err := state.allocate(); err != nil {
-		return err
-	}
-
-	for _, field := range fields {
-		pathValue, matched := src.pathGet(field.name)
-		fieldType, ok := derefType(field.typ)
-		if !ok {
-			continue
-		}
-		if fieldType.Kind() == reflect.Struct {
-			if hasCustomJSONDecoder(fieldType) {
-				continue
-			}
-			needed, err := jsonPathTargetsStruct(fieldType, structFieldsOf(fieldType), src, state, memo)
-			if err != nil {
-				return err
-			}
-			if !needed {
-				continue
-			}
-			dst, err := fieldByIndex(value, field.index, state)
-			if err != nil {
-				return err
-			}
-			child, err := jsonPathStructValue(dst)
-			if err != nil {
-				return err
-			}
-			if err := applyJSONPathFields(child, structFieldsOf(fieldType), src, state, memo); err != nil {
-				return err
-			}
-			continue
-		}
-		if !matched {
-			continue
-		}
-		dst, err := fieldByIndex(value, field.index, state)
-		if err != nil {
-			return err
-		}
-		if err := setTextValue(dst, []string{pathValue}); err != nil {
-			return fmt.Errorf("path field %q: %w", field.name, err)
-		}
-	}
-	return nil
 }
 
 // paramNameAt returns the recovered name for a parameter, or an empty string
@@ -387,9 +285,12 @@ func paramNameAt(names []string, index int) string {
 // is allocation-free and does not copy data; the difference is that TrimSpace
 // also treats Unicode whitespace as blank, while JSON does not.
 func hasNonWhitespace(data []byte) bool {
-	return bytes.ContainsFunc(data, func(r rune) bool {
-		return r != ' ' && r != '\t' && r != '\n' && r != '\r'
-	})
+	for _, b := range data {
+		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+			return true
+		}
+	}
+	return false
 }
 
 // isJSONMediaType reports whether a parsed media type is JSON — the exact

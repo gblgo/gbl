@@ -53,7 +53,7 @@ var (
 // on a GET handler opts the route into the SSE pipeline; declaring it on any
 // other method fails route generation. Its concrete implementation is private:
 // heartbeat, write deadlines, flushing and disconnect cancellation are managed
-// by the framework.
+// by the framework. An SSE handler must not also declare a response writer.
 type SSEWriter interface {
 	// Send encodes v as event data, writes it and flushes immediately. SSE framing
 	// replaces invalid UTF-8 and normalizes CR/CRLF to LF in strings and byte slices.

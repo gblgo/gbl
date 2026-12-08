@@ -238,7 +238,7 @@ func (c *Context) Size() int {
 	if n := c.writer.size(); n > 0 {
 		return n
 	}
-	if c.writer.written() || !bodyAllowedForStatus(c.writer.status()) {
+	if c.writer.written() || c.writer.hijacked() || !bodyAllowedForStatus(c.writer.status()) {
 		return 0
 	}
 	if c.handled {
@@ -318,7 +318,7 @@ func (c *Context) queryValues() url.Values {
 	if !c.queryLoaded {
 		raw := c.request.URL.RawQuery
 		if raw != empty && queryWithinParameterLimit(raw) {
-			form := acquirePooledForm(queryMapCapacity(raw, 0))
+			form := acquirePooledForm(0)
 			form.parseAllQuery(raw)
 			c.queryForm = form
 			c.query = form.values
