@@ -11,11 +11,11 @@ import "strings"
 // to each path, and attach group middleware to routes registered through it.
 // Every method returns the group itself, so calls chain fluently.
 type RouteGroup interface {
-	// GroupUse appends middleware scoped to this group.
+	// GroupUse adds middleware to all routes in this group, including those registered earlier.
 	GroupUse(...HandlerFunc) RouteGroup
 	// Get registers a GET handler under the group prefix.
 	Get(string, any) RouteGroup
-	// Head registers a HEAD handler under the group prefix.
+	// Head registers a group HEAD handler; GET fallback requires all HEAD routes to miss.
 	Head(string, any) RouteGroup
 	// Post registers a POST handler under the group prefix.
 	Post(string, any) RouteGroup
@@ -98,7 +98,7 @@ func (rg *routeGroup) Get(path string, fn any) RouteGroup {
 	return rg.verb(methodGet, "Get", path, fn)
 }
 
-// Head registers a HEAD handler under the group prefix.
+// Head registers a group HEAD handler; GET fallback requires all HEAD routes to miss.
 func (rg *routeGroup) Head(path string, fn any) RouteGroup {
 	return rg.verb(methodHead, "Head", path, fn)
 }

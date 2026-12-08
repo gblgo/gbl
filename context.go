@@ -18,12 +18,7 @@ import (
 	"sync"
 )
 
-// HandlerFunc is one link in the middleware chain. It receives the per-request
-// Context; calling c.Next() runs the remaining chain (and, at its end, the
-// matched handler). Returning without calling c.Next() skips the remaining
-// middleware and terminal handler, while deferred functions and final response
-// writeback still run. To stop the chain through the abort unwind — after writing
-// a denial, for example — call one of the Abort methods.
+// HandlerFunc is middleware; omitting Next does not stop the chain. Use an Abort method to stop it.
 type HandlerFunc func(c *Context)
 
 const (
@@ -196,8 +191,7 @@ func (c *Context) recycle() {
 	contextPool.Put(c)
 }
 
-// Next runs the remaining chain. It is normally called by a middleware to
-// delegate to the next link; the request pipeline calls it once to start.
+// Next runs the remaining chain before returning; otherwise it runs after the middleware returns.
 func (c *Context) Next() {
 	c.index++
 	for c.index < len(c.handlers) {

@@ -53,10 +53,7 @@ func (e *engine) registerVerb(method httpMethod, op, path string, fn any) {
 // Get registers a handler for GET requests at path.
 func Get(path string, fn any) { defaultEngine.registerVerb(methodGet, "Get", path, fn) }
 
-// Head registers a handler for HEAD.
-//
-// Registering it is optional: an unregistered HEAD automatically reuses the GET
-// route for the same path.
+// Head registers a HEAD handler; GET is tried only after all static and dynamic HEAD routes miss.
 func Head(path string, fn any) { defaultEngine.registerVerb(methodHead, "Head", path, fn) }
 
 // Post registers a POST handler; automatic body binding follows Content-Type when needed.
