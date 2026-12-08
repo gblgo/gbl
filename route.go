@@ -152,6 +152,7 @@ type routeHandler struct {
 	streamCtx context.Context
 	// writeTimeout is the server write timeout used by SSE deadline renewal.
 	writeTimeout time.Duration
+	jsonPaths    []*jsonPathPlan
 }
 
 // dealPath splits path into per-segment metadata and a normalized route path.
@@ -547,6 +548,9 @@ func (e *engine) compileRouteBinding(
 	}
 	e.resolveRouteParamNames(handler, methodName, path)
 	e.validateRoutePathBinding(handler, segmentMetas, methodName, path)
+	if method.isBodyMethod() {
+		handler.jsonPaths = prepareJSONPathPlans(&handler.plan, segmentMetas)
+	}
 	if err := handler.plan.validateTextBinding(handler.paramNames, method); err != nil {
 		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: %w", methodName, path, err))
 	}

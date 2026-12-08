@@ -166,6 +166,111 @@ const maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
 const pathCapabilityAdvice = "a path segment is a single string, so only scalars, " +
 	"pointers to scalars and byte slices can be bound from it"
 
+type jsonPathOperation struct {
+	field *structField
+	// end skips the complete child subtree in the flattened operation sequence.
+	end int
+	// A negative slot enters a struct; other slots index captured path values.
+	slot int
+}
+
+type jsonPathPlan struct {
+	ops []jsonPathOperation
+	err error
+}
+
+func prepareJSONPathPlans(plan *bindPlan, segments []segmentMeta) []*jsonPathPlan {
+	var slots map[string]int
+	for _, segment := range segments {
+		if segment.isVar {
+			if slots == nil {
+				slots = make(map[string]int)
+			}
+			slots[segment.paramName] = len(slots)
+		}
+	}
+	if len(slots) == 0 {
+		return nil
+	}
+	var plans []*jsonPathPlan
+	for _, index := range plan.businessIndexes {
+		compiled := compileJSONPathPlan(plan.types[index], slots)
+		if compiled != nil {
+			if plans == nil {
+				plans = make([]*jsonPathPlan, len(plan.types))
+			}
+			plans[index] = compiled
+		}
+	}
+	return plans
+}
+
+func compileJSONPathPlan(t reflect.Type, slots map[string]int) *jsonPathPlan {
+	terminal, ok := derefType(t)
+	if len(slots) == 0 || !ok || terminal.Kind() != reflect.Struct || hasCustomJSONDecoder(terminal) {
+		return nil
+	}
+	plan := &jsonPathPlan{}
+	var active formBindState
+	steps := 0
+	plan.err = compileJSONPathFields(terminal, slots, &active, plan, &steps)
+	if plan.err != nil {
+		// Form requests can still work when the JSON path walk exceeds its limit.
+		plan.ops = nil
+		return plan
+	}
+	if len(plan.ops) == 0 {
+		return nil
+	}
+	return plan
+}
+
+func compileJSONPathFields(t reflect.Type, slots map[string]int,
+	active *formBindState, plan *jsonPathPlan, steps *int) error {
+	if err := active.push(t); err != nil {
+		return err
+	}
+	defer active.pop()
+	fields := structFieldsOf(t)
+	for i := range fields {
+		*steps++
+		if *steps > maxFormPointerExpansionSteps {
+			return fmt.Errorf("JSON path traversal exceeds %d steps", maxFormPointerExpansionSteps)
+		}
+		field := &fields[i]
+		if isFileHeaderType(field.typ) {
+			continue
+		}
+		child, ok := derefType(field.typ)
+		if !ok {
+			continue
+		}
+		if child.Kind() == reflect.Struct {
+			// A plan records branch-local back-edges, never type-wide reachability.
+			if active.contains(child) || hasCustomJSONDecoder(child) {
+				continue
+			}
+			start := len(plan.ops)
+			plan.ops = append(plan.ops, jsonPathOperation{field: field, slot: -1})
+			if err := compileJSONPathFields(child, slots, active, plan, steps); err != nil {
+				return err
+			}
+			if len(plan.ops) == start+1 {
+				plan.ops = plan.ops[:start]
+			} else {
+				plan.ops[start].end = len(plan.ops)
+			}
+			continue
+		}
+		if slot, found := slots[field.name]; found {
+			plan.ops = append(plan.ops, jsonPathOperation{
+				field: field, slot: slot, end: len(plan.ops) + 1,
+			})
+		}
+	}
+	return nil
+}
+
 // formPointerExpansion returns a conservative startup node estimate,
 // bounded by the given traversal step budget. The explicit budget lets startup
 // validation enforce node and traversal limits independently. The memo reuses
@@ -619,6 +724,9 @@ func (p *bindPlan) validateTextBinding(names []string, method httpMethod) error 
 	for _, index := range p.businessIndexes {
 		t := p.types[index]
 		if selfDescribing(t) {
+			if err := validateFormBindingDepth(t, &formBindState{}); err != nil {
+				return err
+			}
 			if err := validateStructTextBinding(t, make(map[reflect.Type]bool)); err != nil {
 				return err
 			}
@@ -627,6 +735,30 @@ func (p *bindPlan) validateTextBinding(names []string, method httpMethod) error 
 		if !textValueCapable(t) {
 			return fmt.Errorf("parameter %q of type %s cannot be bound: %s",
 				paramNameAt(names, index), t, textCapabilityAdvice)
+		}
+	}
+	return nil
+}
+
+func validateFormBindingDepth(t reflect.Type, state *formBindState) error {
+	if isFileHeaderType(t) {
+		return nil
+	}
+	terminal, ok := derefType(t)
+	if !ok || terminal.Kind() != reflect.Struct {
+		return nil
+	}
+	// Missing recursive pointers can remain nil, so their depth is input-dependent.
+	if t.Kind() == reflect.Pointer && isRecursiveStruct(terminal) {
+		return nil
+	}
+	if err := state.push(terminal); err != nil {
+		return err
+	}
+	defer state.pop()
+	for _, field := range structFieldsOf(terminal) {
+		if err := validateFormBindingDepth(field.typ, state); err != nil {
+			return err
 		}
 	}
 	return nil
