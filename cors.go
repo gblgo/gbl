@@ -66,7 +66,7 @@ type CorsConfig struct {
 	ExposedHeaders []string
 	// whether cookies/auth may accompany cross-origin calls
 	AllowCredentials bool
-	// how long a client may cache the preflight result
+	// MaxAge sets the preflight cache lifetime; zero omits the header and leaves browser defaults.
 	MaxAge time.Duration
 }
 
@@ -235,22 +235,16 @@ func (e *engine) useCors(cc *CorsConfig) {
 	}
 }
 
-// warnExposedWildcardWithCredentials reports a policy that starts and serves
-// normally but has no effect on credentialed requests. Browsers do not expand a
-// wildcard Access-Control-Expose-Headers value when the request credentials mode
-// is set to the literal value "include", so a client that sends cookies reads
-// only response headers included in the browser's default CORS-safe set.
-// Configuration alone does not reveal whether a client sends credentials, so this
-// warns instead of failing startup.
+// warnExposedWildcardWithCredentials warns that credentialed requests treat "*" as a literal name.
 func warnExposedWildcardWithCredentials(logger Logger, cc *CorsConfig) {
 	if !cc.AllowCredentials {
 		return
 	}
 	if slices.Contains(cc.ExposedHeaders, asterisk) {
 		logger.Warn("gbl: CORS ExposedHeaders contains \"*\" while AllowCredentials is " +
-			"true; browsers do not expand that wildcard for a request that sends " +
-			"credentials, so such a client reads only response headers included in the " +
-			"browser's default CORS-safe set; list the explicit response headers to expose instead")
+			"true; browsers treat that wildcard as a literal header name when the request " +
+			"credentials mode is \"include\"; explicitly listed response headers remain " +
+			"exposed; list each response header to expose instead of relying on \"*\"")
 	}
 }
 
