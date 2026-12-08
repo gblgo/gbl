@@ -187,6 +187,8 @@ func validHTTPToken(value string) bool {
 // routing, too late for preflight, and a per-group policy would break the single
 // outermost policy boundary. Compression, by contrast, is configured once
 // through SetCompress and also applies engine-wide.
+// Write response headers with Header.Set/Add/Del; direct map keys must use
+// http.CanonicalHeaderKey casing for policy enforcement.
 func SetCorsConfig(cc *CorsConfig) {
 	defaultEngine.useCors(cc)
 }

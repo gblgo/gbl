@@ -165,6 +165,7 @@ func (rw *pooledResponseWriter) WriteHeader(code int) {
 // Header exposes the underlying writer's live header map; only final status is
 // staged, not headers or byte counts. net/http snapshots headers when the status
 // is flushed, so they must already be on the underlying writer by then.
+// Use Set/Add/Del; direct map writes must use http.CanonicalHeaderKey casing.
 func (rw *pooledResponseWriter) Header() http.Header {
 	return rw.w.Header()
 }
