@@ -482,8 +482,13 @@ func (e *engine) routeContentType(
 		))
 	}
 	// Interfaces and concrete types implementing error are allowed for plain-text Error message rendering.
-	if t.Out(0).Implements(responseErrorType) {
-		return textPlainCharset
+	for responseType := t.Out(0); ; responseType = responseType.Elem() {
+		if responseType.Implements(responseErrorType) {
+			return textPlainCharset
+		}
+		if responseType.Kind() != reflect.Pointer {
+			break
+		}
 	}
 	// A pointer to a composite may still be nil at runtime, which serializes as an
 	// empty plain-text body; the runtime media type overrides this provisional
@@ -504,13 +509,6 @@ func (e *engine) routeContentType(
 		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
 		return textPlainCharset
 	default:
-		// Inner pointer or element types implementing error remain valid, including named channels and functions.
-		for responseType := t.Out(0); responseType.Kind() == reflect.Pointer; {
-			responseType = responseType.Elem()
-			if responseType.Implements(responseErrorType) {
-				return textPlainCharset
-			}
-		}
 		// Without an error implementation, reject any, other interfaces, channels, functions, and unsafe.Pointer, even via pointers.
 		e.failStartup(fmt.Sprintf("unsupported handler return type for %s %s: %s", methodName, path, t.Out(0)))
 		return empty
@@ -537,6 +535,9 @@ func (e *engine) compileRouteBinding(
 		}
 	}
 	if handler.plan.hasSSE {
+		if handler.plan.writerOK != nil {
+			e.failStartup(fmt.Sprintf("SSEWriter cannot be combined with a response writer: %s", path))
+		}
 		if method != methodGet {
 			e.failStartup(fmt.Sprintf("SSEWriter is only supported on GET routes: %s %s", methodName, path))
 		}
