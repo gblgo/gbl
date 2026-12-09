@@ -10,7 +10,6 @@ import (
 	"go/token"
 	"reflect"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -240,9 +239,7 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	return segmentMetas, slash + strings.Join(parts, slash)
 }
 
-// Name signals from runtime.FuncForPC that classify a handler's identity. Only a
-// declared function and a function literal are supported; every other shape is
-// rejected at startup.
+// Runtime name markers distinguish declared functions and scoped literals from unsupported handlers.
 const (
 	// methodValueSuffix marks a bound method value such as hs.Lookup.
 	methodValueSuffix = "-fm"
@@ -250,35 +247,95 @@ const (
 	reflectFuncPrefix = "reflect."
 	// goPseudoPackage marks compiler-generated wrappers, never a user package.
 	goPseudoPackage = "go:"
-	// literalNameMarker separates an enclosing function from its literal index.
-	literalNameMarker = ".func"
 	// nameSeparator divides the package path from the final identifier.
 	nameSeparator = "."
 )
 
-// isFunctionLiteralName reports whether name identifies a function literal such
-// as main.main.func1, main.wrap.func2 or TestX.func1.1.1, where the runtime
-// appends one decimal index per nesting level.
-func isFunctionLiteralName(name string) bool {
-	index := strings.LastIndex(name, literalNameMarker)
+func functionLiteralOwner(name string) string {
+	index := strings.LastIndexByte(name, '.')
 	if index < 0 {
-		return false
+		return empty
 	}
-	suffix := name[index+len(literalNameMarker):]
+	owner := name[:index]
+	if strings.IndexByte(owner[strings.LastIndexByte(owner, '/')+1:], '.') < 0 {
+		return empty
+	}
+	suffix := strings.TrimPrefix(name[index+1:], "func")
 	if suffix == empty {
+		return empty
+	}
+	for i := range len(suffix) {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return empty
+		}
+	}
+	return owner
+}
+
+func literalInRegistrationScope(fn any) bool {
+	value := reflect.ValueOf(fn)
+	if !value.IsValid() || value.Kind() != reflect.Func || value.IsNil() {
 		return false
 	}
-	for part := range strings.SplitSeq(suffix, nameSeparator) {
-		if part == empty {
-			return false
+	function := runtime.FuncForPC(value.Pointer())
+	if function == nil {
+		return false
+	}
+	owner := functionLiteralOwner(function.Name())
+	if owner == empty {
+		return false
+	}
+	var stack [16]uintptr
+	pcs := stack[:]
+	var count int
+	for {
+		count = runtime.Callers(2, pcs)
+		if count < len(pcs) {
+			break
 		}
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return false
-			}
+		pcs = make([]uintptr, len(pcs)*2)
+	}
+	frames := runtime.CallersFrames(pcs[:count])
+	var buffer [16]runtime.Frame
+	chain := buffer[:0]
+	for {
+		frame, more := frames.Next()
+		if frame.Function == owner {
+			return true
+		}
+		chain = append(chain, frame)
+		if !more {
+			return matchesLiteralOwner(owner, chain)
 		}
 	}
-	return true
+}
+
+func matchesLiteralOwner(owner string, chain []runtime.Frame) bool {
+	for index, frame := range chain {
+		caller := frame.Function
+		if owner == caller {
+			return true
+		}
+		if frame.Func != nil {
+			continue
+		}
+		start := strings.LastIndexByte(caller, '/') + 1
+		separator := strings.IndexByte(caller[start:], '.')
+		if separator < 0 {
+			continue
+		}
+		separator += start
+		if !strings.HasPrefix(owner, caller[:separator+1]) ||
+			!strings.HasSuffix(owner, caller[separator:]) {
+			continue
+		}
+		// A compiler-added prefix must also belong to the active inline call chain.
+		prefix := owner[:len(owner)-len(caller[separator:])]
+		if matchesLiteralOwner(prefix, chain[index+1:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDeclaredFunctionName reports whether name identifies a declared function
@@ -332,16 +389,6 @@ func isGenericInstantiationName(name string) bool {
 	return strings.Contains(name, "[")
 }
 
-// inliningAdvice names the fix available for an inlined handler. A function
-// literal cannot carry a //go:noinline directive, so it only has one option.
-func inliningAdvice(v reflect.Value) string {
-	if fun := runtime.FuncForPC(v.Pointer()); fun != nil && isFunctionLiteralName(fun.Name()) {
-		return "a function literal cannot carry //go:noinline, so move the call site out of " +
-			"its package or declare the handler as a function"
-	}
-	return "add //go:noinline to the handler or move the call site out of its package"
-}
-
 // generateRoute turns every queued registration into live routing: it validates
 // the handler, chooses a response content type from its return kind, builds the
 // bind plan and recovers parameter names (aborting at startup if name-based
@@ -349,19 +396,15 @@ func inliningAdvice(v reflect.Value) string {
 // publishes it in the static map or dynamic tree. It runs once at startup, then
 // releases the registration queue and DWARF cache.
 func (e *engine) generateRoute() {
-	// Collect every handler position so DWARF indexes only these file:line keys.
+	// Only registered symbols and their abstract origins need DWARF metadata.
 	e.dwarfTargets = make(map[string]struct{}, len(e.routeMetaSlice))
 	for _, meta := range e.routeMetaSlice {
 		v := reflect.ValueOf(meta.fn)
 		if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
 			continue
 		}
-		pc := v.Pointer()
-		if fun := runtime.FuncForPC(pc); fun != nil {
-			file, line := fun.FileLine(pc)
-			if file != empty && line > 0 {
-				e.dwarfTargets[file+colon+strconv.Itoa(line)] = struct{}{}
-			}
+		if fun := runtime.FuncForPC(v.Pointer()); fun != nil {
+			e.dwarfTargets[fun.Name()] = struct{}{}
 		}
 	}
 
@@ -397,7 +440,7 @@ func (e *engine) compileRouteHandler(
 	meta *routeMeta, method httpMethod, methodName string, segmentMetas []segmentMeta,
 ) *routeHandler {
 	v := reflect.ValueOf(meta.fn)
-	t := e.validateRouteSignature(v, methodName, meta.path)
+	t := e.validateRouteSignature(v, methodName, meta.path, meta.literalInScope)
 	handler := &routeHandler{
 		contentType:  e.routeContentType(t, methodName, meta.path),
 		v:            v,
@@ -416,7 +459,7 @@ func (e *engine) compileRouteHandler(
 // types but not names, so a bind plan that needs names still recovers them from
 // DWARF in resolveRouteParamNames.
 func (e *engine) validateRouteSignature(
-	v reflect.Value, methodName, path string,
+	v reflect.Value, methodName, path string, literalInScope bool,
 ) reflect.Type {
 	if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
 		e.failStartup(fmt.Errorf("invalid route handler: %s %s, the method is illegal", methodName, path))
@@ -460,7 +503,7 @@ func (e *engine) validateRouteSignature(
 				"register a declared function or a function literal instead",
 			methodName, path, name,
 		))
-	case !isFunctionLiteralName(name) && !isDeclaredFunctionName(name):
+	case functionLiteralOwner(name) == empty && !isDeclaredFunctionName(name):
 		e.failStartup(fmt.Errorf(
 			"gbl: handler for %s %s is not supported: unrecognized handler shape %q; "+
 				"register a declared function or a function literal instead",
@@ -475,6 +518,14 @@ func (e *engine) validateRouteSignature(
 		e.failStartup(fmt.Errorf(
 			"gbl: handler for %s %s is not supported: method expression",
 			methodName, path,
+		))
+	}
+	if functionLiteralOwner(name) != empty && !literalInScope {
+		e.failStartup(fmt.Errorf(
+			"gbl: handler for %s %s is not supported: function literal %q was defined outside "+
+				"the registration call chain; register a declared function or define the literal "+
+				"inside an active registration scope",
+			methodName, path, name,
 		))
 	}
 	return t
@@ -599,8 +650,9 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 	if handler.plan.needsNames {
 		names, resolved, ambiguous, nameSource := e.resolveParamNames(handler.v)
 		if ambiguous != empty {
-			e.failStartup(fmt.Sprintf("gbl: handler for %s %s has ambiguous parameter names at %s; "+
-				"put each handler on its own line or bind through a struct", methodName, path, ambiguous))
+			e.failStartup(fmt.Sprintf("gbl: handler for %s %s has conflicting DWARF parameter "+
+				"metadata for %s; rebuild with matching debug information or bind through a struct",
+				methodName, path, ambiguous))
 		}
 		if resolved && len(names) != t.NumIn() {
 			e.failStartup(fmt.Sprintf("gbl: handler for %s %s has a %s "+
@@ -616,11 +668,10 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 					"`-ldflags \"-w\"` or `\"-s\"`, or bind through a struct / *struct "+
 					"parameter whose field names come from reflection", methodName, path, err))
 			}
-			e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: DWARF carries no "+
-				"declaration entry with parameter names for it, because the handler was inlined "+
-				"inside its own package or its debug information omits parameter names; %s, or "+
-				"bind through a struct / *struct parameter whose field names come from "+
-				"reflection", methodName, path, inliningAdvice(handler.v)))
+			e.failStartup(fmt.Errorf("gbl: handler for %s %s has no usable DWARF input parameter "+
+				"metadata for its function symbol; rebuild with complete debug information or "+
+				"bind through a struct / *struct parameter whose field names come from reflection",
+				methodName, path))
 		}
 	} else {
 		handler.paramNames = normalizeParamNames(nil, t.NumIn())
@@ -699,6 +750,9 @@ func (e *engine) isMethodExpression(v reflect.Value, t reflect.Type) (bool, erro
 		}
 		return false, fmt.Errorf("DWARF has no unique first-parameter type")
 	}
+	if len(entry.names) != t.NumIn() {
+		return false, fmt.Errorf("DWARF omits inputs needed to identify the receiver")
+	}
 	return isMethodExpressionTypeName(fun.Name(), entry.firstType), nil
 }
 
@@ -769,7 +823,7 @@ func (e *engine) resolveParamNames(v reflect.Value) ([]string, bool, string, str
 	return names, resolved, ambiguous, "DWARF"
 }
 
-// lookupParamNamesDWARF reports unresolved names or their ambiguous source position without guessing.
+// lookupParamNamesDWARF reports unresolved names or their conflicting function symbol.
 func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string) {
 	entry, found, key := e.lookupHandlerDWARF(v)
 	if !found {
@@ -784,7 +838,7 @@ func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string)
 	return entry.names, true, empty
 }
 
-// lookupHandlerDWARF shares one lazy, source-position index between name binding and identity checks.
+// lookupHandlerDWARF shares one lazy symbol index between name binding and identity checks.
 func (e *engine) lookupHandlerDWARF(v reflect.Value) (dwarfParamNames, bool, string) {
 	if e.dwarfIndex == nil {
 		index, err := buildDWARFIndexFor(e.dwarfTargets)
@@ -807,8 +861,7 @@ func (e *engine) lookupHandlerDWARF(v reflect.Value) (dwarfParamNames, bool, str
 		return dwarfParamNames{}, false, empty
 	}
 
-	file, line := funPc.FileLine(pc)
-	key := file + colon + strconv.Itoa(line)
+	key := funPc.Name()
 	entry, found := e.dwarfIndex[key]
 	return entry, found, key
 }
