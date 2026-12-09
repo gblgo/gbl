@@ -22,7 +22,7 @@ var responseBufferPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
-// largest serialized response buffer retained by the pool
+// maxPooledResponseCapacity is the largest serialized response buffer retained by the pool.
 const maxPooledResponseCapacity = 1 << 20
 
 // maxResponseDerefDepth bounds cyclic or pathological pointer/interface chains.

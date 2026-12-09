@@ -190,7 +190,7 @@ var segmentPool = sync.Pool{
 	New: func() any { s := make([]string, 0, 8); return &s },
 }
 
-// largest segment slice retained by the pool
+// maxPooledPathSegments is the largest segment slice retained by the pool.
 const maxPooledPathSegments = 64
 
 // maxRoutePathSegments bounds recursive dynamic-route matching.
