@@ -95,6 +95,8 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 			}
 			params[i] = v
 			continue
+		case classBind:
+			// Name-bound parameters continue to the path, form and struct binding below.
 		}
 		if plan.pathBindable[i] {
 			if pathValue, ok := src.pathGet(name); ok {
@@ -123,7 +125,7 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 	return nil
 }
 
-// Missing JSON members never fall back to query or form values.
+// injectedJSONParameters binds JSON parameters; missing members never fall back to query or form values.
 func injectedJSONParameters(c *Context, body []byte, params []reflect.Value) error {
 	rh := c.rh
 	plan := &rh.plan
@@ -156,6 +158,8 @@ func injectedJSONParameters(c *Context, body []byte, params []reflect.Value) err
 			}
 			params[i] = v
 			continue
+		case classBind, classSSE:
+			// The JSON member lookup and decoding below serve every remaining class.
 		}
 		if plan.pathBindable[i] {
 			if pathValue, ok := src.pathGet(name); ok {
@@ -253,7 +257,8 @@ func applyJSONPathOperations(value reflect.Value, ops []jsonPathOperation, start
 	return nil
 }
 
-// Pointer allocation is valid only after a matching descendant path has been confirmed.
+// jsonPathStructValue dereferences value to a struct; pointer allocation is valid
+// only after a matching descendant path has been confirmed.
 func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
 	for depth := 0; value.Kind() == reflect.Pointer; depth++ {
 		if depth >= maxTypePointerDepth {
