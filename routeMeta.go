@@ -9,6 +9,8 @@ package gbl
 type routeMeta struct {
 	// method is the HTTP verb for this registration
 	method httpMethod
+	// literalInScope records whether the literal owner is on the registration call chain.
+	literalInScope bool
 	// path is the route pattern before normalization
 	path string
 	// fn is the user handler
@@ -19,9 +21,7 @@ type routeMeta struct {
 	group *routeGroup
 }
 
-// register queues a route on the engine with no group middleware. Nothing is
-// validated here: generateRoute does the whole check once the process is ready
-// to serve.
+// register queues a route without group middleware and records its current literal scope.
 func (e *engine) register(method httpMethod, path string, fn any) {
 	e.registerWith(method, path, fn, nil)
 }
@@ -35,10 +35,11 @@ func (e *engine) register(method httpMethod, path string, fn any) {
 func (e *engine) registerWith(method httpMethod, path string, fn any, group *routeGroup) {
 	e.routeMetaSlice = append(e.routeMetaSlice,
 		&routeMeta{
-			method: method,
-			path:   path,
-			fn:     fn,
-			group:  group,
+			method:         method,
+			literalInScope: literalInRegistrationScope(fn),
+			path:           path,
+			fn:             fn,
+			group:          group,
 		},
 	)
 }
@@ -50,7 +51,7 @@ func (e *engine) registerVerb(method httpMethod, op, path string, fn any) {
 	e.register(method, path, fn)
 }
 
-// Get registers a handler for GET requests at path.
+// Get registers a GET handler; all verbs accept declared functions and active-scope literals.
 func Get(path string, fn any) { defaultEngine.registerVerb(methodGet, "Get", path, fn) }
 
 // Head registers a HEAD handler; GET is tried only after all static and dynamic HEAD routes miss.

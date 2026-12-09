@@ -335,7 +335,7 @@ func releaseCorsResponseWriter(w *corsResponseWriter) {
 	corsResponseWriterPool.Put(w)
 }
 
-// clearCorsPolicyHeaders removes every application-supplied CORS policy field.
+// clearCorsPolicyHeaders only removes canonical keys, matching the public Header contract.
 func clearCorsPolicyHeaders(header http.Header) {
 	for _, field := range [...]string{
 		accessControlAllowOrigin,
@@ -404,6 +404,11 @@ func (w *corsResponseWriter) Write(data []byte) (int, error) {
 func (w *corsResponseWriter) WriteString(data string) (int, error) {
 	w.ensurePolicy()
 	return io.WriteString(w.ResponseWriter, data)
+}
+
+// ReadFrom keeps policy enforcement at Write so an empty or failing source cannot commit it early.
+func (w *corsResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	return copyResponse(struct{ io.Writer }{w}, src)
 }
 
 // supportsFlush delegates streaming capability discovery to the wrapped writer.

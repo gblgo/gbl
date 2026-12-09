@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -204,6 +205,25 @@ func (rw *pooledResponseWriter) WriteString(data string) (int, error) {
 	return n, err
 }
 
+// responseCopyBufferPool holds the fixed scratch buffers used by copyResponse.
+var responseCopyBufferPool = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+
+// copyResponse drains src into dst through a pooled buffer, preferring a
+// destination ReaderFrom when one is available.
+func copyResponse(dst io.Writer, src io.Reader) (int64, error) {
+	if rf, ok := dst.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	buf := responseCopyBufferPool.Get().(*[32 * 1024]byte)
+	defer responseCopyBufferPool.Put(buf)
+	return io.CopyBuffer(dst, src, buf[:])
+}
+
+// ReadFrom keeps writes observable: an opaque ReaderFrom cannot report byte counts after a source panic.
+func (rw *pooledResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	return copyResponse(struct{ io.Writer }{rw}, src)
+}
+
 // writeResponseBody records sink failures because a committed response cannot be replaced.
 func writeResponseBody(logger Logger, rw responseWriter, body []byte) {
 	n, err := rw.Write(body)
@@ -237,15 +257,28 @@ func bodyAllowedForStatus(code int) bool {
 		code != http.StatusResetContent && code != http.StatusNotModified
 }
 
-// clearBodyMetadata removes length, range and digest fields tied to replaced
-// response bytes. Encoding and Etag policy remain with the caller.
+// clearBodyMetadata removes length, range and digest headers and TrailerPrefix values.
 func clearBodyMetadata(header http.Header) {
 	header.Del("Content-Length")
 	header.Del("Content-Range")
-	header.Del("Content-MD5")
+	header.Del("Content-Md5")
 	header.Del("Digest")
 	header.Del("Content-Digest")
 	header.Del("Repr-Digest")
+
+	// Header.Set preserves suffix casing after the colon in TrailerPrefix.
+	for key := range header {
+		name, trailer := strings.CutPrefix(key, http.TrailerPrefix)
+		if !trailer {
+			continue
+		}
+		switch {
+		case strings.EqualFold(name, "Content-Length"), strings.EqualFold(name, "Content-Range"),
+			strings.EqualFold(name, "Content-MD5"), strings.EqualFold(name, "Digest"),
+			strings.EqualFold(name, "Content-Digest"), strings.EqualFold(name, "Repr-Digest"):
+			delete(header, key)
+		}
+	}
 }
 
 // resetRepresentationHeaders removes metadata tied to a replaced response body.
@@ -446,6 +479,11 @@ func (w *responseWriterView) Unwrap() http.ResponseWriter { return w.ResponseWri
 // WriteString forwards a string without first converting it to a byte slice.
 func (w *responseWriterView) WriteString(data string) (int, error) {
 	return io.WriteString(w.ResponseWriter, data)
+}
+
+// ReadFrom drains src into the wrapped writer, keeping its ReaderFrom fast path.
+func (w *responseWriterView) ReadFrom(src io.Reader) (int64, error) {
+	return copyResponse(w.ResponseWriter, src)
 }
 
 // flushResponseWriterView adds streaming flush support to the base view.

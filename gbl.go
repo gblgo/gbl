@@ -60,13 +60,13 @@ type engine struct {
 	cfg *Config
 	// nil disables the CORS layer
 	cors *CorsConfig
-	// dwarfIndex caches parameter names and scoped first-input type identities by source position.
+	// dwarfIndex is a symbol index of input parameter names and scoped first-input type identities.
 	dwarfIndex map[string]dwarfParamNames
 	// dwarfIndexErr records why the last DWARF index build failed, so route
 	// generation can report the real cause instead of the generic stripped-DWARF
 	// guidance. It is written and read only during serial route generation.
 	dwarfIndexErr error
-	// handler positions collected before generation so DWARF indexes only relevant entries
+	// handler symbols collected before generation so DWARF indexes only relevant entries.
 	dwarfTargets map[string]struct{}
 	// server and startupListener are published by Run before startup logging;
 	// startupListener keeps the bound listener visible to the Shutdown method

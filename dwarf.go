@@ -15,21 +15,20 @@ import (
 	"os"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 )
 
-// dwarfParamNames retains usable input names and scoped first-type identity for one source position.
+// dwarfParamNames retains input names and scoped first-type identity for one function symbol.
 type dwarfParamNames struct {
 	// names holds input parameter slots in declaration order.
 	names []string
 	// firstType retains the compiler's scoped type identity; reflection drops local ·N suffixes.
 	firstType string
-	// ambiguous marks duplicate source positions with conflicting parameter names.
+	// ambiguous marks duplicate symbols with conflicting input parameter names.
 	ambiguous bool
 }
 
-// buildDWARFIndexFor reads handler metadata from executable DWARF, never source files; nil targets request all positions.
+// buildDWARFIndexFor reads handler metadata from executable DWARF; nil targets request all symbols.
 func buildDWARFIndexFor(targets map[string]struct{}) (map[string]dwarfParamNames, error) {
 	var exe string
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
@@ -49,32 +48,33 @@ func buildDWARFIndexFor(targets map[string]struct{}) (map[string]dwarfParamNames
 	return buildDWARFIndexFromData(data, targets)
 }
 
-// dwarfSubprogramInfo retains declaration context and input metadata until forward origins can be resolved.
+// dwarfSubprogramInfo retains symbol and input metadata until forward origins can be resolved.
 type dwarfSubprogramInfo struct {
 	// entry identifies the subprogram and its declaration attributes.
 	entry *dwarf.Entry
-	// files is the compilation-unit file table used by declaration attributes.
-	files []*dwarf.LineFile
 	// names stores direct input parameter slots in declaration order.
 	names []string
 	// firstType points to the first input type, including unnamed input slots.
 	firstType dwarf.Offset
+	// invalidInputs rejects unresolved formal-parameter origins.
+	invalidInputs bool
 }
 
-// dwarfSubprogramOrigin returns the abstract-origin offset from supported DWARF
-// attribute representations.
+// dwarfSubprogramOrigin returns a valid abstract-origin offset.
 func dwarfSubprogramOrigin(entry *dwarf.Entry) (dwarf.Offset, bool) {
 	for _, field := range entry.Field {
 		if field.Attr == dwarf.AttrAbstractOrigin {
 			switch value := field.Val.(type) {
 			case dwarf.Offset:
-				return value, true
+				return value, value != 0
 			case int64:
-				if value >= 0 {
+				if value > 0 && int64(dwarf.Offset(value)) == value {
 					return dwarf.Offset(value), true
 				}
 			case uint64:
-				return dwarf.Offset(value), true
+				if value > 0 && uint64(dwarf.Offset(value)) == value {
+					return dwarf.Offset(value), true
+				}
 			}
 			return 0, false
 		}
@@ -82,70 +82,44 @@ func dwarfSubprogramOrigin(entry *dwarf.Entry) (dwarf.Offset, bool) {
 	return 0, false
 }
 
-// dwarfSubprogramDeclKey resolves a declaration file and line through the unit file table.
-func dwarfSubprogramDeclKey(entry *dwarf.Entry, files []*dwarf.LineFile) (string, bool) {
-	var declFile, declLine int64
-	hasDeclFile := false
-	for _, field := range entry.Field {
-		switch field.Attr {
-		case dwarf.AttrDeclFile:
-			if v, ok := field.Val.(int64); ok {
-				declFile = v
-				hasDeclFile = true
-			}
-		case dwarf.AttrDeclLine:
-			if v, ok := field.Val.(int64); ok {
-				declLine = v
-			}
+// dwarfSubprogramDeclaration resolves the shared origin for symbol and input metadata.
+func dwarfSubprogramDeclaration(info *dwarfSubprogramInfo,
+	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) *dwarfSubprogramInfo {
+	for range 16 {
+		if info == nil || info.entry == nil || info.entry.Tag != dwarf.TagSubprogram {
+			return nil
 		}
+		if info.entry.AttrField(dwarf.AttrAbstractOrigin) == nil {
+			return info
+		}
+		origin, ok := dwarfSubprogramOrigin(info.entry)
+		if !ok {
+			return nil
+		}
+		info = byOffset[origin]
 	}
-	if !hasDeclFile || declFile < 0 || declFile >= int64(len(files)) ||
-		files[declFile] == nil || declLine <= 0 {
-		return empty, false
-	}
-	return files[declFile].Name + colon + strconv.FormatInt(declLine, 10), true
+	return nil
 }
 
-// dwarfSubprogramKey follows a bounded origin chain until it finds a declaration position.
+// dwarfSubprogramKey reads the full function symbol from the resolved declaration.
 func dwarfSubprogramKey(info *dwarfSubprogramInfo,
 	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) (string, bool) {
-	for range 16 {
-		if key, ok := dwarfSubprogramDeclKey(info.entry, info.files); ok {
-			return key, true
-		}
-		origin, ok := dwarfSubprogramOrigin(info.entry)
-		if !ok {
-			return empty, false
-		}
-		info = byOffset[origin]
-		if info == nil {
-			return empty, false
-		}
+	info = dwarfSubprogramDeclaration(info, byOffset)
+	if info == nil {
+		return empty, false
 	}
-	return empty, false
+	name, _ := info.entry.Val(dwarf.AttrName).(string)
+	return name, name != empty
 }
 
-// dwarfSubprogramInputs follows abstract origins so names and type identity come from the same declaration.
-// It reports false when the chain cannot be resolved within the same bound dwarfSubprogramKey uses.
-//
-// Following the origin unconditionally stays consistent with dwarfSubprogramKey, which prefers
-// the entry's own declaration position: a subprogram that carries an abstract origin has no
-// declaration position of its own in Go's DWARF output, so both walks settle on the same entry.
-// A toolchain that emitted both attributes would key the subprogram from one declaration and
-// take its names from another; that shape does not occur today.
+// dwarfSubprogramInputs reads input metadata from the same declaration as the symbol key.
 func dwarfSubprogramInputs(info *dwarfSubprogramInfo,
 	byOffset map[dwarf.Offset]*dwarfSubprogramInfo) ([]string, dwarf.Offset, bool) {
-	for range 16 {
-		origin, ok := dwarfSubprogramOrigin(info.entry)
-		if !ok {
-			return info.names, info.firstType, true
-		}
-		info = byOffset[origin]
-		if info == nil {
-			return nil, 0, false
-		}
+	info = dwarfSubprogramDeclaration(info, byOffset)
+	if info == nil || info.invalidInputs {
+		return nil, 0, false
 	}
-	return nil, 0, false
+	return info.names, info.firstType, true
 }
 
 // buildDWARFIndexFromData parses an already loaded DWARF data set. Keeping the
@@ -167,15 +141,9 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 	if targets == nil {
 		infos, err = collectDWARFSubprogramInfos(data, nil)
 	} else {
-		targetFiles := make(map[string]struct{})
-		for key := range targets {
-			if separator := strings.LastIndexByte(key, ':'); separator >= 0 {
-				targetFiles[key[:separator]] = struct{}{}
-			}
-		}
 		var needed map[dwarf.Offset]struct{}
 		var origins map[dwarf.Offset]dwarf.Offset
-		needed, origins, err = scanDWARFTargetOrigins(data, targetFiles)
+		needed, origins, err = scanDWARFTargetOrigins(data, targets)
 		if err != nil {
 			return nil, err
 		}
@@ -217,10 +185,6 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 		}
 		names, firstTypeOffset, resolved := dwarfSubprogramInputs(info, byOffset)
 		if !resolved {
-			// An unresolvable origin chain could take names from a different
-			// declaration than the key. Skip the subprogram like an unresolvable
-			// key. This keeps an empty name list from poisoning a shared source
-			// position.
 			continue
 		}
 		var firstType string
@@ -237,7 +201,10 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 			firstType, _ = entry.Val(dwarf.AttrName).(string)
 		}
 		if existing, exists := index[key]; exists {
-			if !existing.ambiguous && !slices.Equal(existing.names, names) {
+			if existing.ambiguous {
+				continue
+			}
+			if !slices.Equal(existing.names, names) {
 				index[key] = dwarfParamNames{ambiguous: true}
 			} else if existing.firstType != firstType {
 				// Type ambiguity must not invalidate otherwise identical parameter names.
@@ -252,19 +219,15 @@ func buildDWARFIndexFromData(data *dwarf.Data,
 	return index, nil
 }
 
-// scanDWARFTargetOrigins collects subprograms from units containing target files and records cross-unit origins.
+// scanDWARFTargetOrigins selects target symbols and records cross-unit origins.
 func scanDWARFTargetOrigins(
-	data *dwarf.Data, targetFiles map[string]struct{},
+	data *dwarf.Data, targets map[string]struct{},
 ) (map[dwarf.Offset]struct{}, map[dwarf.Offset]dwarf.Offset, error) {
 	needed := make(map[dwarf.Offset]struct{})
 	origins := make(map[dwarf.Offset]dwarf.Offset)
 	reader := data.Reader()
-	var files []*dwarf.LineFile
-	targetUnit := false
 
 	for {
-		// Reader.Next reports a clean end of data as (nil, nil) and a truncated
-		// stream as a non-nil error, so only the latter aborts the scan.
 		entry, err := reader.Next()
 		if err != nil {
 			return nil, nil, err
@@ -272,53 +235,88 @@ func scanDWARFTargetOrigins(
 		if entry == nil {
 			break
 		}
-		if entry.Tag == 0 {
+		if entry.Tag != dwarf.TagSubprogram {
 			continue
 		}
-		switch entry.Tag {
-		case dwarf.TagCompileUnit:
-			files = nil
-			if lr, lErr := data.LineReader(entry); lErr == nil && lr != nil {
-				files = lr.Files()
-			}
-			targetUnit = false
-			for _, file := range files {
-				if file == nil {
-					continue
-				}
-				if _, ok := targetFiles[file.Name]; ok {
-					targetUnit = true
-					break
-				}
-			}
-		case dwarf.TagSubprogram:
-			if targetUnit {
-				needed[entry.Offset] = struct{}{}
-			}
-			if origin, ok := dwarfSubprogramOrigin(entry); ok && origin != 0 {
-				origins[entry.Offset] = origin
-			}
+		name, _ := entry.Val(dwarf.AttrName).(string)
+		if _, ok := targets[name]; ok {
+			needed[entry.Offset] = struct{}{}
+		}
+		if origin, ok := dwarfSubprogramOrigin(entry); ok {
+			origins[entry.Offset] = origin
 		}
 	}
 	return needed, origins, nil
 }
 
-// collectDWARFSubprogramInfos retains input names and the first type only for needed offsets.
-// A nil needed set collects the complete index.
+// dwarfParameterInfo holds inherited formal-parameter attributes.
+type dwarfParameterInfo struct {
+	name       string
+	typeOffset dwarf.Offset
+	output     bool
+}
+
+// readDWARFParameterInfo inherits missing attributes without accepting unresolved origins.
+func readDWARFParameterInfo(entry *dwarf.Entry, reader *dwarf.Reader) (dwarfParameterInfo, bool, error) {
+	var info dwarfParameterInfo
+	var hasName, hasType, hasOutput bool
+	for range 16 {
+		if entry == nil || entry.Tag != dwarf.TagFormalParameter {
+			return info, false, nil
+		}
+		for _, field := range entry.Field {
+			switch field.Attr {
+			case dwarf.AttrName:
+				if !hasName {
+					info.name, hasName = field.Val.(string)
+					if !hasName {
+						return info, false, nil
+					}
+				}
+			case dwarf.AttrType:
+				if !hasType {
+					info.typeOffset, hasType = field.Val.(dwarf.Offset)
+					if !hasType {
+						return info, false, nil
+					}
+				}
+			case dwarf.AttrVarParam:
+				if !hasOutput {
+					info.output, hasOutput = field.Val.(bool)
+					if !hasOutput {
+						return info, false, nil
+					}
+				}
+			}
+		}
+		if entry.AttrField(dwarf.AttrAbstractOrigin) == nil {
+			return info, true, nil
+		}
+		origin, ok := dwarfSubprogramOrigin(entry)
+		if !ok {
+			return info, false, nil
+		}
+		reader.Seek(origin)
+		var err error
+		entry, err = reader.Next()
+		if err != nil {
+			return info, false, err
+		}
+	}
+	return info, false, nil
+}
+
+// collectDWARFSubprogramInfos retains needed input metadata; nil collects all symbols.
 func collectDWARFSubprogramInfos(
 	data *dwarf.Data, needed map[dwarf.Offset]struct{},
 ) ([]*dwarfSubprogramInfo, error) {
 	reader := data.Reader()
-	var unit *dwarf.Entry
-	var files []*dwarf.LineFile
-	filesLoaded := false
+	parameterReader := data.Reader()
 	var infos []*dwarfSubprogramInfo
 	var current *dwarfSubprogramInfo
 	var depth, subprogramDepth int
 
 	for {
-		// Reader.Next reports a clean end of data as (nil, nil); a non-nil error
-		// means the stream is truncated, and the partial index must be dropped.
 		entry, err := reader.Next()
 		if err != nil {
 			return nil, err
@@ -328,14 +326,14 @@ func collectDWARFSubprogramInfos(
 		}
 		if entry.Tag == 0 {
 			depth--
+			if depth <= subprogramDepth {
+				current = nil
+			}
 			continue
 		}
 		switch entry.Tag {
 		case dwarf.TagCompileUnit:
 			current = nil
-			unit = entry
-			files = nil
-			filesLoaded = false
 		case dwarf.TagSubprogram:
 			current = nil
 			keep := needed == nil
@@ -343,40 +341,25 @@ func collectDWARFSubprogramInfos(
 				_, keep = needed[entry.Offset]
 			}
 			if keep {
-				// The file table is decoded only for units that own a retained
-				// subprogram: declaration attributes are the only consumer, so units
-				// this pass keeps nothing from never pay for their line program.
-				if !filesLoaded && unit != nil {
-					if lr, lErr := data.LineReader(unit); lErr == nil && lr != nil {
-						files = lr.Files()
-					}
-					filesLoaded = true
-				}
-				current = &dwarfSubprogramInfo{entry: entry, files: files}
+				current = &dwarfSubprogramInfo{entry: entry}
 				infos = append(infos, current)
 			}
 			subprogramDepth = depth
 		case dwarf.TagFormalParameter:
-			if current != nil && depth == subprogramDepth+1 {
-				var name string
-				output := false
-				for _, field := range entry.Field {
-					switch field.Attr {
-					case dwarf.AttrName:
-						if v, ok := field.Val.(string); ok {
-							name = v
-						}
-					case dwarf.AttrVarParam:
-						if v, ok := field.Val.(bool); ok {
-							output = v
-						}
-					}
+			if current != nil && depth == subprogramDepth+1 &&
+				current.entry.AttrField(dwarf.AttrAbstractOrigin) == nil {
+				parameter, resolved, err := readDWARFParameterInfo(entry, parameterReader)
+				if err != nil {
+					return nil, err
 				}
-				if !output && !strings.HasPrefix(name, "~r") {
+				if !resolved {
+					current.invalidInputs = true
+				} else if !parameter.output && !strings.HasPrefix(parameter.name, "~r") {
 					if len(current.names) == 0 {
-						current.firstType, _ = entry.Val(dwarf.AttrType).(dwarf.Offset)
+						current.firstType = parameter.typeOffset
 					}
-					if name == empty || name == "_" || strings.HasPrefix(name, "~p") {
+					name := parameter.name
+					if name == "_" || strings.HasPrefix(name, "~p") {
 						name = empty
 					}
 					current.names = append(current.names, name)

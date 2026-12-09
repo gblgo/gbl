@@ -5,6 +5,7 @@
 package gbl
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -411,6 +412,36 @@ func pathValueCapable(t reflect.Type) bool {
 	}
 }
 
+func validateJSONPointerTypes(t reflect.Type, visited map[reflect.Type]bool) error {
+	pending := []reflect.Type{t}
+	for len(pending) > 0 {
+		current := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		terminal, ok := derefType(current)
+		if !ok {
+			return fmt.Errorf("%w: %s", errRecursivePointerType, current)
+		}
+		// Custom decoders own their storage; only automatically decoded fields need traversal.
+		if visited[terminal] || hasCustomJSONDecoder(terminal) ||
+			terminal.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) ||
+			reflect.PointerTo(terminal).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+			continue
+		}
+		visited[terminal] = true
+		switch terminal.Kind() {
+		case reflect.Struct:
+			for _, field := range jsonStructFieldsOf(terminal) {
+				pending = append(pending, field.typ)
+			}
+		case reflect.Array, reflect.Slice, reflect.Map:
+			pending = append(pending, terminal.Elem())
+		default:
+			// Leaf kinds hold no nested JSON types to traverse.
+		}
+	}
+	return nil
+}
+
 // jsonTypeNeedsExactFilter reports whether a JSON target contains a struct whose
 // exact member names must be enforced. The result is computed once per bind plan.
 func jsonTypeNeedsExactFilter(t reflect.Type) bool {
@@ -489,6 +520,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		structFields: make([][]structField, n),
 	}
 	visited := make(map[reflect.Type]bool)
+	jsonVisited := make(map[reflect.Type]bool)
 	expansionMemo := make(map[reflect.Type]int)
 	totalFormExpansion := 0
 	for i := range n {
@@ -525,6 +557,9 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			if err := prewarmNestedStructs(t, visited); err != nil {
 				return plan, err
 			}
+			if err := validateJSONPointerTypes(t, jsonVisited); err != nil {
+				return plan, err
+			}
 			if terminal.Kind() == reflect.Struct {
 				plan.structFields[i] = structFieldsOf(terminal)
 			}
@@ -550,7 +585,8 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			plan.writerNeeds[i] = requiredWriterCapabilities(t)
 		case classSSE:
 			plan.hasSSE = true
-		default:
+		case classContext:
+			// Injected directly, so the plan records nothing for it.
 		}
 	}
 	if len(plan.businessIndexes) > 1 {
