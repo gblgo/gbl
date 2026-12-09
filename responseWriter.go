@@ -374,6 +374,20 @@ func (rw *pooledResponseWriter) FlushError() error {
 	return http.NewResponseController(rw.w).Flush()
 }
 
+// unwrapResponseWriter returns the next writer in the Unwrap chain, or nil once
+// the chain ends. Capability probes step through it to reach a sink that the
+// public wrappers do not forward.
+func unwrapResponseWriter(w http.ResponseWriter) http.ResponseWriter {
+	unwrapper, ok := w.(interface {
+		// Unwrap exposes the next writer in the capability chain.
+		Unwrap() http.ResponseWriter
+	})
+	if !ok {
+		return nil
+	}
+	return unwrapper.Unwrap()
+}
+
 // supportsFlush reports whether the Unwrap chain exposes FlushError or Flusher.
 func supportsFlush(w http.ResponseWriter) bool {
 	for w != nil {
@@ -392,14 +406,7 @@ func supportsFlush(w http.ResponseWriter) bool {
 		if _, ok := w.(http.Flusher); ok {
 			return true
 		}
-		unwrapper, ok := w.(interface {
-			// Unwrap exposes the next writer in the capability chain.
-			Unwrap() http.ResponseWriter
-		})
-		if !ok {
-			return false
-		}
-		w = unwrapper.Unwrap()
+		w = unwrapResponseWriter(w)
 	}
 	return false
 }
@@ -437,14 +444,7 @@ func (rw *pooledResponseWriter) Push(target string, opts *http.PushOptions) erro
 		if pusher, ok := current.(http.Pusher); ok {
 			return pusher.Push(target, opts)
 		}
-		unwrapper, ok := current.(interface {
-			// Unwrap exposes the next writer in the capability chain.
-			Unwrap() http.ResponseWriter
-		})
-		if !ok {
-			break
-		}
-		current = unwrapper.Unwrap()
+		current = unwrapResponseWriter(current)
 	}
 	return http.ErrNotSupported
 }
@@ -607,14 +607,7 @@ func supportsHijack(w http.ResponseWriter) bool {
 		if _, ok := w.(http.Hijacker); ok {
 			return true
 		}
-		unwrapper, ok := w.(interface {
-			// Unwrap exposes the next writer in the capability chain.
-			Unwrap() http.ResponseWriter
-		})
-		if !ok {
-			return false
-		}
-		w = unwrapper.Unwrap()
+		w = unwrapResponseWriter(w)
 	}
 	return false
 }
@@ -625,14 +618,7 @@ func supportsPush(w http.ResponseWriter) bool {
 		if _, ok := w.(http.Pusher); ok {
 			return true
 		}
-		unwrapper, ok := w.(interface {
-			// Unwrap exposes the next writer in the capability chain.
-			Unwrap() http.ResponseWriter
-		})
-		if !ok {
-			return false
-		}
-		w = unwrapper.Unwrap()
+		w = unwrapResponseWriter(w)
 	}
 	return false
 }
