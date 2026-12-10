@@ -7,6 +7,7 @@
 <p align="center">
     <img alt="GitHub Repo stars" src="https://img.shields.io/github/stars/gblgo/gbl.svg">
     <img alt="GitHub forks" src="https://img.shields.io/github/forks/gblgo/gbl.svg">
+    <img alt="GitHub watchers" src="https://img.shields.io/github/watchers/gblgo/gbl.svg">
 </p>
 
 <p align="center">
