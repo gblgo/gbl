@@ -29,8 +29,10 @@ func decodeJSON(t reflect.Type, data []byte) (reflect.Value, error) {
 	return result.Elem(), nil
 }
 
-// unmarshalJSONExact decodes data into dst, rewriting case-mismatched members
-// first and decoding a standard-library-hidden field through the identity decoder.
+// unmarshalJSONExact decodes data into dst using the framework's exact-field
+// rules. It filters or rewrites keys before standard decoding when possible;
+// fields hidden by encoding/json's embedding/conflict rules use the identity
+// decoder. A custom json.Unmarshaler remains responsible for its own semantics.
 func unmarshalJSONExact(data []byte, dst reflect.Value) error {
 	filtered, direct := filterJSONExactForType(dst.Type(), data)
 	if !direct {

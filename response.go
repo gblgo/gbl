@@ -29,7 +29,9 @@ const maxPooledResponseCapacity = 1 << 20
 const maxResponseDerefDepth = 64
 
 // releaseResponseBuffer resets and pools a buffer unless its capacity is too
-// large to retain safely.
+// large to retain safely. Reset hides prior response bytes from later users of
+// the buffer but does not erase the backing array; this avoids a full-buffer
+// clearing pass on every response.
 func releaseResponseBuffer(buf *bytes.Buffer) {
 	if buf.Cap() > maxPooledResponseCapacity {
 		return

@@ -278,10 +278,12 @@ func (b *multipartReplayBody) Read(p []byte) (int, error) {
 // Close releases no resources because the replay body owns only a byte slice.
 func (*multipartReplayBody) Close() error { return nil }
 
-// parseMultipartBody buffers the bounded body and restores the original reader
-// reference at its consumed position. Bodies at or below the per-file cap cannot
-// contain an oversized file and skip the pre-scan; larger bodies are validated
-// before the standard parser can spill file content to disk.
+// parseMultipartBody reads the bounded body into a temporary buffer, parses a
+// replay of that buffer, then restores r.Body to the original reader. The
+// original reader is left at EOF after a successful parse; callers should use
+// MultipartForm and PostForm for parsed values rather than expect Body to replay
+// the request. Bodies no larger than the per-file cap skip the size pre-scan;
+// larger bodies are checked before ReadForm can spill file content to disk.
 func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64) error {
 	restoreBody := r.Body
 	body := restoreBody
