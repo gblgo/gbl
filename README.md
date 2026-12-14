@@ -11,12 +11,6 @@
 </p>
 
 <p align="center">
-  <a href="https://gblgo.pages.dev"><b>Official Docs</b></a> ·
-  <a href="README.md">English</a> ·
-  <a href="README_zh-CN.md">简体中文</a>
-</p>
-
-<p align="center">
   <b>gbl</b> is a <b>zero-dependency</b> Go web framework built entirely on the
   standard library. Its core idea is simple: <b>write a handler with any supported
   signature, and gbl binds its parameters and serializes its return value.</b>
