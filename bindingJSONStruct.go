@@ -94,9 +94,12 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 	return plan
 }
 
-// decodeJSONExactStruct applies exact member names to whole-body and selected-member
-// targets, including containers, via flat, filtered-standard or identity decoding.
-// Types with their own JSON decoder keep ownership of their representation.
+// decodeJSONExactStruct applies the framework's exact-field binding rules to
+// whole-body and selected-member targets, including containers. It uses the flat
+// scalar decoder when possible, filters keys before standard decoding when that
+// preserves field selection, and uses the identity decoder when key rewriting
+// cannot expose the selected field. A type implementing json.Unmarshaler owns its
+// representation and is decoded by that method without framework field filtering.
 func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
 	if t == nil {
 		return reflect.Value{}, errors.New("nil JSON target type")

@@ -322,10 +322,11 @@ func (c *Context) queryValues() url.Values {
 	return c.query
 }
 
-// FormValue returns the first value for name from Request.Form, which the
-// framework fills with both query and body values on a body-parsing route. It
-// never parses the body itself: until that fill, and on every other route, it
-// reads the URL query instead.
+// FormValue returns the first value for name from Request.Form when the request
+// pipeline has populated it; otherwise it returns the first URL query value.
+// The pipeline populates Request.Form only when the route's binding plan parses
+// form or multipart input. Calling FormValue does not trigger body parsing, so a
+// route without such a binding plan reads only the URL query here.
 func (c *Context) FormValue(name string) string {
 	if c.request.Form != nil {
 		return c.request.Form.Get(name)

@@ -209,7 +209,9 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 	}
 }
 
-// filterJSONExactForType validates data and removes case-mismatched struct members when needed.
+// filterJSONExactForType validates data and applies exact-field filtering for
+// struct targets. It leaves types with a custom JSON decoder untouched because
+// that decoder owns key matching and unknown-field behavior.
 func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 	terminal, ok := derefType(t)
 	if ok && !hasCustomJSONDecoder(terminal) {
