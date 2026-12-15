@@ -41,7 +41,7 @@ type engine struct {
 	loggerCustom atomic.Bool
 	// configSet records whether SetConfig claimed its single configuration slot.
 	configSet atomic.Bool
-	// corsSet records whether SetCORS claimed its single configuration slot.
+	// corsSet records whether SetCorsConfig claimed its single configuration slot.
 	corsSet atomic.Bool
 	// compressSet records whether SetCompress claimed its single policy slot.
 	compressSet atomic.Bool
