@@ -52,6 +52,9 @@ type Context struct {
 	ret reflect.Value
 	// per-request by-name binding sources; primed in injectedParameters
 	src nameSources
+	// jsonReader bounds automatic JSON reads without wrapping Request.Body.
+	// It is never exposed to handlers and is detached on recycle.
+	jsonReader io.LimitedReader
 
 	// writer is the framework pooled response sink. It stays unexported:
 	// handlers own the response by declaring an http.ResponseWriter parameter,
@@ -85,7 +88,7 @@ type Context struct {
 	keys map[string]any
 	// pooled buffer for handler result serialization, released after Write
 	responseBuf *bytes.Buffer
-	// form owns request-scoped Form/PostForm maps until the request fully unwinds.
+	// form owns request-scoped binding values until the request fully unwinds.
 	form *pooledForm
 	// sse is non-nil while an SSE handler is binding or running.
 	sse *sseWriter
@@ -336,22 +339,26 @@ func (c *Context) queryValues() url.Values {
 	return c.query
 }
 
-// FormValue returns the first value for name from Request.Form when the request
-// pipeline has populated it; otherwise it returns the first URL query value.
-// The pipeline populates Request.Form only when the route's binding plan parses
-// form or multipart input. Calling FormValue does not trigger body parsing, so a
-// route without such a binding plan reads only the URL query here.
+// FormValue returns the first parsed body value, falling back to the query.
+// It does not trigger body parsing. Before binding, only the query is available.
 func (c *Context) FormValue(name string) string {
+	if c.form != nil && c.form.bodyOnly {
+		return c.form.values.Get(name)
+	}
 	if c.request.Form != nil {
 		return c.request.Form.Get(name)
 	}
 	return c.Query(name)
 }
 
-// PostFormValue returns the first value for name from Request.PostForm, which
-// holds only body values. It returns an empty string when the framework did not
-// parse the request body.
-func (c *Context) PostFormValue(name string) string { return c.request.PostForm.Get(name) }
+// PostFormValue returns the first parsed body value, or an empty string
+// when the framework did not parse the form or the field is absent.
+func (c *Context) PostFormValue(name string) string {
+	if c.form != nil && c.form.bodyOnly {
+		return c.form.values.Get(name)
+	}
+	return c.request.PostForm.Get(name)
+}
 
 // ContentType returns the request Content-Type header.
 func (c *Context) ContentType() string { return c.Header(contentType) }

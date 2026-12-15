@@ -263,6 +263,12 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 			dst.SetZero()
 			return nil
 		}
+		// A single copy owns the string headers beyond the form's pool lifetime.
+		// Named element types still need field-by-field conversion.
+		if t.Kind() == reflect.Slice && t.Elem() == reflect.TypeFor[string]() {
+			dst.Set(reflect.ValueOf(slices.Clone(values)))
+			return nil
+		}
 		if t.Kind() == reflect.Array {
 			if len(values) != t.Len() {
 				return fmt.Errorf("array requires %d values, got %d", t.Len(), len(values))

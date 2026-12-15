@@ -615,6 +615,7 @@ func (p *bindPlan) validateTextBinding(names []string, method httpMethod) error 
 	return nil
 }
 
+// validateFormBindingDepth checks the active struct branch against the runtime nesting limit.
 func validateFormBindingDepth(t reflect.Type, state *formBindState) error {
 	if isFileHeaderType(t) {
 		return nil
