@@ -303,8 +303,8 @@ func (s *sseWriter) start() error {
 	return nil
 }
 
-// startHeartbeat launches the idle heartbeat and returns a function that stops
-// it and waits for any in-progress write to finish.
+// startHeartbeat sends periodic comments even when events are flowing.
+// The returned function stops the ticker and waits for any write in progress.
 func (s *sseWriter) startHeartbeat() func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})

@@ -40,7 +40,9 @@ var routeEndpoint HandlerFunc = func(c *Context) { c.invokeHandler() }
 // middleware use to hand data to later links and to the handler.
 //
 // A Context is pooled. It must not be retained past the request that produced
-// it, exactly like the response writer it holds.
+// it, exactly like the response writer it holds. Use it from the request
+// goroutine only. SSEWriter.Send may run concurrently; Size and IsWritten
+// synchronize with stream writes, including automatic heartbeats.
 type Context struct {
 	// this route merged chain, including the terminal endpoint
 	handlers []HandlerFunc
@@ -191,7 +193,9 @@ func (c *Context) recycle() {
 	contextPool.Put(c)
 }
 
-// Next runs the remaining chain before returning; otherwise it runs after the middleware returns.
+// Next runs the remaining chain before returning. Omitting Next lets the chain
+// continue after the middleware returns. Abort unwinds the chain, skipping
+// ordinary code after Next but running deferred functions.
 func (c *Context) Next() {
 	c.index++
 	for c.index < len(c.handlers) {
@@ -216,7 +220,13 @@ func (c *Context) terminateResponse(status int) {
 
 // IsWritten reports whether Write has been called, including a zero-length write,
 // letting post-handler middleware decide whether to override the default rendering.
-func (c *Context) IsWritten() bool { return c.writer.written() }
+func (c *Context) IsWritten() bool {
+	if c.sse != nil {
+		c.sse.mu.Lock()
+		defer c.sse.mu.Unlock()
+	}
+	return c.writer.written()
+}
 
 // StatusCode reports the status that will be, or was, sent for this response:
 // the recorded one once anything has set it, otherwise net/http 200 default.
@@ -229,6 +239,10 @@ func (c *Context) StatusCode() int { return c.writer.status() }
 // staged result is pending, its length. HEAD can report a non-zero logical size
 // even though net/http suppresses the body on the wire.
 func (c *Context) Size() int {
+	if c.sse != nil {
+		c.sse.mu.Lock()
+		defer c.sse.mu.Unlock()
+	}
 	if n := c.writer.size(); n > 0 {
 		return n
 	}
