@@ -69,6 +69,15 @@ var bodyBufferPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
+// reserveBodyBuffer leaves room for ReadFrom's final EOF probe. Cap the
+// reservation even when the declared length is bogus or the pool will drop
+// the buffer. The actual stream is limited separately.
+func reserveBodyBuffer(buf *bytes.Buffer, length int64) {
+	if length > 0 && length > int64(buf.Cap()-bytes.MinRead) {
+		buf.Grow(int(min(length, int64(maxPooledBodyCapacity-bytes.MinRead))) + bytes.MinRead)
+	}
+}
+
 // recordedBodyPool reuses recorders and bounded prefix storage for requests
 // whose Body was read before terminal parameter parsing.
 var recordedBodyPool = sync.Pool{

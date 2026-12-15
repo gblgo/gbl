@@ -46,11 +46,9 @@ var jsonFieldsPool = sync.Pool{
 	},
 }
 
-// acquireJSONFields clears a pooled field map before decoding.
+// acquireJSONFields borrows a map cleared by releaseJSONFields.
 func acquireJSONFields(keyCount int) *pooledJSONFields {
 	fields := jsonFieldsPool.Get().(*pooledJSONFields)
-	clear(fields.values)
-	fields.duplicates = nil
 	fields.large = keyCount > maxPooledJSONFieldKeys
 	return fields
 }
@@ -61,9 +59,7 @@ func releaseJSONFields(fields *pooledJSONFields) {
 		return
 	}
 	clear(fields.values)
-	if fields.duplicates != nil {
-		fields.duplicates = nil
-	}
+	fields.duplicates = nil
 	if !fields.large {
 		jsonFieldsPool.Put(fields)
 	}

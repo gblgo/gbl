@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -59,13 +60,11 @@ func validMultipartBoundaryToken(boundary string) bool {
 
 // parseRequestParameters collects handler-bindable inputs for the request:
 // selected form values, uploaded files, the JSON body buffer and whether a JSON
-// body with actual content is present. Route handlers parse only planned form
-// keys into an independent pooledForm, while Request.Form/PostForm
-// retain the complete native view for application code. The JSON body buffer is
-// pooled; the caller must release it once binding is done.
-// The returned flag already folds
-// in the non-empty check, so a whitespace-only JSON body fails here and a body
-// that passes is never scanned again downstream.
+// body with actual content is present. Small URL-encoded bodies without a query
+// use a single request-scoped view for binding and Context accessors. Other
+// forms retain native views separately from the selected binding keys.
+// The caller releases the pooled JSON buffer after binding. Whitespace-only
+// bodies fail here; the binder checks the syntax of nonempty JSON.
 func parseRequestParameters(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -147,28 +146,10 @@ func parseRequestParameters(
 	case jsonMedia:
 		var err error
 		if r.Body != nil {
-			buf := bodyBufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
-			if n := r.ContentLength; n > 0 {
-				// Reserving the declared length removes the repeated regrowth of
-				// ReadFrom, but never beyond the largest capacity the pool retains:
-				// a larger reservation is dropped after the request, so a declared
-				// length alone would force a fresh multi-megabyte allocation for a
-				// body that never arrives. A real body of that size still grows.
-				buf.Grow(int(min(n, int64(maxPooledBodyCapacity))))
+			bodyBuf, err = readJSONBuffer(r.Body, r.ContentLength, math.MaxInt64)
+			if err != nil {
+				return nil, nil, nil, false, err
 			}
-			if _, err = buf.ReadFrom(r.Body); err != nil {
-				releaseBodyBuffer(buf)
-			} else {
-				bodyBuf = buf
-			}
-		}
-		if err != nil {
-			return nil, nil, nil, false, classifyBodyReadError(err)
-		}
-		if bodyBuf != nil && !hasNonWhitespace(bodyBuf.Bytes()) {
-			releaseBodyBuffer(bodyBuf)
-			return nil, nil, nil, false, &requestClientError{err: errors.New("JSON body is empty")}
 		}
 
 	case mediaType == multipartFormData:
@@ -210,14 +191,17 @@ func parseRequestParameters(
 		files = r.MultipartForm.File
 
 	case mediaType == xWwwFormUrlencoded || mediaType == empty:
-		// The complete body is decoded for the native Request views, while the
-		// pooled binding form selects only planned keys from the same immutable
-		// body string. This avoids a second query parse and keeps the mutable read
-		// buffer available for pooling.
 		form = acquirePooledForm(keyCount)
 		if err := form.readURLEncodedBody(r); err != nil {
 			releasePooledForm(form)
 			return nil, nil, nil, false, classifyBodyReadError(err)
+		}
+		if r.URL.RawQuery == empty && form.bodyBuffer.Len() <= maxNativeStackBody {
+			if err := form.parseBodyOnly(); err != nil {
+				releasePooledForm(form)
+				return nil, nil, nil, false, &requestClientError{err: err}
+			}
+			return form, nil, nil, false, nil
 		}
 		postForm, nativeCount, parseErr := form.parseNativeAndSelected(keySet, selective)
 		if parseErr != nil {
@@ -257,76 +241,70 @@ func parseRequestParameters(
 	return form, files, bodyBuf, jsonMedia && bodyBuf != nil, nil
 }
 
-// multipartReplayBody replays buffered multipart data without copying it.
-type multipartReplayBody struct {
-	// data contains the complete buffered request body.
-	data []byte
-	// offset is the index of the next unread byte in data.
-	offset int
-}
-
-// Read copies unread buffered data into p and returns io.EOF at the end.
-func (b *multipartReplayBody) Read(p []byte) (int, error) {
-	if b.offset >= len(b.data) {
-		return 0, io.EOF
+// readBoundedJSON is exclusive to routes whose parser owns the whole stream.
+// Probe one byte past the limit even if Content-Length is absent or understated.
+// Raw access and middleware replay keep the normal MaxBytesReader semantics.
+func (c *Context) readBoundedJSON() (*bytes.Buffer, error) {
+	r := c.request
+	limit := requestBodyLimit()
+	if r.ContentLength > limit {
+		return nil, errRequestBodyTooLarge
 	}
-	n := copy(p, b.data[b.offset:])
-	b.offset += n
-	return n, nil
+	if r.Body == nil {
+		return nil, nil
+	}
+	c.jsonReader = io.LimitedReader{R: r.Body, N: min(limit, int64(math.MaxInt64-1)) + 1}
+	return readJSONBuffer(&c.jsonReader, r.ContentLength, limit)
 }
 
-// Close releases no resources because the replay body owns only a byte slice.
-func (*multipartReplayBody) Close() error { return nil }
+// readJSONBuffer consumes a bounded reader and returns a pooled nonblank body.
+// Reserve at most the pool ceiling, regardless of the client-provided length.
+// A MaxBytesReader reports overflow itself. A limited reader includes a probe
+// byte, so its count takes precedence even on a simultaneous read error.
+func readJSONBuffer(reader io.Reader, length, limit int64) (*bytes.Buffer, error) {
+	buf := bodyBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	reserveBodyBuffer(buf, length)
+	n, err := buf.ReadFrom(reader)
+	switch {
+	case n > limit:
+		err = errRequestBodyTooLarge
+	case err != nil:
+		err = classifyBodyReadError(err)
+	case skipJSONSpace(buf.Bytes(), 0) == buf.Len():
+		err = &requestClientError{err: errors.New("JSON body is empty")}
+	default:
+		return buf, nil
+	}
+	releaseBodyBuffer(buf)
+	return nil, err
+}
 
-// parseMultipartBody reads the bounded body into a temporary buffer, parses a
-// replay of that buffer, then restores r.Body to the original reader. The
-// original reader is left at EOF after a successful parse; callers should use
-// MultipartForm and PostForm for parsed values rather than expect Body to replay
-// the request. Bodies no larger than the per-file cap skip the size pre-scan;
-// larger bodies are checked before ReadForm can spill file content to disk.
+// parseMultipartBody consumes the capped stream once, leaving it at EOF on
+// success. Only bodies larger than the per-file limit need a pre-scan before
+// ReadForm can spill to disk. The total body limit also bounds the buffer.
 func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64) error {
-	restoreBody := r.Body
-	body := restoreBody
+	body := r.Body
 	if body == nil {
 		body = http.NoBody
 	}
-	defer func() { r.Body = restoreBody }()
-
 	buf := bodyBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	if n := r.ContentLength; n > 0 {
-		// Reserving the declared length removes the repeated regrowth of the two
-		// reads below, but never beyond the largest capacity the pool retains: a
-		// larger reservation is dropped after the request, so a declared length
-		// alone would force a fresh multi-megabyte allocation for a body that never
-		// arrives. A real body of that size still grows.
-		buf.Grow(int(min(n, int64(maxPooledBodyCapacity))))
-	}
 	defer releaseBodyBuffer(buf)
-
-	probeLimit := maxUpload
-	if probeLimit < 1<<63-1 {
-		probeLimit++
+	reserveBodyBuffer(buf, r.ContentLength)
+	n, err := buf.ReadFrom(body)
+	if err != nil {
+		return classifyBodyReadError(err)
 	}
-	_, readErr := io.CopyN(buf, body, probeLimit)
-	if readErr == nil {
-		if _, readErr = buf.ReadFrom(body); readErr != nil {
-			return classifyBodyReadError(readErr)
-		}
-		if boundary != empty {
-			if err := validateMultipartFileSizes(buf.Bytes(), boundary, maxUpload); err != nil {
-				if errors.Is(err, errRequestBodyTooLarge) {
-					return err
-				}
-				return classifyMultipartParseError(err)
+	if n > maxUpload && boundary != empty {
+		if err := validateMultipartFileSizes(buf.Bytes(), boundary, maxUpload); err != nil {
+			if errors.Is(err, errRequestBodyTooLarge) {
+				return err
 			}
+			return classifyMultipartParseError(err)
 		}
-	} else if readErr != io.EOF {
-		return classifyBodyReadError(readErr)
 	}
-	data := buf.Bytes()
-	r.Body = &multipartReplayBody{data: data}
-	parsed, err := multipart.NewReader(r.Body, boundary).ReadForm(memory)
+	parsed, err := multipart.NewReader(bytes.NewReader(buf.Bytes()), boundary).ReadForm(memory)
 	if err != nil {
 		cleanupMultipart(r)
 		return classifyMultipartParseError(err)

@@ -16,6 +16,7 @@ import (
 
 // This file holds binding plans, type classification, and request-key preparation.
 
+// Binding metadata is shared by concurrent requests after route generation.
 type (
 	// filesMap maps a multipart form field name to the headers of the files
 	// uploaded under that name. It stays unexported on purpose: the binder
@@ -29,7 +30,7 @@ type (
 	paramClass uint8
 
 	// requestKeySet is the immutable lookup form of handler bind names. It is
-	// built during route generation so request parsing never scans a key slice.
+	// built at startup so the parser can skip decoding unselected values.
 	requestKeySet map[string]struct{}
 
 	// structField is one settable (exported) field of a struct parameter,
@@ -59,9 +60,8 @@ type (
 		// pathBindable is parallel to types and records whether a whole path value
 		// can bind the parameter. Structs bind their fields instead of their outer name.
 		pathBindable []bool
-		// jsonExact records whether JSON decoding must enforce exact struct member
-		// names, including inside top-level containers.
-		jsonExact []bool
+		// jsonPlans caches the exact-name policy and optional record decoder for body routes.
+		jsonPlans []jsonArgumentPlan
 		// structFields is parallel to types and caches top-level struct fields
 		structFields [][]structField
 		// businessIndexes identifies parameters bound from request data
@@ -78,10 +78,10 @@ type (
 		validatableTargets []validatableTarget
 		// queryKeys is the set of exact query names consumed by this handler.
 		queryKeys requestKeySet
+		// queryFields binds small flat request structs without temporary maps.
+		queryFields []queryField
 		// jsonKeys lists the top-level members needed by multi-parameter JSON handlers.
 		jsonKeys []string
-		// jsonKeySet tracks accepted member names and their count.
-		jsonKeySet requestKeySet
 		// jsonKeyTable is the immutable map lookup built from jsonKeys for
 		// large parameter lists; small lists retain the linear scan.
 		jsonKeyTable map[string]int
@@ -92,7 +92,7 @@ type (
 		// needsNames is true when at least one business or file parameter must be
 		// matched against the request by its handler parameter name. A lone struct
 		// or pointer-to-struct is self-describing: its fields come from reflection,
-		// so DWARF parameter-name recovery is unnecessary; handler identity may still need DWARF.
+		// so name recovery is unnecessary. Handler identity may still need DWARF.
 		needsNames bool
 	}
 )
@@ -159,116 +159,6 @@ const maxFormPointerExpansion = 4096
 // maxFormPointerExpansionSteps bounds startup graph traversal independently of
 // node count so cyclic or highly branching graphs cannot consume unbounded work.
 const maxFormPointerExpansionSteps = maxFormPointerExpansion * 8
-
-// pathCapabilityAdvice explains in a startup error why a route path parameter
-// cannot fill the type it collides with.
-const pathCapabilityAdvice = "a path segment is a single string, so only scalars, " +
-	"pointers to scalars and byte slices can be bound from it"
-
-type jsonPathOperation struct {
-	field *structField
-	// end skips the complete child subtree in the flattened operation sequence.
-	end int
-	// A negative slot enters a struct; other slots index captured path values.
-	slot int
-}
-
-type jsonPathPlan struct {
-	ops []jsonPathOperation
-	err error
-}
-
-func prepareJSONPathPlans(plan *bindPlan, segments []segmentMeta) []*jsonPathPlan {
-	var slots map[string]int
-	for _, segment := range segments {
-		if segment.isVar {
-			if slots == nil {
-				slots = make(map[string]int)
-			}
-			slots[segment.paramName] = len(slots)
-		}
-	}
-	if len(slots) == 0 {
-		return nil
-	}
-	var plans []*jsonPathPlan
-	for _, index := range plan.businessIndexes {
-		compiled := compileJSONPathPlan(plan.types[index], slots)
-		if compiled != nil {
-			if plans == nil {
-				plans = make([]*jsonPathPlan, len(plan.types))
-			}
-			plans[index] = compiled
-		}
-	}
-	return plans
-}
-
-func compileJSONPathPlan(t reflect.Type, slots map[string]int) *jsonPathPlan {
-	terminal, ok := derefType(t)
-	if len(slots) == 0 || !ok || terminal.Kind() != reflect.Struct || hasCustomJSONDecoder(terminal) {
-		return nil
-	}
-	plan := &jsonPathPlan{}
-	var active formBindState
-	steps := 0
-	plan.err = compileJSONPathFields(terminal, slots, &active, plan, &steps)
-	if plan.err != nil {
-		// Form requests can still work when the JSON path walk exceeds its limit.
-		plan.ops = nil
-		return plan
-	}
-	if len(plan.ops) == 0 {
-		return nil
-	}
-	return plan
-}
-
-func compileJSONPathFields(t reflect.Type, slots map[string]int,
-	active *formBindState, plan *jsonPathPlan, steps *int) error {
-	if err := active.push(t); err != nil {
-		return err
-	}
-	defer active.pop()
-	fields := structFieldsOf(t)
-	for i := range fields {
-		*steps++
-		if *steps > maxFormPointerExpansionSteps {
-			return fmt.Errorf("JSON path traversal exceeds %d steps", maxFormPointerExpansionSteps)
-		}
-		field := &fields[i]
-		if isFileHeaderType(field.typ) {
-			continue
-		}
-		child, ok := derefType(field.typ)
-		if !ok {
-			continue
-		}
-		if child.Kind() == reflect.Struct {
-			// A plan records branch-local back-edges, never type-wide reachability.
-			if active.contains(child) || hasCustomJSONDecoder(child) {
-				continue
-			}
-			start := len(plan.ops)
-			plan.ops = append(plan.ops, jsonPathOperation{field: field, slot: -1})
-			if err := compileJSONPathFields(child, slots, active, plan, steps); err != nil {
-				return err
-			}
-			if len(plan.ops) == start+1 {
-				plan.ops = plan.ops[:start]
-			} else {
-				plan.ops[start].end = len(plan.ops)
-			}
-			continue
-		}
-		if slot, found := slots[field.name]; found {
-			plan.ops = append(plan.ops, jsonPathOperation{
-				field: field, slot: slot, end: len(plan.ops) + 1,
-			})
-		}
-	}
-	return nil
-}
 
 // formPointerExpansion returns a conservative startup node estimate,
 // bounded by the given traversal step budget. The explicit budget lets startup
@@ -412,6 +302,7 @@ func pathValueCapable(t reflect.Type) bool {
 	}
 }
 
+// validateJSONPointerTypes rejects recursive pointer chains in automatically decoded values.
 func validateJSONPointerTypes(t reflect.Type, visited map[reflect.Type]bool) error {
 	pending := []reflect.Type{t}
 	for len(pending) > 0 {
@@ -516,7 +407,6 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		types:        make([]reflect.Type, n),
 		classes:      make([]paramClass, n),
 		pathBindable: make([]bool, n),
-		jsonExact:    make([]bool, n),
 		structFields: make([][]structField, n),
 	}
 	visited := make(map[reflect.Type]bool)
@@ -542,7 +432,6 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			}
 			plan.businessIndexes = append(plan.businessIndexes, i)
 			plan.pathBindable[i] = !selfDescribing(t)
-			plan.jsonExact[i] = jsonTypeNeedsExactFilter(t)
 			plan.needsParse = true
 			expansion, err := formPointerExpansion(t, maxFormPointerExpansionSteps, expansionMemo)
 			if err != nil {
@@ -597,7 +486,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 
 // missingParamName reports the first parameter that needs a request-data name
 // but has none. Injected collaborators and a lone self-describing struct do not
-// require DWARF names.
+// require parameter names from DWARF or source.
 func (p *bindPlan) missingParamName(names []string) (int, bool) {
 	multiple := len(p.businessIndexes) > 1
 	for i, class := range p.classes {
@@ -626,7 +515,6 @@ func (p *bindPlan) prepareKeys(names []string) {
 		p.queryKeys = make(requestKeySet)
 	}
 	clear(p.queryKeys)
-	clear(p.jsonKeySet)
 	p.jsonKeys = nil
 	p.jsonKeyTable = nil
 
@@ -639,13 +527,9 @@ func (p *bindPlan) prepareKeys(names []string) {
 			p.queryKeys[name] = struct{}{}
 		}
 		if len(p.businessIndexes) > 1 {
-			if _, exists := p.jsonKeySet[name]; !exists {
-				p.jsonKeys = append(p.jsonKeys, name)
-				if p.jsonKeySet == nil {
-					p.jsonKeySet = make(requestKeySet)
-				}
-				p.jsonKeySet[name] = struct{}{}
-			}
+			// Named Go parameters are unique; missing and blank names were
+			// rejected before this plan was built.
+			p.jsonKeys = append(p.jsonKeys, name)
 		}
 	}
 	p.jsonKeyTable = buildJSONKeyTable(p.jsonKeys)
@@ -674,56 +558,6 @@ func appendStructQueryKeys(keys requestKeySet, t reflect.Type, visited map[refle
 			keys[field.name] = struct{}{}
 		}
 	}
-}
-
-// validatePathBinding reports the first bind name whose route path parameter
-// cannot produce its type. It mirrors the binder exactly: a path value reaches a
-// top-level parameter only when pathBindable holds, and a struct field only when
-// the field is a path leaf and is not one of the multipart file-header shapes.
-func (p *bindPlan) validatePathBinding(names []string, pathNames map[string]struct{}) error {
-	for _, index := range p.businessIndexes {
-		name := paramNameAt(names, index)
-		if p.pathBindable[index] {
-			if _, hit := pathNames[name]; hit && !pathValueCapable(p.types[index]) {
-				return fmt.Errorf("path parameter %q cannot bind %s: %s", name, p.types[index],
-					pathCapabilityAdvice)
-			}
-			continue
-		}
-		if err := validateStructPathBinding(p.types[index], pathNames, make(map[reflect.Type]bool)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// validateStructPathBinding applies the path-capability rule to every leaf field
-// a struct parameter binds, at the same nesting depths the binder reaches. Custom
-// JSON decoders still require this check because form and path binding enter their
-// fields even though JSON path overrides skip the subtree.
-func validateStructPathBinding(t reflect.Type, pathNames map[string]struct{},
-	visited map[reflect.Type]bool) error {
-	t, ok := derefType(t)
-	if !ok || t.Kind() != reflect.Struct || visited[t] {
-		return nil
-	}
-	visited[t] = true
-	for _, field := range structFieldsOf(t) {
-		if terminal, ok := derefType(field.typ); ok && terminal.Kind() == reflect.Struct {
-			if err := validateStructPathBinding(terminal, pathNames, visited); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, hit := pathNames[field.name]; !hit || isFileHeaderType(field.typ) {
-			continue
-		}
-		if !pathValueCapable(field.typ) {
-			return fmt.Errorf("path parameter %q cannot bind field %s: %s",
-				field.name, field.typ, pathCapabilityAdvice)
-		}
-	}
-	return nil
 }
 
 // textCapabilityAdvice explains in a startup error why a route without a body
@@ -774,6 +608,7 @@ func (p *bindPlan) validateTextBinding(names []string, method httpMethod) error 
 	return nil
 }
 
+// validateFormBindingDepth checks the active struct branch against the runtime nesting limit.
 func validateFormBindingDepth(t reflect.Type, state *formBindState) error {
 	if isFileHeaderType(t) {
 		return nil

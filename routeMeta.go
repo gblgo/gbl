@@ -52,6 +52,7 @@ func (e *engine) registerVerb(method httpMethod, op, path string, fn any) {
 }
 
 // Get registers a GET handler; all verbs accept declared functions and active-scope literals.
+// All route patterns must contain at least one nonempty segment; "/" is rejected.
 func Get(path string, fn any) { defaultEngine.registerVerb(methodGet, "Get", path, fn) }
 
 // Head registers a HEAD handler; GET is tried only after all static and dynamic HEAD routes miss.

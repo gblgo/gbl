@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -40,7 +39,9 @@ var routeEndpoint HandlerFunc = func(c *Context) { c.invokeHandler() }
 // middleware use to hand data to later links and to the handler.
 //
 // A Context is pooled. It must not be retained past the request that produced
-// it, exactly like the response writer it holds.
+// it, exactly like the response writer it holds. Use it from the request
+// goroutine only. SSEWriter.Send may run concurrently; Size and IsWritten
+// synchronize with stream writes, including automatic heartbeats.
 type Context struct {
 	// this route merged chain, including the terminal endpoint
 	handlers []HandlerFunc
@@ -50,6 +51,11 @@ type Context struct {
 	ret reflect.Value
 	// per-request by-name binding sources; primed in injectedParameters
 	src nameSources
+	// singleParam avoids a separate pool checkout for one-argument handlers.
+	singleParam [1]reflect.Value
+	// jsonReader bounds automatic JSON reads without wrapping Request.Body.
+	// It is never exposed to handlers and is detached on recycle.
+	jsonReader io.LimitedReader
 
 	// writer is the framework pooled response sink. It stays unexported:
 	// handlers own the response by declaring an http.ResponseWriter parameter,
@@ -83,7 +89,7 @@ type Context struct {
 	keys map[string]any
 	// pooled buffer for handler result serialization, released after Write
 	responseBuf *bytes.Buffer
-	// form owns request-scoped Form/PostForm maps until the request fully unwinds.
+	// form owns request-scoped binding values until the request fully unwinds.
 	form *pooledForm
 	// sse is non-nil while an SSE handler is binding or running.
 	sse *sseWriter
@@ -191,7 +197,9 @@ func (c *Context) recycle() {
 	contextPool.Put(c)
 }
 
-// Next runs the remaining chain before returning; otherwise it runs after the middleware returns.
+// Next runs the remaining chain before returning. Omitting Next lets the chain
+// continue after the middleware returns. Abort unwinds the chain, skipping
+// ordinary code after Next but running deferred functions.
 func (c *Context) Next() {
 	c.index++
 	for c.index < len(c.handlers) {
@@ -216,7 +224,13 @@ func (c *Context) terminateResponse(status int) {
 
 // IsWritten reports whether Write has been called, including a zero-length write,
 // letting post-handler middleware decide whether to override the default rendering.
-func (c *Context) IsWritten() bool { return c.writer.written() }
+func (c *Context) IsWritten() bool {
+	if c.sse != nil {
+		c.sse.mu.Lock()
+		defer c.sse.mu.Unlock()
+	}
+	return c.writer.written()
+}
 
 // StatusCode reports the status that will be, or was, sent for this response:
 // the recorded one once anything has set it, otherwise net/http 200 default.
@@ -229,6 +243,10 @@ func (c *Context) StatusCode() int { return c.writer.status() }
 // staged result is pending, its length. HEAD can report a non-zero logical size
 // even though net/http suppresses the body on the wire.
 func (c *Context) Size() int {
+	if c.sse != nil {
+		c.sse.mu.Lock()
+		defer c.sse.mu.Unlock()
+	}
 	if n := c.writer.size(); n > 0 {
 		return n
 	}
@@ -257,7 +275,7 @@ func (c *Context) PathParam(name string) string {
 		}
 		c.params = pathParamsPool.Get().(map[string]string)
 		for i, param := range c.pathValues.params {
-			c.params[param.name] = c.pathValues.values[i]
+			c.params[param] = c.pathValues.values[i]
 		}
 	}
 	value, _ := lookupString(c.params, name)
@@ -322,22 +340,26 @@ func (c *Context) queryValues() url.Values {
 	return c.query
 }
 
-// FormValue returns the first value for name from Request.Form when the request
-// pipeline has populated it; otherwise it returns the first URL query value.
-// The pipeline populates Request.Form only when the route's binding plan parses
-// form or multipart input. Calling FormValue does not trigger body parsing, so a
-// route without such a binding plan reads only the URL query here.
+// FormValue returns the first parsed body value, falling back to the query.
+// It does not trigger body parsing. Before binding, only the query is available.
 func (c *Context) FormValue(name string) string {
+	if c.form != nil && c.form.bodyOnly {
+		return c.form.values.Get(name)
+	}
 	if c.request.Form != nil {
 		return c.request.Form.Get(name)
 	}
 	return c.Query(name)
 }
 
-// PostFormValue returns the first value for name from Request.PostForm, which
-// holds only body values. It returns an empty string when the framework did not
-// parse the request body.
-func (c *Context) PostFormValue(name string) string { return c.request.PostForm.Get(name) }
+// PostFormValue returns the first parsed body value, or an empty string
+// when the framework did not parse the form or the field is absent.
+func (c *Context) PostFormValue(name string) string {
+	if c.form != nil && c.form.bodyOnly {
+		return c.form.values.Get(name)
+	}
+	return c.request.PostForm.Get(name)
+}
 
 // ContentType returns the request Content-Type header.
 func (c *Context) ContentType() string { return c.Header(contentType) }
@@ -522,171 +544,4 @@ func (e *engine) use(middleware ...HandlerFunc) {
 	if !ok {
 		e.failStartup("gbl: Use middleware must not be nil")
 	}
-}
-
-// invokeHandler is the terminal chain link: it parses the request (when the
-// route binds anything), builds the reflection argument list, calls the handler and
-// stages the serialized result on the Context. The caller writes it after the
-// chain unwinds, so a post-handler middleware can inspect Result and override.
-func (c *Context) invokeHandler() {
-	rh := c.rh
-	var stopHeartbeat func()
-
-	if rh.plan.hasSSE {
-		c.skipWriteback = true
-		sw := newSSEWriter(c.writer, c.request, rh.writeTimeout, c.logger, rh.streamCtx)
-		c.sse = sw
-		defer func() {
-			if stopHeartbeat != nil {
-				sw.cancel(nil)
-				stopHeartbeat()
-			}
-			sw.complete()
-		}()
-	}
-
-	var (
-		form    *pooledForm
-		files   filesMap
-		bodyBuf *bytes.Buffer
-		isJSON  bool
-		err     error
-	)
-	if rh.plan.needsParse {
-		c.bodyParsed = true
-		form, files, bodyBuf, isJSON, err = parseRequestParameters(
-			c.writer, c.request, c.method, rh.plan.queryKeys,
-		)
-		c.form = form
-		if err != nil {
-			if isRequestBodyTooLarge(err) {
-				closeBodyLimitConnection(c.request, c.writer)
-			}
-			writeRequestError(err, c.logger)
-			return
-		}
-	}
-
-	// The pooled body buffer is needed only while binding; every binder copies the
-	// values it decodes out of it, so releasing it before the handler runs is safe.
-	// A custom UnmarshalJSON or encoding.TextUnmarshaler receives a slice that
-	// aliases the buffer, so it must copy what it retains.
-	var body []byte
-	if bodyBuf != nil {
-		body = bodyBuf.Bytes()
-		defer func() {
-			if bodyBuf != nil {
-				releaseBodyBuffer(bodyBuf)
-			}
-		}()
-	}
-
-	var in []reflect.Value
-	if rh.t.NumIn() > 0 {
-		var paramsBuf *[]reflect.Value
-		paramsBuf, in = acquireParams(rh.t.NumIn())
-		// Released on every exit path — error aborts included, and a panicking
-		// handler, which the manual releases after Call could not cover.
-		defer releaseParams(paramsBuf, in)
-		if err = injectedParameters(c, form.urlValues(), files, body, isJSON, in); err != nil {
-			// Binding errors are assembled from reflection internals (parameter
-			// names, Go type strings, numeric parsing detail), so only a generic 400 is
-			// returned and the detail stays in the server log.
-			c.logger.Error("request binding failed", "error", err)
-			abort(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
-			return
-		}
-		// Business values that opt into Validatable are checked before the
-		// handler runs. The message is authored by the application developer, so
-		// it is echoed as the 400 body: whoever wrote it owns what it discloses.
-		if vErr := validateBusiness(in, rh.plan.validatableTargets); vErr != nil {
-			c.logger.Error("request validation failed", "error", vErr)
-			abort(http.StatusBadRequest, vErr.Error())
-			return
-		}
-	}
-
-	if bodyBuf != nil {
-		releaseBodyBuffer(bodyBuf)
-		bodyBuf = nil
-	}
-
-	if rh.plan.hasSSE {
-		if c.method == methodHead {
-			c.sse.setHeaders()
-			c.writer.WriteHeader(http.StatusOK)
-			c.writer.writeHeader()
-			c.handled = true
-			return
-		}
-		stopHeartbeat, err = c.startSSE()
-		if err != nil {
-			c.logger.Error("SSE startup failed", "error", err)
-			if c.writer.flushed() {
-				return
-			}
-			abort(http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError))
-		}
-		if stopHeartbeat == nil {
-			return
-		}
-	}
-
-	out := rh.v.Call(in)
-	if len(out) > 0 {
-		c.stageHandlerResult(out[0])
-	} else {
-		c.handled = true
-	}
-}
-
-// abortResponseSerialization logs the conversion error and emits the fixed 500 response.
-func abortResponseSerialization(logger Logger, err error) {
-	logger.Error("response serialization failed", "error", err)
-	abort(http.StatusInternalServerError, responseSerializationFailed)
-}
-
-// stageHandlerResult retains the raw return and serializes it only for pending writeback.
-func (c *Context) stageHandlerResult(result reflect.Value) {
-	// Retain the raw return; Result boxes it only if a middleware asks.
-	c.ret = result
-	// A body write owns the response, so return-value serializers and their side effects are skipped;
-	// a header-only Flush still permits return-value writeback.
-	if c.writer.hijacked() || c.writer.written() || !bodyAllowedForStatus(c.writer.status()) {
-		c.writer.writeHeader()
-		c.handled = true
-		return
-	}
-	buf := responseBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	c.responseBuf = buf
-	mediaType, convertErr := convertToBuffer(buf, result)
-	if convertErr != nil {
-		releaseResponseBuffer(buf)
-		c.responseBuf = nil
-		// Serialization failures are server side: only the fixed text leaks.
-		abortResponseSerialization(c.logger, convertErr)
-		return
-	}
-	// The startup type is provisional; an explicit handler or middleware value wins.
-	currentContentType := c.writer.Header().Get(contentType)
-	if !c.writer.flushed() && !c.writer.hijacked() &&
-		(currentContentType == empty || currentContentType == c.rh.contentType) {
-		c.writer.Header().Set(contentType, mediaType)
-	}
-	c.bytes = buf.Bytes()
-	c.handled = true
-}
-
-// startSSE commits the stream and starts its heartbeat after binding succeeds.
-// A stream canceled before its first write is a normal exit; the caller skips the
-// business handler and deferred completion still runs.
-func (c *Context) startSSE() (func(), error) {
-	if err := c.sse.start(); err != nil {
-		if cause := context.Cause(c.sse.ctx); cause != nil && errors.Is(err, cause) {
-			return nil, nil
-		}
-		return nil, c.sse.fail(err)
-	}
-	return c.sse.startHeartbeat(), nil
 }

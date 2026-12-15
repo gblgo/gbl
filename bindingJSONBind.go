@@ -57,15 +57,19 @@ type jsonIdentityDecoder struct {
 	fieldPath  string
 }
 
+// jsonIdentityProbe records whether decoding continued past the preceding field.
 type jsonIdentityProbe bool
 
+// UnmarshalJSON marks the trailing probe as reached.
 func (p *jsonIdentityProbe) UnmarshalJSON([]byte) error {
 	*p = true
 	return nil
 }
 
+// jsonIdentityError replays a custom decoder error through encoding/json.
 type jsonIdentityError struct{ err error }
 
+// UnmarshalJSON returns the original error unchanged.
 func (e *jsonIdentityError) UnmarshalJSON([]byte) error { return e.err }
 
 // customError probes whether encoding/json would continue instead of classifying error types.
@@ -85,6 +89,7 @@ func (d *jsonIdentityDecoder) customError(err error) error {
 	return nil
 }
 
+// jsonIdentityLeafKey distinguishes plain and string-encoded leaves of the same type.
 type jsonIdentityLeafKey struct {
 	typ    reflect.Type
 	quoted bool
@@ -92,6 +97,7 @@ type jsonIdentityLeafKey struct {
 
 var jsonIdentityLeafCache sync.Map
 
+// jsonIdentityLeafType caches a wrapper that decodes one field and then probes continuation.
 func jsonIdentityLeafType(t reflect.Type, quoted bool) reflect.Type {
 	key := jsonIdentityLeafKey{t, quoted}
 	if cached, ok := jsonIdentityLeafCache.Load(key); ok {
@@ -109,12 +115,15 @@ func jsonIdentityLeafType(t reflect.Type, quoted bool) reflect.Type {
 	return actual.(reflect.Type)
 }
 
+// save retains the earliest recoverable error while later fields continue decoding.
 func (d *jsonIdentityDecoder) save(err error) {
 	if d.saved == nil {
 		d.saved = err
 	}
 }
 
+// leaf decodes one validated value, preserving custom receiver identity and restoring
+// original offsets and field paths for errors reported through a wrapper.
 func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, offset int) error {
 	if !dst.CanInterface() {
 		if raw[0] == 'n' {
@@ -182,6 +191,7 @@ func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, o
 	return nil
 }
 
+// valueInto dispatches the next validated value, handing custom decoders the entire token.
 func (d *jsonIdentityDecoder) valueInto(dst reflect.Value, quoted bool) error {
 	t := dst.Type()
 	if quoted || d.data[d.index] == 'n' || dst.CanInterface() && (hasCustomJSONDecoder(t) ||
@@ -226,12 +236,15 @@ func (d *jsonIdentityDecoder) valueInto(dst reflect.Value, quoted bool) error {
 	return d.rawInto(dst, false)
 }
 
+// rawInto advances over one complete token before delegating its original bytes to leaf.
 func (d *jsonIdentityDecoder) rawInto(dst reflect.Value, quoted bool) error {
 	start := d.index
 	d.discardRawValue()
 	return d.leaf(d.data[start:d.index], dst, quoted, start)
 }
 
+// objectInto matches exact struct names or converts map keys with encoding/json.
+// Unknown members are consumed without changing the destination.
 func (d *jsonIdentityDecoder) objectInto(dst reflect.Value, fields map[string]*jsonFieldCandidate) error {
 	d.index = skipJSONSpace(d.data, d.index+1)
 	for d.data[d.index] != '}' {
@@ -301,6 +314,7 @@ func (d *jsonIdentityDecoder) objectInto(dst reflect.Value, fields map[string]*j
 	return nil
 }
 
+// arrayInto grows slices, discards surplus array elements and clears unused array slots.
 func (d *jsonIdentityDecoder) arrayInto(dst reflect.Value) error {
 	d.index = skipJSONSpace(d.data, d.index+1)
 	i := 0

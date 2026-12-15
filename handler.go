@@ -15,9 +15,7 @@ import (
 // middleware chain whose terminal endpoint invokes the business handler, then
 // write the staged result.
 
-// Per-request scratch reused across the whole process. The wrapper holds only
-// plain fields and the map only strings, so both reset cheaply and carry no
-// request state between uses.
+// Request scratch is cleared before reuse. Routing error bodies are read-only.
 var (
 	// responseWriterPool recycles the per-request writer wrapper.
 	responseWriterPool = sync.Pool{
@@ -27,6 +25,10 @@ var (
 	pathParamsPool = sync.Pool{
 		New: func() any { return make(map[string]string, 4) },
 	}
+	// Writers must not modify their input. Share only the immutable response
+	// bytes, never the header slices exposed to callers.
+	notFoundBody         = []byte(http.StatusText(http.StatusNotFound))
+	methodNotAllowedBody = []byte(http.StatusText(http.StatusMethodNotAllowed))
 )
 
 // maxPooledPathParams bounds retained map buckets after unusually deep routes.
@@ -111,9 +113,9 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 	}
 
 	logger := e.logger
-	// Apply the body boundary before middleware runs. Parameter parsing prepares
-	// the body again, but the marker makes that check idempotent.
-	if method.isBodyMethod() {
+	// Apply the body boundary before middleware or raw handlers can read.
+	// When only the automatic parser sees the body, it applies the limit once.
+	if method.isBodyMethod() && !rh.bindingOnly {
 		if err := prepareRequestBody(rw, r); err != nil {
 			if isRequestBodyTooLarge(err) {
 				closeBodyLimitConnection(r, rw)
@@ -137,7 +139,7 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 	// composite itself, because the runtime type can no longer be applied once a
 	// handler has flushed the headers.
 	if rh.contentType != empty {
-		rw.Header().Set(contentType, rh.contentType)
+		rw.Header()[contentType] = []string{rh.contentType}
 	}
 
 	// Multipart temp files are removed by Context.recycle.
@@ -186,12 +188,9 @@ func cleanupMultipart(r *http.Request) {
 // abortUnmatched answers a request that matched no route, distinguishing an
 // unknown path from a known path with an unsupported method.
 func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, path string) {
-	allowed := e.allowFor(path)
+	allowed := e.allowFor(path, method)
 	if len(allowed) == 0 {
-		e.writeResponseAbort(rw, responseAbort{
-			status: http.StatusNotFound,
-			body:   http.StatusText(http.StatusNotFound),
-		})
+		e.writeAbortBytes(rw, http.StatusNotFound, notFoundBody)
 		return
 	}
 
@@ -205,10 +204,7 @@ func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, pat
 		return
 	}
 
-	e.writeResponseAbort(rw, responseAbort{
-		status: http.StatusMethodNotAllowed,
-		body:   http.StatusText(http.StatusMethodNotAllowed),
-	})
+	e.writeAbortBytes(rw, http.StatusMethodNotAllowed, methodNotAllowedBody)
 }
 
 // writeRequestError maps a request failure to a client-safe response. Explicit

@@ -394,7 +394,7 @@ func structFieldsOf(t reflect.Type) []structField {
 // jsonStructFieldsCache stores exact JSON member names and their field types.
 // encoding/json otherwise matches struct fields case-insensitively, so exact
 // validation, exact filtering and the identity decoder look members up here. The
-// flat exact decoder uses its own startup plan instead. The lookup follows JSON
+// optimized record decoder uses its own startup plan. The lookup follows JSON
 // promotion and dominance rules rather than the flat form-binding field list.
 var jsonStructFieldsCache sync.Map
 
@@ -599,6 +599,8 @@ func computeJSONStructFields(t reflect.Type) map[string]*jsonFieldCandidate {
 	return lookup
 }
 
+// selectJSONFields selects the shallowest dominant candidate by exact name.
+// A tagged field wins a depth tie. Equally ranked candidates cancel each other.
 func selectJSONFields(candidates []jsonFieldCandidate) map[string]*jsonFieldCandidate {
 	slices.SortFunc(candidates, compareJSONFieldCandidates)
 	lookup := make(map[string]*jsonFieldCandidate, len(candidates))

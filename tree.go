@@ -31,18 +31,10 @@ type routeNode struct {
 	varNode *routeNode
 }
 
-// pathParam binds one dynamic segment position to a route-specific name.
-type pathParam struct {
-	// name is the route-specific request binding key.
-	name string
-	// index is the matched path segment position.
-	index int
-}
-
 // pathValueSource keeps dynamic values in segment order without building a map.
 type pathValueSource struct {
 	// params stores immutable route parameter metadata in segment order.
-	params []pathParam
+	params []string
 	// values stores matched request segments in the same order as params.
 	values []string
 }
@@ -56,13 +48,12 @@ var pathValuePool = sync.Pool{
 const maxPooledPathValues = 64
 
 // acquirePathSource obtains cleared value storage sized for the route parameters.
-func acquirePathSource(params []pathParam) *pathValueSource {
+func acquirePathSource(params []string) *pathValueSource {
 	source := pathValuePool.Get().(*pathValueSource)
 	if cap(source.values) < len(params) {
 		source.values = make([]string, len(params))
 	} else {
 		source.values = source.values[:len(params)]
-		clear(source.values)
 	}
 	source.params = params
 	return source
@@ -139,9 +130,9 @@ func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 	}
 
 	handler.pathParams = handler.pathParams[:0]
-	for i, meta := range segmentMetas {
+	for _, meta := range segmentMetas {
 		if meta.isVar {
-			handler.pathParams = append(handler.pathParams, pathParam{name: meta.paramName, index: i})
+			handler.pathParams = append(handler.pathParams, meta.paramName)
 		}
 	}
 
@@ -371,19 +362,14 @@ func (e *engine) matchRequestNode(
 			return handler, nil, nil
 		}
 	}
-	handler := e.matchRouteTree(method, path)
+	handler, source := searchNode(e.roots[method], path, 0, 0, true)
 	if handler == nil && method == methodHead {
 		if fallback, ok := e.staticRoutes[methodGet][path]; ok {
 			handler = fallback
 		} else {
-			handler = e.matchRouteTree(methodGet, path)
+			handler, source = searchNode(e.roots[methodGet], path, 0, 0, true)
 		}
 	}
-	if handler == nil || len(handler.pathParams) == 0 {
-		return handler, nil, nil
-	}
-	source := acquirePathSource(handler.pathParams)
-	fillPathValues(handler.pathParams, r.URL.Path, source.values)
 	return handler, source, nil
 }
 
@@ -396,16 +382,8 @@ func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
 	if handler, ok := e.staticRoutes[method][path]; ok {
 		return handler
 	}
-	return e.matchRouteTree(method, path)
-}
-
-// matchRouteTree searches a path whose static-map lookup has already missed.
-func (e *engine) matchRouteTree(method httpMethod, path string) *routeHandler {
-	root := e.roots[method]
-	if root == nil {
-		return nil
-	}
-	return searchNode(root, path, 0, 0)
+	handler, _ := searchNode(e.roots[method], path, 0, 0, false)
+	return handler
 }
 
 // isNormalized accepts paths of at least two bytes without repeated or trailing slashes; it does not check a leading slash.
@@ -416,16 +394,20 @@ func isNormalized(path string) bool {
 	return !strings.Contains(path, "//")
 }
 
-// allowFor lists the methods that can actually reach path.
+// allowFor lists methods that reach path after the initial method missed.
 //
 // Every supported method owns a separate tree, so a miss only proves the path is
 // unreachable for that one verb. Probing the rest tells an unknown path apart
 // from a path with the wrong verb, which is what the 405 Allow header needs.
-// This runs on the 404/405 path only, so the extra tree walks are affordable.
-func (e *engine) allowFor(path string) []string {
-	reachable := make([]bool, methodCount)
+// A HEAD miss already tested GET. A GET miss still needs an explicit HEAD probe.
+func (e *engine) allowFor(path string, missed httpMethod) []string {
+	var reachable [methodCount]bool
 
 	for m := range methodCount {
+		if m == missed || (missed == methodHead && m == methodGet) ||
+			(e.roots[m] == nil && len(e.staticRoutes[m]) == 0) {
+			continue
+		}
 		if e.matchNode(m, path) != nil {
 			reachable[m] = true
 		}
@@ -455,29 +437,33 @@ func (e *engine) allowFor(path string) []string {
 	return allowed
 }
 
-// searchNode scans path from offset, trying the static subtree before the wildcard; parameter capture follows a complete match.
-func searchNode(root *routeNode, path string, offset, segmentIndex int) *routeHandler {
-	if root == nil || segmentIndex > maxRoutePathSegments {
-		return nil
+// searchNode tries static children first. Each wildcard fills its own slot
+// only as a successful branch unwinds, so a failed branch needs no rollback.
+// Registration bounds the tree depth. Allow probes skip capture entirely.
+func searchNode(root *routeNode, path string, offset, slot int, capture bool) (*routeHandler, *pathValueSource) {
+	if root == nil {
+		return nil, nil
 	}
 	segment, next, ok := nextPathSegment(path, offset)
 	if !ok {
-		return root.handler
+		if capture && root.handler != nil {
+			return root.handler, acquirePathSource(root.handler.pathParams)
+		}
+		return root.handler, nil
 	}
-	if segmentIndex == maxRoutePathSegments {
-		return nil
-	}
-	if staticNode := root.staticNode[segment]; staticNode != nil {
-		if handler := searchNode(staticNode, path, next, segmentIndex+1); handler != nil {
-			return handler
+	if child := root.staticNode[segment]; child != nil {
+		if handler, values := searchNode(child, path, next, slot, capture); handler != nil {
+			return handler, values
 		}
 	}
-	if root.varNode != nil {
-		if handler := searchNode(root.varNode, path, next, segmentIndex+1); handler != nil {
-			return handler
-		}
+	if root.varNode == nil {
+		return nil, nil
 	}
-	return nil
+	handler, values := searchNode(root.varNode, path, next, slot+1, capture)
+	if values != nil {
+		values.values[slot] = segment
+	}
+	return handler, values
 }
 
 // nextPathSegment returns the next non-empty segment without allocating a slice.
@@ -494,21 +480,4 @@ func nextPathSegment(path string, offset int) (string, int, bool) {
 	}
 	end += offset
 	return path[offset:end], end + 1, true
-}
-
-// fillPathValues copies dynamic segments in route-path order, as recorded by params.
-func fillPathValues(params []pathParam, path string, values []string) {
-	paramIndex, segmentIndex, offset := 0, 0, 0
-	for paramIndex < len(params) {
-		segment, next, ok := nextPathSegment(path, offset)
-		if !ok {
-			return
-		}
-		if segmentIndex == params[paramIndex].index {
-			values[paramIndex] = segment
-			paramIndex++
-		}
-		segmentIndex++
-		offset = next
-	}
 }

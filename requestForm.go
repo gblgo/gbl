@@ -324,6 +324,8 @@ type pooledForm struct {
 	sets []*pooledFormValues
 	// bodyBuffer owns the mutable URL-encoded request data.
 	bodyBuffer bytes.Buffer
+	// bodyOnly means values also serves both Context form accessors.
+	bodyOnly bool
 	// large marks key counts or body storage that must not be retained by pools.
 	large bool
 }
@@ -338,14 +340,9 @@ var formPool = sync.Pool{
 	},
 }
 
-// acquirePooledForm clears a pooled form and records whether its capacity is bounded.
+// acquirePooledForm relies on releasePooledForm to clear all request references.
 func acquirePooledForm(keyCount int) *pooledForm {
 	form := formPool.Get().(*pooledForm)
-	clear(form.values)
-	clear(form.objects)
-	clear(form.sets)
-	form.sets = form.sets[:0]
-	form.bodyBuffer.Reset()
 	form.large = keyCount > maxPooledFormKeys
 	return form
 }
@@ -369,6 +366,20 @@ func (form *pooledForm) appendValue(key, value string) {
 	}
 	set.values = append(set.values, value)
 	form.values[key] = set.values
+}
+
+// parseBodyOnly decodes all fields once when no query needs merging. Keep
+// strings independent of the pooled buffer because handlers may retain them.
+func (form *pooledForm) parseBodyOnly() error {
+	form.bodyOnly = true
+	it := queryIterator{raw: form.bodyBuffer.String()}
+	for {
+		key, value, ok, err := it.nextDecodedStrict()
+		if !ok || err != nil {
+			return err
+		}
+		form.appendValue(key, value)
+	}
 }
 
 // parseQuery selects request query values into the same pool used for form
@@ -409,6 +420,7 @@ func releasePooledForm(form *pooledForm) {
 	// ReadFrom can fill the owned buffer before failing.
 	clear(form.bodyBuffer.Bytes())
 	form.bodyBuffer.Reset()
+	form.bodyOnly = false
 	if form.large ||
 		cap(form.sets) > maxPooledFormKeys ||
 		form.bodyBuffer.Cap() > maxPooledFormBytes {
@@ -418,17 +430,13 @@ func releasePooledForm(form *pooledForm) {
 	formPool.Put(form)
 }
 
-// readURLEncodedBody reads directly into storage owned by the pooled form. Native
-// parsing creates one immutable string copy, so release can clear the mutable read
-// buffer. ContentLength only reserves space for small known bodies; larger or
-// unknown bodies grow as bytes arrive.
+// readURLEncodedBody allocates a bounded amount of memory even for unpooled forms.
+// Native parsing copies to immutable storage before the buffer is cleared.
 func (form *pooledForm) readURLEncodedBody(r *http.Request) error {
 	if r.Body == nil {
 		return nil
 	}
-	if r.ContentLength > 0 && r.ContentLength <= maxPooledFormBytes {
-		form.bodyBuffer.Grow(int(r.ContentLength))
-	}
+	reserveBodyBuffer(&form.bodyBuffer, r.ContentLength)
 	if _, err := form.bodyBuffer.ReadFrom(r.Body); err != nil {
 		return err
 	}
@@ -445,7 +453,8 @@ func (form *pooledForm) appendSelectedValues(values url.Values, keys requestKeyS
 	}
 }
 
-// appendArenaValue copies one complete field into independent selected storage.
+// appendArenaValue copies one large body field into independent selected
+// storage. mergeQueryViews never appends to a key already owned by PostForm.
 func (form *pooledForm) appendArenaValue(key string, values []string) {
 	owned := make([]string, len(values))
 	copy(owned, values)
@@ -604,15 +613,19 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 	raw string, keys requestKeySet, selective bool,
 ) (url.Values, int, error) {
 	repeatedRaw, repeatedCount := repeatedQueryKey(raw)
+	pairs := strings.Count(raw, "&") + 1
 	var repeatedKey string
 	var repeatedValues []string
 	if repeatedCount != 0 {
 		repeatedKey, _ = url.QueryUnescape(repeatedRaw)
-		repeatedValues = make([]string, 0, repeatedCount)
+		// Extrapolate the bounded sample only for dense repeats. The caller
+		// already enforced maxQueryParameters, including empty pairs.
+		estimate := min(pairs, maxQueryParameters) * repeatedCount / nativeRepeatedScanPairs
+		repeatedValues = make([]string, 0, max(estimate, repeatedCount))
 	}
 	values := make(url.Values)
 	count := 0
-	arena := make([]string, 0, min(strings.Count(raw, "&")+1, nativeArenaChunk))
+	arena := make([]string, 0, min(pairs, nativeArenaChunk))
 	iterator := queryIterator{raw: raw}
 	for {
 		part, ok := iterator.next()
