@@ -130,9 +130,8 @@ type routeHandler struct {
 	v reflect.Value
 	// paramNames is parallel to the handler parameter list.
 	paramNames []string
-	// pathParams records each dynamic segment position and its route-specific
-	// name, allowing structurally shared variable nodes to bind different names.
-	pathParams []pathParam
+	// pathParams lists names in capture order, local to this terminal route.
+	pathParams []string
 	// handlers is the frozen request chain for this route: engine middleware,
 	// then group middleware, then the terminal routeEndpoint. Routes sharing a
 	// scope and method also share one chain.
@@ -151,7 +150,8 @@ type routeHandler struct {
 	streamCtx context.Context
 	// writeTimeout is the server write timeout used by SSE deadline renewal.
 	writeTimeout time.Duration
-	jsonPaths    []*jsonPathPlan
+	// jsonPaths overlays path values on decoded arguments, indexed by input position.
+	jsonPaths []*jsonPathPlan
 }
 
 // dealPath splits path into per-segment metadata and a normalized route path.

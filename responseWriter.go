@@ -222,6 +222,10 @@ func resetRepresentationHeaders(header http.Header) {
 // resetRepresentationHeadersForStatus removes metadata tied to a replaced body,
 // retaining Etag for 304 and Content-Range for 416 when present.
 func resetRepresentationHeadersForStatus(header http.Header, status int) {
+	// Most unmatched requests have no headers to canonicalize or remove.
+	if len(header) == 0 {
+		return
+	}
 	etag := header.Get("Etag")
 	contentRange := header.Get("Content-Range")
 	resetRepresentationHeaders(header)

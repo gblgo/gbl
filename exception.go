@@ -37,7 +37,7 @@ func (e *engine) setPanicProcessor(p PanicProcessor) {
 }
 
 // responseAbort carries framework-controlled status and client-safe text for
-// an early-exit panic or direct unmatched-route rendering (404/405 do not panic).
+// an early-exit panic. Unmatched routes write fixed responses directly.
 // Without a custom PanicProcessor, other recovered values are unexpected crashes
 // answered with a generic 500 only while the response remains replaceable.
 type responseAbort struct {
@@ -200,16 +200,23 @@ func safeErrorMessage(err error) (message string) {
 // writeResponseAbort renders a framework-controlled halt during request-level
 // panic recovery. Middleware that recovers the halt itself owns the response.
 func (e *engine) writeResponseAbort(rw responseWriter, halt responseAbort) {
+	e.writeAbortBytes(rw, halt.status, []byte(halt.body))
+}
+
+// writeAbortBytes preserves committed responses and removes stale metadata
+// before rendering either a controlled abort or a fixed routing error.
+func (e *engine) writeAbortBytes(rw responseWriter, status int, body []byte) {
 	if rw.hijacked() || rw.flushed() || rw.written() {
 		return
 	}
 	// A recorded status is still replaceable until the response is committed.
-	resetRepresentationHeadersForStatus(rw.Header(), halt.status)
-	rw.Header().Set(contentType, textPlainCharset)
-	rw.replaceStatus(halt.status)
+	header := rw.Header()
+	resetRepresentationHeadersForStatus(header, status)
+	header[contentType] = []string{textPlainCharset}
+	rw.replaceStatus(status)
 	rw.writeHeader()
-	if bodyAllowedForStatus(halt.status) {
-		writeResponseBody(e.logger, rw, []byte(halt.body))
+	if bodyAllowedForStatus(status) {
+		writeResponseBody(e.logger, rw, body)
 	}
 }
 

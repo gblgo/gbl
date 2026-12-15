@@ -271,7 +271,7 @@ func (c *Context) PathParam(name string) string {
 		}
 		c.params = pathParamsPool.Get().(map[string]string)
 		for i, param := range c.pathValues.params {
-			c.params[param.name] = c.pathValues.values[i]
+			c.params[param] = c.pathValues.values[i]
 		}
 	}
 	value, _ := lookupString(c.params, name)

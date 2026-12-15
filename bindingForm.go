@@ -42,7 +42,7 @@ func (s *nameSources) pathGet(name string) (string, bool) {
 		return empty, false
 	}
 	for i, param := range s.path.params {
-		if param.name == name {
+		if param == name {
 			return s.path.values[i], true
 		}
 	}
