@@ -246,163 +246,18 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	return segmentMetas, slash + strings.Join(parts, slash)
 }
 
-// Runtime name markers distinguish declared functions and scoped literals from unsupported handlers.
-const (
-	// methodValueSuffix marks a bound method value such as hs.Lookup.
-	methodValueSuffix = "-fm"
-	// reflectFuncPrefix marks reflect-synthesized functions such as reflect.MakeFunc.
-	reflectFuncPrefix = "reflect."
-	// goPseudoPackage marks compiler-generated wrappers, never a user package.
-	goPseudoPackage = "go:"
-	// nameSeparator divides the package path from the final identifier.
-	nameSeparator = "."
-)
-
-func functionLiteralOwner(name string) string {
-	index := strings.LastIndexByte(name, '.')
-	if index < 0 {
-		return empty
-	}
-	owner := name[:index]
-	if strings.IndexByte(owner[strings.LastIndexByte(owner, '/')+1:], '.') < 0 {
-		return empty
-	}
-	suffix := strings.TrimPrefix(name[index+1:], "func")
-	if suffix == empty {
-		return empty
-	}
-	for i := range len(suffix) {
-		if suffix[i] < '0' || suffix[i] > '9' {
-			return empty
-		}
-	}
-	return owner
-}
-
-func literalInRegistrationScope(fn any) bool {
-	value := reflect.ValueOf(fn)
-	if !value.IsValid() || value.Kind() != reflect.Func || value.IsNil() {
-		return false
-	}
-	function := runtime.FuncForPC(value.Pointer())
-	if function == nil {
-		return false
-	}
-	owner := functionLiteralOwner(function.Name())
-	if owner == empty {
-		return false
-	}
-	var stack [16]uintptr
-	pcs := stack[:]
-	var count int
-	for {
-		count = runtime.Callers(2, pcs)
-		if count < len(pcs) {
-			break
-		}
-		pcs = make([]uintptr, len(pcs)*2)
-	}
-	frames := runtime.CallersFrames(pcs[:count])
-	var buffer [16]runtime.Frame
-	chain := buffer[:0]
-	for {
-		frame, more := frames.Next()
-		if frame.Function == owner {
-			return true
-		}
-		chain = append(chain, frame)
-		if !more {
-			return matchesLiteralOwner(owner, chain)
-		}
-	}
-}
-
-func matchesLiteralOwner(owner string, chain []runtime.Frame) bool {
-	for index, frame := range chain {
-		caller := frame.Function
-		if owner == caller {
-			return true
-		}
-		if frame.Func != nil {
-			continue
-		}
-		start := strings.LastIndexByte(caller, '/') + 1
-		separator := strings.IndexByte(caller[start:], '.')
-		if separator < 0 {
-			continue
-		}
-		separator += start
-		if !strings.HasPrefix(owner, caller[:separator+1]) ||
-			!strings.HasSuffix(owner, caller[separator:]) {
-			continue
-		}
-		// A compiler-added prefix must also belong to the active inline call chain.
-		prefix := owner[:len(owner)-len(caller[separator:])]
-		if matchesLiteralOwner(prefix, chain[index+1:]) {
-			return true
-		}
-	}
-	return false
-}
-
-// isDeclaredFunctionName reports whether name identifies a declared function
-// such as main.hello or example.com/pkg.Handler. A method expression shares this
-// shape and is separated later by its first parameter type.
-func isDeclaredFunctionName(name string) bool {
-	dot := strings.LastIndex(name, nameSeparator)
-	if dot < 0 || dot == len(name)-1 {
-		return false
-	}
-	return isGoIdentifier(name[dot+1:])
-}
-
-// isCompilerWrapperName reports nested compiler wrappers such as pkg.outer.deferwrap1.
-func isCompilerWrapperName(name string) bool {
-	// Inlining may append a #...# suffix to compiler-generated symbols.
-	if first := strings.IndexByte(name, '#'); first >= 0 {
-		if last := strings.LastIndexByte(name, '#'); last > first {
-			name = name[:first]
-		}
-	}
-	for _, marker := range []string{".deferwrap", ".gowrap"} {
-		index := strings.LastIndex(name, marker)
-		if index < 0 {
-			continue
-		}
-		suffix := name[index+len(marker):]
-		if suffix == empty {
-			continue
-		}
-		digits := true
-		for _, r := range suffix {
-			if r < '0' || r > '9' {
-				digits = false
-				break
-			}
-		}
-		if digits && isDeclaredFunctionName(name[:index]) {
-			return true
-		}
-	}
-	return false
-}
-
-// isGenericInstantiationName reports whether name is a compiler-generated
-// instantiation symbol such as pkg.Handler[go.shape.int] or pkg.G[...].M.
-// Instantiated generic functions, method expressions, and .funcN closures are
-// all rejected: compiler-synthesized method-value closures can have the same
-// .funcN shape as source literals, so the name alone cannot distinguish them.
-func isGenericInstantiationName(name string) bool {
-	return strings.Contains(name, "[")
-}
-
 // generateRoute turns every queued registration into live routing: it validates
 // the handler, chooses a response content type from its return kind, builds the
 // bind plan and recovers parameter names (aborting at startup if name-based
 // binding would be unreliable), freezes the request middleware chain, and
 // publishes it in the static map or dynamic tree. It runs once at startup, then
-// releases the registration queue and DWARF cache.
+// releases the registration queue and startup name caches.
 func (e *engine) generateRoute() {
+	defer func() {
+		e.dwarfIndex = nil
+		e.dwarfTargets = nil
+		e.sourceNames = nil
+	}()
 	// Only registered symbols and their abstract origins need DWARF metadata.
 	e.dwarfTargets = make(map[string]struct{}, len(e.routeMetaSlice))
 	for _, meta := range e.routeMetaSlice {
@@ -432,8 +287,6 @@ func (e *engine) generateRoute() {
 			handler.plan.needsParse && len(handler.plan.businessIndexes) == handler.t.NumIn()
 		e.insertCompiledRoute(method, methodName, path, segmentMetas, handler)
 	}
-	e.dwarfIndex = nil
-	e.dwarfTargets = nil
 	e.routeMetaSlice = nil
 }
 
@@ -462,9 +315,8 @@ func (e *engine) compileRouteHandler(
 // validateRouteSignature rejects unsupported handler shapes and returns the
 // reflected function type after checking returns, variadic parameters, and
 // runtime function identity. These restrictions only make the handler's runtime
-// identity classifiable; they do not replace DWARF. Reflection exposes parameter
-// types but not names, so a bind plan that needs names still recovers them from
-// DWARF in resolveRouteParamNames.
+// identity classifiable. Reflection exposes parameter types but not names.
+// Source-based name recovery cannot resolve ambiguous receiver identities.
 func (e *engine) validateRouteSignature(
 	v reflect.Value, methodName, path string, literalInScope bool,
 ) reflect.Type {
@@ -661,31 +513,11 @@ func (e *engine) validateRoutePathBinding(
 func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path string) {
 	t := handler.t
 	if handler.plan.needsNames {
-		names, resolved, ambiguous, nameSource := e.resolveParamNames(handler.v)
-		if ambiguous != empty {
-			e.failStartup(fmt.Sprintf("gbl: handler for %s %s has conflicting DWARF parameter "+
-				"metadata for %s; rebuild with matching debug information or bind through a struct",
-				methodName, path, ambiguous))
+		names, err := e.resolveParamNames(handler.v)
+		if err != nil {
+			e.failStartup(fmt.Errorf("gbl: handler for %s %s: %w", methodName, path, err))
 		}
-		if resolved && len(names) != t.NumIn() {
-			e.failStartup(fmt.Sprintf("gbl: handler for %s %s has a %s "+
-				"input parameter count mismatch: got %d names for %d handler parameters; "+
-				"rebuild with matching debug information",
-				methodName, path, nameSource, len(names), t.NumIn()))
-		}
-		handler.paramNames = normalizeParamNames(names, t.NumIn())
-		if !resolved {
-			if err := e.dwarfIndexErr; err != nil {
-				e.failStartup(fmt.Errorf("gbl: handler for %s %s binds parameters by name, "+
-					"but reading DWARF from the executable failed: %w; rebuild without "+
-					"`-ldflags \"-w\"` or `\"-s\"`, or bind through a struct / *struct "+
-					"parameter whose field names come from reflection", methodName, path, err))
-			}
-			e.failStartup(fmt.Errorf("gbl: handler for %s %s has no usable DWARF input parameter "+
-				"metadata for its function symbol; rebuild with complete debug information or "+
-				"bind through a struct / *struct parameter whose field names come from reflection",
-				methodName, path))
-		}
+		handler.paramNames = names
 	} else {
 		handler.paramNames = normalizeParamNames(nil, t.NumIn())
 	}
@@ -740,150 +572,4 @@ func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 		e.failStartup(fmt.Errorf("static route already exists: [%s %s]", methodName, path))
 	}
 	statics[path] = handler
-}
-
-// isMethodExpression resolves name collisions using compiler type identity, never a .funcN exemption.
-func (e *engine) isMethodExpression(v reflect.Value, t reflect.Type) (bool, error) {
-	if t.NumIn() == 0 {
-		return false, nil
-	}
-	fun := runtime.FuncForPC(v.Pointer())
-	if fun == nil {
-		return false, fmt.Errorf("runtime function identity is unavailable")
-	}
-	if !isMethodExpressionName(fun.Name(), t.In(0)) {
-		return false, nil
-	}
-	// Reflection erases local type scope suffixes; only colliding names need DWARF to distinguish them.
-	entry, found, _ := e.lookupHandlerDWARF(v)
-	if !found || entry.ambiguous || entry.firstType == empty {
-		// Public reflection omits private methods, so missing identity cannot safely prove a closure.
-		if e.dwarfIndexErr != nil {
-			return false, e.dwarfIndexErr
-		}
-		return false, fmt.Errorf("DWARF has no unique first-parameter type")
-	}
-	if len(entry.names) != t.NumIn() {
-		return false, fmt.Errorf("DWARF omits inputs needed to identify the receiver")
-	}
-	return isMethodExpressionTypeName(fun.Name(), entry.firstType), nil
-}
-
-// isMethodExpressionName is only a candidate filter: a local type can shadow its enclosing function name.
-func isMethodExpressionName(name string, receiverType reflect.Type) bool {
-	receiver, ok := derefType(receiverType)
-	if !ok {
-		return false
-	}
-	// Promoted methods on local types retain ·N in symbols but lose it in reflection.
-	if scope := strings.Index(name, "·"); scope >= 0 {
-		end := scope + len("·")
-		for end < len(name) && name[end] >= '0' && name[end] <= '9' {
-			end++
-		}
-		if end > scope+len("·") {
-			name = name[:scope] + name[end:]
-		}
-	}
-	return isMethodExpressionTypeName(name, runtimePackagePrefix(receiver.PkgPath())+"."+receiver.Name())
-}
-
-// isMethodExpressionTypeName keeps package identity and local scope suffixes, including for private methods.
-func isMethodExpressionTypeName(name, typeName string) bool {
-	methodDot := strings.LastIndexByte(name, '.')
-	if methodDot < 0 {
-		return false
-	}
-	prefix := name[:methodDot]
-	identity := strings.TrimLeft(typeName, "*")
-	typeDot := strings.LastIndexByte(identity, '.')
-	if typeDot < 0 {
-		return false
-	}
-	pointerIdentity := identity[:typeDot+1] + "(*" + identity[typeDot+1:] + ")"
-	// Prefix and suffix matches can confuse other packages or closures nested inside methods with the receiver.
-	return prefix == identity || prefix == pointerIdentity
-}
-
-// runtimePackagePrefix mirrors Go's symbol escaping; reflection retains the unescaped import path.
-func runtimePackagePrefix(path string) string {
-	lastSlash := strings.LastIndexByte(path, '/')
-	var escaped strings.Builder
-	const hex = "0123456789abcdef"
-	for i := 0; i < len(path); i++ {
-		c := path[i]
-		if c <= ' ' || c == '.' && i > lastSlash || c == '%' || c == '"' || c >= 0x7f {
-			if escaped.Cap() == 0 {
-				escaped.Grow(len(path) + 2)
-				escaped.WriteString(path[:i])
-			}
-			escaped.WriteByte('%')
-			escaped.WriteByte(hex[c>>4])
-			escaped.WriteByte(hex[c&0xf])
-		} else if escaped.Cap() != 0 {
-			escaped.WriteByte(c)
-		}
-	}
-	if escaped.Cap() == 0 {
-		return path
-	}
-	return escaped.String()
-}
-
-// resolveParamNames recovers handler parameter names from DWARF.
-func (e *engine) resolveParamNames(v reflect.Value) ([]string, bool, string, string) {
-	names, resolved, ambiguous := e.lookupParamNamesDWARF(v)
-	return names, resolved, ambiguous, "DWARF"
-}
-
-// lookupParamNamesDWARF reports unresolved names or their conflicting function symbol.
-func (e *engine) lookupParamNamesDWARF(v reflect.Value) ([]string, bool, string) {
-	entry, found, key := e.lookupHandlerDWARF(v)
-	if !found {
-		return nil, false, empty
-	}
-	if entry.ambiguous {
-		return nil, false, key
-	}
-	if len(entry.names) == 0 {
-		return nil, false, empty
-	}
-	return entry.names, true, empty
-}
-
-// lookupHandlerDWARF shares one lazy symbol index between name binding and identity checks.
-func (e *engine) lookupHandlerDWARF(v reflect.Value) (dwarfParamNames, bool, string) {
-	if e.dwarfIndex == nil {
-		index, err := buildDWARFIndexFor(e.dwarfTargets)
-		e.dwarfIndexErr = err
-		if index == nil {
-			// No readable DWARF: cache an empty map so later handlers do not reparse
-			// a binary that will never yield names. The reason stays in
-			// dwarfIndexErr for the startup diagnostic.
-			index = map[string]dwarfParamNames{}
-		}
-		e.dwarfIndex = index
-	}
-	if len(e.dwarfIndex) == 0 {
-		return dwarfParamNames{}, false, empty
-	}
-
-	pc := v.Pointer()
-	funPc := runtime.FuncForPC(pc)
-	if funPc == nil {
-		return dwarfParamNames{}, false, empty
-	}
-
-	key := funPc.Name()
-	entry, found := e.dwarfIndex[key]
-	return entry, found, key
-}
-
-// normalizeParamNames copies recovered names to exactly count entries without
-// inventing placeholders. Missing names remain empty so route generation can
-// reject name-based binding instead of guessing.
-func normalizeParamNames(names []string, count int) []string {
-	normalized := make([]string, count)
-	copy(normalized, names)
-	return normalized
 }

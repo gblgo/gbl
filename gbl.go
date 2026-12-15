@@ -66,6 +66,9 @@ type engine struct {
 	// generation can report the real cause instead of the generic stripped-DWARF
 	// guidance. It is written and read only during serial route generation.
 	dwarfIndexErr error
+	// sourceNames is a per-engine startup cache for local handlers missing DWARF names.
+	// It is never consulted by request handlers.
+	sourceNames *sourceNameIndex
 	// handler symbols collected before generation so DWARF indexes only relevant entries.
 	dwarfTargets map[string]struct{}
 	// server and startupListener are published by Run before startup logging;
@@ -140,6 +143,15 @@ func newEngine() *engine {
 // Run starts the single public engine on the configured address and blocks
 // until it stops. Only the first call may start it; concurrent and subsequent
 // calls panic with a duplicate-run diagnostic, even if the first startup fails.
+//
+// Routes that bind by function parameter name normally read DWARF at startup.
+// If a handler lacks DWARF names, go test and recognized go run binaries can
+// use matching local Go files with absolute source paths. Keep source unchanged
+// between compilation and startup. Source lookup cannot verify a build-time
+// -overlay against the files on disk. For builds using overlays or deployed
+// binaries, retain DWARF or use a single request struct whose fields describe
+// the input. The -trimpath build flag removes local paths but does not by
+// itself strip DWARF.
 //
 // On SIGINT or SIGTERM it performs a graceful shutdown instead of exiting
 // abruptly: the listener closes and in-flight requests get a window to finish.

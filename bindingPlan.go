@@ -92,7 +92,7 @@ type (
 		// needsNames is true when at least one business or file parameter must be
 		// matched against the request by its handler parameter name. A lone struct
 		// or pointer-to-struct is self-describing: its fields come from reflection,
-		// so DWARF parameter-name recovery is unnecessary; handler identity may still need DWARF.
+		// so name recovery is unnecessary. Handler identity may still need DWARF.
 		needsNames bool
 	}
 )
@@ -486,7 +486,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 
 // missingParamName reports the first parameter that needs a request-data name
 // but has none. Injected collaborators and a lone self-describing struct do not
-// require DWARF names.
+// require parameter names from DWARF or source.
 func (p *bindPlan) missingParamName(names []string) (int, bool) {
 	multiple := len(p.businessIndexes) > 1
 	for i, class := range p.classes {
