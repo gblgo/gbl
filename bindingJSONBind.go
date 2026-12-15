@@ -173,7 +173,7 @@ func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, o
 		return err
 	}
 	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-		// Remove the five-byte {"v": prefix and restore the original input offset and field path.
+		// Remove the five-byte '{"v":' prefix and restore the original input offset and field path.
 		typeErr.Offset += int64(offset - 5)
 		typeErr.Field = strings.TrimPrefix(strings.TrimPrefix(typeErr.Field, "v"), ".")
 		if d.fieldPath != "" {
