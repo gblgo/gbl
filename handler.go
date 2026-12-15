@@ -113,9 +113,9 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 	}
 
 	logger := e.logger
-	// Apply the body boundary before middleware runs. Parameter parsing prepares
-	// the body again, but the marker makes that check idempotent.
-	if method.isBodyMethod() {
+	// Apply the body boundary before middleware or raw handlers can read.
+	// When only the automatic parser sees the body, it applies the limit once.
+	if method.isBodyMethod() && !rh.bindingOnly {
 		if err := prepareRequestBody(rw, r); err != nil {
 			if isRequestBodyTooLarge(err) {
 				closeBodyLimitConnection(r, rw)

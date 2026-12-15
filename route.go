@@ -128,17 +128,24 @@ func (m httpMethod) isBodyMethod() bool {
 type routeHandler struct {
 	// v is the reflected handler function.
 	v reflect.Value
+	// direct invokes common signatures without constructing reflection arguments.
+	direct HandlerFunc
+	// bound calls a supported business signature only after binding and validation.
+	bound func([]reflect.Value) reflect.Value
+	// bindingOnly means no middleware or injected collaborator can read the
+	// body outside the automatic parser, so it can enforce the limit itself.
+	bindingOnly bool
 	// paramNames is parallel to the handler parameter list.
 	paramNames []string
 	// pathParams lists names in capture order, local to this terminal route.
 	pathParams []string
 	// handlers is the frozen request chain for this route: engine middleware,
 	// then group middleware, then the terminal routeEndpoint. Routes sharing a
-	// scope and method also share one chain.
+	// group share one chain regardless of method.
 	handlers []HandlerFunc
 
-	// plan is the parameter-binding blueprint. It is built once here and only
-	// rewritten by prepareKeys during this same startup pass.
+	// plan holds request keys and route-specific query or JSON decoders.
+	// Route generation finishes all mutations before the handler is published.
 	plan bindPlan
 
 	// contentType is the provisional media type derived from the return type.
@@ -408,25 +415,21 @@ func (e *engine) generateRoute() {
 		}
 	}
 
-	type routeChainKey struct {
-		group  *routeGroup
-		method httpMethod
-	}
-
-	chains := make(map[routeChainKey][]HandlerFunc)
+	chains := make(map[*routeGroup][]HandlerFunc)
 	for _, meta := range e.routeMetaSlice {
 		segmentMetas, path := e.dealPath(meta.path)
 		method := meta.method
 		methodName := methodNames[method]
 		handler := e.compileRouteHandler(meta, method, methodName, segmentMetas)
-		// Every route in one scope and method runs the same immutable chain.
-		key := routeChainKey{group: meta.group, method: method}
-		chain, exists := chains[key]
+		// The nil group is the engine-wide chain.
+		chain, exists := chains[meta.group]
 		if !exists {
 			chain = e.freezeRouteChain(meta.group)
-			chains[key] = chain
+			chains[meta.group] = chain
 		}
 		handler.handlers = chain
+		handler.bindingOnly = method.isBodyMethod() && len(chain) == 1 &&
+			handler.plan.needsParse && len(handler.plan.businessIndexes) == handler.t.NumIn()
 		e.insertCompiledRoute(method, methodName, path, segmentMetas, handler)
 	}
 	e.dwarfIndex = nil
@@ -449,6 +452,10 @@ func (e *engine) compileRouteHandler(
 		writeTimeout: e.cfg.WriteTimeout,
 	}
 	e.compileRouteBinding(handler, method, methodName, meta.path, segmentMetas)
+	handler.direct = directHandler(meta.fn)
+	if handler.direct == nil {
+		handler.bound = boundHandler(meta.fn)
+	}
 	return handler
 }
 
@@ -614,6 +621,8 @@ func (e *engine) compileRouteBinding(
 	e.validateRoutePathBinding(handler, segmentMetas, methodName, path)
 	if method.isBodyMethod() {
 		handler.jsonPaths = prepareJSONPathPlans(&handler.plan, segmentMetas)
+	} else {
+		handler.plan.queryFields = planQueryFields(&handler.plan, segmentMetas)
 	}
 	if err := handler.plan.validateTextBinding(handler.paramNames, method); err != nil {
 		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: %w", methodName, path, err))

@@ -30,7 +30,7 @@ type (
 	paramClass uint8
 
 	// requestKeySet is the immutable lookup form of handler bind names. It is
-	// built during route generation so request parsing never scans a key slice.
+	// built at startup so the parser can skip decoding unselected values.
 	requestKeySet map[string]struct{}
 
 	// structField is one settable (exported) field of a struct parameter,
@@ -79,6 +79,8 @@ type (
 		validatableTargets []validatableTarget
 		// queryKeys is the set of exact query names consumed by this handler.
 		queryKeys requestKeySet
+		// queryFields binds small flat request structs without temporary maps.
+		queryFields []queryField
 		// jsonKeys lists the top-level members needed by multi-parameter JSON handlers.
 		jsonKeys []string
 		// jsonKeySet tracks accepted member names and their count.
