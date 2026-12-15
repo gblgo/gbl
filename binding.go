@@ -60,11 +60,10 @@ func releaseParams(bufPool *[]reflect.Value, params []reflect.Value) {
 	paramsPool.Put(bufPool)
 }
 
+// injectedParameters combines framework arguments and bound values in signature order.
+// Path values override matching inputs. JSON syntax is checked even for path-only calls.
 func injectedParameters(c *Context, form url.Values, files filesMap,
 	body []byte, jsonMedia bool, params []reflect.Value) error {
-	if jsonMedia {
-		return injectedJSONParameters(c, body, params)
-	}
 	rh := c.rh
 	plan := &rh.plan
 	names := rh.paramNames
@@ -72,17 +71,19 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 	src := &c.src
 	var formState formBindState
 
-	for i := range plan.types {
-		t := plan.types[i]
+	var fields *pooledJSONFields
+	if jsonMedia && len(plan.businessIndexes) > 1 {
+		defer func() { releaseJSONFields(fields) }()
+	}
+	consumed := false
+	for i, t := range plan.types {
 		name := paramNameAt(names, i)
 		switch plan.classes[i] {
 		case classContext:
 			params[i] = reflect.ValueOf(c)
 			continue
 		case classWriter:
-			view := c.writer.(*pooledResponseWriter).acquirePublicResponseWriter(plan.writerNeeds[i])
-			c.writerViews = append(c.writerViews, view)
-			params[i] = reflect.ValueOf(view)
+			params[i] = reflect.ValueOf(c.publicWriter(plan.writerNeeds[i]))
 			continue
 		case classSSE:
 			params[i] = reflect.ValueOf(c.sse)
@@ -96,7 +97,7 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 			params[i] = v
 			continue
 		case classBind:
-			// Name-bound parameters continue to the path, form and struct binding below.
+			// Name-bound parameters continue to path and body binding below.
 		}
 		if plan.pathBindable[i] {
 			if pathValue, ok := src.pathGet(name); ok {
@@ -107,6 +108,26 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 				params[i] = v
 				continue
 			}
+		}
+		if jsonMedia {
+			if len(plan.businessIndexes) > 1 && fields == nil {
+				fields = acquireJSONFields(len(plan.jsonKeys))
+				var err error
+				fields.duplicates, err = decodeJSONFieldsIntoState(body, plan.jsonKeys, plan.jsonKeyTable, fields.values)
+				if err != nil {
+					return err
+				}
+			}
+			v, err := bindJSONValue(t, name, body, fields, plan.jsonPlans[i])
+			if err == nil && len(rh.jsonPaths) > 0 {
+				err = applyJSONPathPlan(rh.jsonPaths[i], v, c.pathValues, &formState)
+			}
+			if err != nil {
+				return fmt.Errorf(jsonParameterErrFormat, name, err)
+			}
+			consumed = true
+			params[i] = v
+			continue
 		}
 		var (
 			v   reflect.Value
@@ -122,97 +143,35 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 		}
 		params[i] = v
 	}
-	return nil
-}
-
-// injectedJSONParameters binds JSON parameters; missing members never fall back to query or form values.
-func injectedJSONParameters(c *Context, body []byte, params []reflect.Value) error {
-	rh := c.rh
-	plan := &rh.plan
-	c.src = nameSources{path: c.pathValues}
-	src := &c.src
-	var formState formBindState
-	var jsonFields *pooledJSONFields
-	if len(plan.businessIndexes) > 1 {
-		defer func() {
-			if jsonFields != nil {
-				releaseJSONFields(jsonFields)
-			}
-		}()
-	}
-	for i, t := range plan.types {
-		name := paramNameAt(rh.paramNames, i)
-		switch plan.classes[i] {
-		case classContext:
-			params[i] = reflect.ValueOf(c)
-			continue
-		case classWriter:
-			view := c.writer.(*pooledResponseWriter).acquirePublicResponseWriter(plan.writerNeeds[i])
-			c.writerViews = append(c.writerViews, view)
-			params[i] = reflect.ValueOf(view)
-			continue
-		case classFiles:
-			v, err := bindFileHeaders(t, nil)
-			if err != nil {
-				return fmt.Errorf(injectParameterErrFormat, name, err)
-			}
-			params[i] = v
-			continue
-		case classBind, classSSE:
-			// The JSON member lookup and decoding below serve every remaining class.
-		}
-		if plan.pathBindable[i] {
-			if pathValue, ok := src.pathGet(name); ok {
-				v, err := bindTextValue(t, []string{pathValue})
-				if err != nil {
-					return fmt.Errorf("path parameter %q: %w", name, err)
-				}
-				params[i] = v
-				continue
-			}
-		}
-		var duplicateValues []json.RawMessage
-		if len(plan.businessIndexes) > 1 {
-			if jsonFields == nil {
-				jsonFields = acquireJSONFields(len(plan.jsonKeySet))
-				var err error
-				jsonFields.duplicates, err = decodeJSONFieldsIntoState(
-					body, plan.jsonKeys, plan.jsonKeyTable, jsonFields.values)
-				if err != nil {
-					return err
-				}
-			}
-			duplicateValues = jsonFields.duplicates[name]
-		}
-		raw, found := body, true
-		if len(plan.businessIndexes) > 1 && len(duplicateValues) == 0 {
-			raw, found = jsonFields.values[name]
-		}
-		var v reflect.Value
-		var err error
-		switch {
-		case len(duplicateValues) > 0:
-			v, err = decodeJSONSequence(t, duplicateValues, plan.jsonExact[i])
-		case !found:
-			v = reflect.New(t).Elem()
-		case plan.jsonExact[i]:
-			v, err = decodeJSONExactStruct(t, raw)
-		default:
-			v, err = decodeJSON(t, raw)
-		}
-		if err != nil {
-			return fmt.Errorf(jsonParameterErrFormat, name, err)
-		}
-		if len(rh.jsonPaths) > 0 {
-			if err := applyJSONPathPlan(rh.jsonPaths[i], v, c.pathValues, &formState); err != nil {
-				return fmt.Errorf(jsonParameterErrFormat, name, err)
-			}
-		}
-		params[i] = v
+	// Path values can supply every business parameter. The automatic parser
+	// still owns the JSON syntax check even when no decoder was invoked.
+	if jsonMedia && !consumed && !json.Valid(body) {
+		return invalidJSONBodyError(body)
 	}
 	return nil
 }
 
+// bindJSONValue decodes the full body for a single argument. With multiple
+// arguments, only exact top-level members participate, in occurrence order.
+func bindJSONValue(t reflect.Type, name string, body []byte, fields *pooledJSONFields, plan jsonArgumentPlan) (reflect.Value, error) {
+	if fields != nil {
+		if duplicates := fields.duplicates[name]; len(duplicates) > 0 {
+			return decodeJSONSequence(t, duplicates, plan.exact)
+		}
+		raw, found := fields.values[name]
+		if !found {
+			return reflect.New(t).Elem(), nil
+		}
+		body = raw
+	}
+	if plan.exact {
+		return plan.decodeExact(t, body)
+	}
+	return decodeJSON(t, body)
+}
+
+// applyJSONPathPlan overlays captured segments after decoding one JSON argument.
+// A deferred planning error affects JSON requests only.
 func applyJSONPathPlan(plan *jsonPathPlan, value reflect.Value,
 	path *pathValueSource, state *formBindState) error {
 	if plan == nil {
@@ -228,6 +187,8 @@ func applyJSONPathPlan(plan *jsonPathPlan, value reflect.Value,
 	return applyJSONPathOperations(root, plan.ops, 0, len(plan.ops), path.values, state)
 }
 
+// applyJSONPathOperations applies one subtree and charges nested allocations to the
+// request's shared form budget. Each end index skips the subtree just visited.
 func applyJSONPathOperations(value reflect.Value, ops []jsonPathOperation, start, end int,
 	values []string, state *formBindState) error {
 	if err := state.allocate(); err != nil {
@@ -283,19 +244,6 @@ func paramNameAt(names []string, index int) string {
 		return empty
 	}
 	return names[index]
-}
-
-// hasNonWhitespace reports whether data holds at least one byte beyond JSON
-// whitespace (space, tab, carriage return or newline). Like TrimSpace, the scan
-// is allocation-free and does not copy data; the difference is that TrimSpace
-// also treats Unicode whitespace as blank, while JSON does not.
-func hasNonWhitespace(data []byte) bool {
-	for _, b := range data {
-		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
-			return true
-		}
-	}
-	return false
 }
 
 // isJSONMediaType reports whether a parsed media type is JSON — the exact

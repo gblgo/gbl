@@ -620,6 +620,10 @@ func (e *engine) compileRouteBinding(
 	e.resolveRouteParamNames(handler, methodName, path)
 	e.validateRoutePathBinding(handler, segmentMetas, methodName, path)
 	if method.isBodyMethod() {
+		handler.plan.jsonPlans = make([]jsonArgumentPlan, len(plan.types))
+		for _, i := range plan.businessIndexes {
+			handler.plan.jsonPlans[i] = planJSONArgument(plan.types[i])
+		}
 		handler.jsonPaths = prepareJSONPathPlans(&handler.plan, segmentMetas)
 	} else {
 		handler.plan.queryFields = planQueryFields(&handler.plan, segmentMetas)

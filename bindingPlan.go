@@ -60,9 +60,8 @@ type (
 		// pathBindable is parallel to types and records whether a whole path value
 		// can bind the parameter. Structs bind their fields instead of their outer name.
 		pathBindable []bool
-		// jsonExact records whether JSON decoding must enforce exact struct member
-		// names, including inside top-level containers.
-		jsonExact []bool
+		// jsonPlans caches the exact-name policy and optional record decoder for body routes.
+		jsonPlans []jsonArgumentPlan
 		// structFields is parallel to types and caches top-level struct fields
 		structFields [][]structField
 		// businessIndexes identifies parameters bound from request data
@@ -83,8 +82,6 @@ type (
 		queryFields []queryField
 		// jsonKeys lists the top-level members needed by multi-parameter JSON handlers.
 		jsonKeys []string
-		// jsonKeySet tracks accepted member names and their count.
-		jsonKeySet requestKeySet
 		// jsonKeyTable is the immutable map lookup built from jsonKeys for
 		// large parameter lists; small lists retain the linear scan.
 		jsonKeyTable map[string]int
@@ -305,6 +302,7 @@ func pathValueCapable(t reflect.Type) bool {
 	}
 }
 
+// validateJSONPointerTypes rejects recursive pointer chains in automatically decoded values.
 func validateJSONPointerTypes(t reflect.Type, visited map[reflect.Type]bool) error {
 	pending := []reflect.Type{t}
 	for len(pending) > 0 {
@@ -409,7 +407,6 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		types:        make([]reflect.Type, n),
 		classes:      make([]paramClass, n),
 		pathBindable: make([]bool, n),
-		jsonExact:    make([]bool, n),
 		structFields: make([][]structField, n),
 	}
 	visited := make(map[reflect.Type]bool)
@@ -435,7 +432,6 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			}
 			plan.businessIndexes = append(plan.businessIndexes, i)
 			plan.pathBindable[i] = !selfDescribing(t)
-			plan.jsonExact[i] = jsonTypeNeedsExactFilter(t)
 			plan.needsParse = true
 			expansion, err := formPointerExpansion(t, maxFormPointerExpansionSteps, expansionMemo)
 			if err != nil {
@@ -519,7 +515,6 @@ func (p *bindPlan) prepareKeys(names []string) {
 		p.queryKeys = make(requestKeySet)
 	}
 	clear(p.queryKeys)
-	clear(p.jsonKeySet)
 	p.jsonKeys = nil
 	p.jsonKeyTable = nil
 
@@ -532,13 +527,9 @@ func (p *bindPlan) prepareKeys(names []string) {
 			p.queryKeys[name] = struct{}{}
 		}
 		if len(p.businessIndexes) > 1 {
-			if _, exists := p.jsonKeySet[name]; !exists {
-				p.jsonKeys = append(p.jsonKeys, name)
-				if p.jsonKeySet == nil {
-					p.jsonKeySet = make(requestKeySet)
-				}
-				p.jsonKeySet[name] = struct{}{}
-			}
+			// Named Go parameters are unique; missing and blank names were
+			// rejected before this plan was built.
+			p.jsonKeys = append(p.jsonKeys, name)
 		}
 	}
 	p.jsonKeyTable = buildJSONKeyTable(p.jsonKeys)

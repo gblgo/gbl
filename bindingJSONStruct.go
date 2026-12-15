@@ -7,24 +7,20 @@ package gbl
 import (
 	"encoding"
 	"encoding/json"
-	"errors"
 	"reflect"
 	"sync"
 )
 
-// This file holds flat exact decoding plans for structs made only of supported scalars.
-
-// flatExactField describes one scalar field supported by the flat exact decoder.
+// flatExactField describes a scalar or a directly nested record or record list.
 type flatExactField struct {
-	// name is the exact JSON member name accepted for the field.
-	name string
-	// index is the direct field path from the containing struct.
-	index []int
-	// typ is the scalar field type used during decoding.
+	// typ is the field type. Its position in fields is the Go field index.
 	typ reflect.Type
+	// child is non-nil only for records made entirely of supported scalars.
+	child *flatExactPlan
 }
 
-// flatExactPlan describes whether and how a struct can use flat exact decoding.
+// flatExactPlan is immutable after registration. A root may have scalar fields,
+// nested scalar records, and slices of scalar records. Child plans are flat.
 type flatExactPlan struct {
 	// typ is the struct type decoded by this plan.
 	typ reflect.Type
@@ -32,7 +28,7 @@ type flatExactPlan struct {
 	fields []flatExactField
 	// byName maps each exact member name to its index in fields.
 	byName map[string]int
-	// ok reports whether the struct supports the flat exact fast path.
+	// ok is false when the general decoder must handle this type.
 	ok bool
 }
 
@@ -49,9 +45,14 @@ func flatExactPlanOf(t reflect.Type) *flatExactPlan {
 	return actual.(*flatExactPlan)
 }
 
-// computeFlatExactPlan determines whether t consists only of directly supported
-// scalar fields and builds its flat exact decoding plan.
+// computeFlatExactPlan permits a single level of nested scalar records.
 func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
+	return compileObjectPlan(t, true)
+}
+
+// compileObjectPlan rejects recursive shapes, embedding, custom decoders and
+// ambiguous names. Child compilation never enters the root cache recursively.
+func compileObjectPlan(t reflect.Type, allowChildren bool) *flatExactPlan {
 	plan := &flatExactPlan{typ: t}
 	if t == nil || t.Kind() != reflect.Struct || t.NumField() > 64 || hasCustomJSONDecoder(t) ||
 		reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
@@ -75,11 +76,24 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 		if field.Type == reflect.TypeFor[json.Number]() {
 			return &flatExactPlan{typ: t}
 		}
+		var child *flatExactPlan
 		switch field.Type.Kind() {
 		case reflect.Bool, reflect.String,
 			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
 			reflect.Float32, reflect.Float64:
+		case reflect.Struct, reflect.Slice:
+			if !allowChildren {
+				return &flatExactPlan{typ: t}
+			}
+			elem := field.Type
+			if elem.Kind() == reflect.Slice {
+				elem = elem.Elem()
+			}
+			child = compileObjectPlan(elem, false)
+			if !child.ok {
+				return &flatExactPlan{typ: t}
+			}
 		default:
 			return &flatExactPlan{typ: t}
 		}
@@ -88,58 +102,53 @@ func computeFlatExactPlan(t reflect.Type) *flatExactPlan {
 			return &flatExactPlan{typ: t}
 		}
 		plan.byName[name] = len(plan.fields)
-		plan.fields = append(plan.fields, flatExactField{name: name, index: []int{i}, typ: field.Type})
+		plan.fields = append(plan.fields, flatExactField{typ: field.Type, child: child})
 	}
 	plan.ok = true
 	return plan
 }
 
-// decodeJSONExactStruct applies the framework's exact-field binding rules to
-// whole-body and selected-member targets, including containers. It uses the flat
-// scalar decoder when possible, filters keys before standard decoding when that
-// preserves field selection, and uses the identity decoder when key rewriting
-// cannot expose the selected field. A type implementing json.Unmarshaler owns its
-// representation and is decoded by that method without framework field filtering.
-func decodeJSONExactStruct(t reflect.Type, data []byte) (reflect.Value, error) {
-	if t == nil {
-		return reflect.Value{}, errors.New("nil JSON target type")
-	}
-	if value, ok := decodeFlatJSONExactValue(t, data); ok {
-		return value, nil
-	}
-	result := reflect.New(t)
-	if err := unmarshalJSONExact(data, result.Elem()); err != nil {
-		return reflect.Value{}, err
-	}
-	return result.Elem(), nil
+// jsonArgumentPlan resolves reflection and cache lookups once per body route.
+// Containers can require exact matching without supporting flat decoding.
+type jsonArgumentPlan struct {
+	exact bool
+	flat  *flatExactPlan
 }
 
-// decodeFlatJSONExactValue keeps supported structs and pointer chains on the flat exact fast path.
-func decodeFlatJSONExactValue(t reflect.Type, data []byte) (reflect.Value, bool) {
-	if t.Kind() != reflect.Pointer {
-		plan := flatExactPlanOf(t)
-		if !plan.ok {
-			return reflect.Value{}, false
+// planJSONArgument chooses exact-name filtering and an optional record decoder at startup.
+func planJSONArgument(t reflect.Type) jsonArgumentPlan {
+	plan := jsonArgumentPlan{exact: jsonTypeNeedsExactFilter(t)}
+	if plan.exact {
+		if terminal, ok := derefType(t); ok && terminal.Kind() == reflect.Struct {
+			if flat := flatExactPlanOf(terminal); flat.ok {
+				plan.flat = flat
+			}
 		}
-		value := reflect.New(t).Elem()
-		if !decodeFlatJSONInto(plan, data, value) {
-			return reflect.Value{}, false
+	}
+	return plan
+}
+
+// decodeExact tries a planned object decode first. If the fast path stops
+// partway through, the fallback must see a clean target, including nil pointers.
+func (plan jsonArgumentPlan) decodeExact(t reflect.Type, data []byte) (reflect.Value, error) {
+	var dst reflect.Value
+	if plan.flat != nil {
+		outer, elem := flatExactTarget(t)
+		if decodeFlatJSONInto(plan.flat, data, elem) {
+			return outer, nil
 		}
-		return value, true
+		if t.Kind() == reflect.Struct {
+			outer.SetZero()
+			dst = outer
+		}
 	}
-	terminal, ok := derefType(t)
-	if !ok || terminal.Kind() != reflect.Struct {
-		return reflect.Value{}, false
+	if !dst.IsValid() {
+		dst = reflect.New(t).Elem()
 	}
-	plan := flatExactPlanOf(terminal)
-	if !plan.ok {
-		return reflect.Value{}, false
+	if err := unmarshalJSONExact(data, dst); err != nil {
+		return reflect.Value{}, err
 	}
-	outer, element := flatExactTarget(t)
-	if !decodeFlatJSONInto(plan, data, element) {
-		return reflect.Value{}, false
-	}
-	return outer, true
+	return dst, nil
 }
 
 // flatExactTarget allocates the pointer chain of t around its element and returns
@@ -163,9 +172,9 @@ func flatExactTarget(t reflect.Type) (reflect.Value, reflect.Value) {
 	return outer, element
 }
 
-// decodeFlatJSONInto decodes one supported flat object into result and reports false
-// for standard fallback. Members absent from data keep whatever result already holds,
-// so repeated occurrences merge the way encoding/json merges them.
+// decodeFlatJSONInto merges one supported object into result. Absent members
+// retain their values. On failure, callers must discard the partial result
+// and replay the entire input (including earlier occurrences) on a clean target.
 func decodeFlatJSONInto(plan *flatExactPlan, data []byte, result reflect.Value) bool {
 	parser := jsonExactParser{data: data}
 	parser.index = skipJSONSpace(data, 0)
