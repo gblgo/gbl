@@ -19,6 +19,11 @@ func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 		parser := jsonExactParser{data: data, index: skipJSONSpace(data, 0)}
 		parser.validValue(terminal)
 		if parser.changed && json.Valid(data) {
+			// The identity decoder reads the original, validated input. If the
+			// first mismatch already requires it, skip the entire rewrite pass.
+			if parser.direct {
+				return data, true
+			}
 			return filterExactJSONValue(data, terminal, parser.discardStart)
 		}
 	}
@@ -30,7 +35,8 @@ func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 // scalar, custom-decoder and shape-mismatched values are copied once into one
 // shared buffer. Every exact member occurrence retains its order, so the
 // standard decoder still reports a type error in an earlier duplicate even when
-// a later duplicate has a valid value.
+// a later duplicate has a valid value. A hidden field anywhere in the tree
+// stops the rewrite and selects the identity decoder on the original input.
 func filterExactJSONValue(data []byte, t reflect.Type, discardStart int) ([]byte, bool) {
 	t, ok := derefType(t)
 	if !ok || hasCustomJSONDecoder(t) {
@@ -61,12 +67,14 @@ func filterExactJSONValue(data []byte, t reflect.Type, discardStart int) ([]byte
 	}
 	var out bytes.Buffer
 	out.Grow(capacity)
-	parser.value(t, &out)
-	return out.Bytes(), parser.direct
+	if parser.value(t, &out) {
+		return data, true
+	}
+	return out.Bytes(), false
 }
 
-// value consumes one value, recursing directly into matching known containers.
-// Scalar, custom-decoder and shape-mismatched values are retained verbatim.
+// value writes one filtered value. It returns true only when a hidden member
+// requires the identity decoder and the caller must discard the partial output.
 func (p *jsonExactParser) value(t reflect.Type, out *bytes.Buffer) bool {
 	if p.index == len(p.data) || t == nil {
 		return false
@@ -102,7 +110,7 @@ func (p *jsonExactParser) value(t reflect.Type, out *bytes.Buffer) bool {
 }
 
 // object consumes an object, filtering struct members or retaining every map
-// member while recursively handling its values.
+// member. A hidden field stops all enclosing rewrites immediately.
 func (p *jsonExactParser) object(
 	t reflect.Type,
 	fields map[string]*jsonFieldCandidate,
@@ -113,7 +121,6 @@ func (p *jsonExactParser) object(
 	out.WriteByte('{')
 	p.index = skipJSONSpace(p.data, p.index)
 	first := true
-	changed := false
 	for p.index < len(p.data) && p.data[p.index] != '}' {
 		rawKey, escaped := p.scanKey()
 		p.index = skipJSONSpace(p.data, p.index)
@@ -126,18 +133,18 @@ func (p *jsonExactParser) object(
 			field, found := jsonFieldByKey(fields, rawKey, escaped)
 			exists = found
 			if found {
+				if field.direct {
+					return true
+				}
 				fieldType = field.typ
 				if field.rewrite {
 					rawKey = field.jsonKey
-					changed = true
-					p.direct = p.direct || field.direct
 				}
 			}
 		} else {
 			fieldType = t.Elem()
 		}
 		if !exists {
-			changed = true
 			p.discardRawValue()
 		} else {
 			if !first {
@@ -146,7 +153,7 @@ func (p *jsonExactParser) object(
 			out.Write(rawKey)
 			out.WriteByte(':')
 			if p.value(fieldType, out) {
-				changed = true
+				return true
 			}
 			first = false
 		}
@@ -158,23 +165,22 @@ func (p *jsonExactParser) object(
 	}
 	p.index++
 	out.WriteByte('}')
-	return changed
+	return false
 }
 
-// array consumes an array and recursively handles each element.
+// array writes each element until a hidden member forces a direct decode.
 func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 	p.index++
 	out.WriteByte('[')
 	p.index = skipJSONSpace(p.data, p.index)
 	first := true
-	changed := false
 	for p.index < len(p.data) && p.data[p.index] != ']' {
 		if !first {
 			out.WriteByte(',')
 		}
 		first = false
 		if p.value(elem, out) {
-			changed = true
+			return true
 		}
 		p.index = skipJSONSpace(p.data, p.index)
 		if p.index < len(p.data) && p.data[p.index] == ',' {
@@ -183,7 +189,7 @@ func (p *jsonExactParser) array(elem reflect.Type, out *bytes.Buffer) bool {
 	}
 	p.index++
 	out.WriteByte(']')
-	return changed
+	return false
 }
 
 // scanKey expects validated JSON at a string start; it consumes the string and reports escapes.

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -55,7 +56,19 @@ type jsonIdentityDecoder struct {
 	saved      error
 	structName string
 	fieldPath  string
+	// probeData is reused only within this decode, never across requests.
+	probeData []byte
 }
+
+// A single-value Unmarshal cannot tell us whether encoding/json would have
+// continued after an error in an object. Wrap just that value with a trailing
+// End marker. These names are private to the wrapper, never request keys.
+const (
+	jsonProbeValue  = "Value"
+	jsonProbeEnd    = "End"
+	jsonProbePrefix = `{"` + jsonProbeValue + `":`
+	jsonProbeSuffix = `,"` + jsonProbeEnd + `":null}`
+)
 
 // jsonIdentityProbe records whether decoding continued past the preceding field.
 type jsonIdentityProbe bool
@@ -72,16 +85,17 @@ type jsonIdentityError struct{ err error }
 // UnmarshalJSON returns the original error unchanged.
 func (e *jsonIdentityError) UnmarshalJSON([]byte) error { return e.err }
 
-// customError probes whether encoding/json would continue instead of classifying error types.
+// customError replays only the error, never the user's decoder. The legacy
+// and jsonv2 implementations can differ on whether decoding continues.
 func (d *jsonIdentityDecoder) customError(err error) error {
 	if err == nil {
 		return nil
 	}
 	probe := struct {
-		Value jsonIdentityError `json:"v"`
-		End   jsonIdentityProbe `json:"e"`
+		Value jsonIdentityError
+		End   jsonIdentityProbe
 	}{Value: jsonIdentityError{err}}
-	_ = json.Unmarshal([]byte(`{"v":null,"e":null}`), &probe)
+	_ = json.Unmarshal([]byte(jsonProbePrefix+"null"+jsonProbeSuffix), &probe)
 	if !probe.End {
 		return err
 	}
@@ -103,13 +117,13 @@ func jsonIdentityLeafType(t reflect.Type, quoted bool) reflect.Type {
 	if cached, ok := jsonIdentityLeafCache.Load(key); ok {
 		return cached.(reflect.Type)
 	}
-	tag := reflect.StructTag(`json:"v"`)
+	var tag reflect.StructTag
 	if quoted {
-		tag = `json:"v,string"`
+		tag = `json:",string"`
 	}
 	wrapper := reflect.StructOf([]reflect.StructField{
-		{Name: "Value", Type: t, Tag: tag},
-		{Name: "End", Type: reflect.TypeFor[jsonIdentityProbe](), Tag: `json:"e"`},
+		{Name: jsonProbeValue, Type: t, Tag: tag},
+		{Name: jsonProbeEnd, Type: reflect.TypeFor[jsonIdentityProbe]()},
 	})
 	actual, _ := jsonIdentityLeafCache.LoadOrStore(key, wrapper)
 	return actual.(reflect.Type)
@@ -160,22 +174,34 @@ func (d *jsonIdentityDecoder) leaf(raw []byte, dst reflect.Value, quoted bool, o
 			return d.customError(json.Unmarshal([]byte(text), dst.Addr().Interface()))
 		}
 	}
+	return d.decodeWrapped(raw, dst, quoted, offset)
+}
+
+// decodeWrapped delegates uncommon values and type mismatches to encoding/json.
+// Seed Value with the current field to preserve null and duplicate-key semantics.
+func (d *jsonIdentityDecoder) decodeWrapped(raw []byte, dst reflect.Value, quoted bool, offset int) error {
 	wrapper := reflect.New(jsonIdentityLeafType(dst.Type(), quoted))
-	wrapper.Elem().Field(0).Set(dst)
-	data := make([]byte, 0, len(raw)+16)
-	data = append(data, `{"v":`...)
+	value := wrapper.Elem().Field(0)
+	value.Set(dst)
+	data := slices.Grow(d.probeData[:0], len(jsonProbePrefix)+len(raw)+len(jsonProbeSuffix))
+	data = append(data, jsonProbePrefix...)
 	data = append(data, raw...)
-	data = append(data, `,"e":null}`...)
+	data = append(data, jsonProbeSuffix...)
+	d.probeData = data
 	err := json.Unmarshal(data, wrapper.Interface())
-	dst.Set(wrapper.Elem().Field(0))
+	dst.Set(value)
 	// The trailing probe preserves the standard decoder's error continuation rules.
-	if !wrapper.Elem().Field(1).Bool() {
+	if err == nil || !wrapper.Elem().Field(1).Bool() {
 		return err
 	}
 	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-		// Remove the five-byte '{"v":' prefix and restore the original input offset and field path.
-		typeErr.Offset += int64(offset - 5)
-		typeErr.Field = strings.TrimPrefix(strings.TrimPrefix(typeErr.Field, "v"), ".")
+		// Report the original request location, excluding the wrapper key.
+		typeErr.Offset += int64(offset - len(jsonProbePrefix))
+		if typeErr.Field == jsonProbeValue {
+			typeErr.Field = ""
+		} else {
+			typeErr.Field = strings.TrimPrefix(typeErr.Field, jsonProbeValue+".")
+		}
 		if d.fieldPath != "" {
 			if typeErr.Field != "" {
 				typeErr.Field = d.fieldPath + "." + typeErr.Field
@@ -231,7 +257,16 @@ func (d *jsonIdentityDecoder) valueInto(dst reflect.Value, quoted bool) error {
 			return d.arrayInto(dst)
 		}
 	default:
-		return d.rawInto(dst, false)
+		// Custom and quoted values were dispatched above. json.Number looks
+		// like a string but has its own decoding rules. On overflow or a type
+		// mismatch, rewind so encoding/json can report the original token.
+		if dst.CanSet() && t != reflect.TypeFor[json.Number]() {
+			start := d.index
+			if d.decodeFlatScalar(t, dst) {
+				return nil
+			}
+			d.index = start
+		}
 	}
 	return d.rawInto(dst, false)
 }

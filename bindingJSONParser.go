@@ -380,6 +380,7 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jso
 			if found {
 				if field.rewrite {
 					p.changed = true
+					p.direct = field.direct
 					return false
 				}
 				fieldType = field.typ
