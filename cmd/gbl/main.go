@@ -51,7 +51,7 @@ func main() {
 		if errors.As(err, &exit) && exit.ExitCode() > 0 {
 			os.Exit(exit.ExitCode())
 		}
-		_, _ = fmt.Fprintln(os.Stderr, "gbl:", err)
+		fmt.Fprintln(os.Stderr, "gbl:", err)
 		os.Exit(1)
 	}
 }

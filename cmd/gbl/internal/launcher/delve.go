@@ -78,5 +78,5 @@ func findDelve() (string, error) {
 			}
 		}
 	}
-	return "", errors.New("Delve not found: install dlv with the Go extension or set GBL_DLV to its absolute path")
+	return "", errors.New("delve not found: install dlv with the Go extension or set GBL_DLV to its absolute path")
 }
