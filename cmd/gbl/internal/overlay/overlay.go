@@ -7,6 +7,7 @@ package overlay
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 // Run keeps generated inputs private to one invocation. In particular, two
 // tests running with different build tags cannot overwrite each other's routes.
 // The Go tool owns the output streams, including the test explorer's JSON.
-func Run(goTool, action string, args []string, src []byte) error {
+func Run(goTool, action string, args []string, src []byte, cover *Coverage) error {
 	params := []string{action}
 	if len(src) > 0 {
 		dir, err := os.MkdirTemp("", "gbl-routes-*")
@@ -28,24 +29,31 @@ func Run(goTool, action string, args []string, src []byte) error {
 			return err
 		}
 		defer os.RemoveAll(dir)
-		manifest, err := write(dir, src, action == "test")
+		manifest, err := Write(dir, src, action == "test")
 		if err != nil {
 			return err
 		}
 		params = append(params, "-overlay="+manifest)
+		if cover != nil {
+			flag, err := cover.flag(manifest)
+			if err != nil {
+				return err
+			}
+			// The last -toolexec takes precedence. Insert the composed
+			// wrapper after the original option and before package targets.
+			params = append(params, args[:cover.After]...)
+			params = append(params, flag)
+			args = args[cover.After:]
+		}
 	}
 	cmd := exec.Command(goTool, append(params, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
-// Write only adds a virtual file. Real source paths and line numbers
-// remain intact for startup parameter lookup and for debuggers.
-func Write(dir string, src []byte) (string, error) {
-	return write(dir, src, false)
-}
-
-func write(dir string, src []byte, test bool) (string, error) {
+// Write publishes the manifest last. A build that has already read it keeps
+// its immutable source even when a later GoLand launch changes the routes.
+func Write(dir string, src []byte, test bool) (string, error) {
 	if len(src) == 0 {
 		// An IDE build still passes -overlay after the last route is removed.
 		return publishOverlay(dir, map[string]string{})
@@ -70,7 +78,7 @@ func write(dir string, src []byte, test bool) (string, error) {
 			return "", err
 		}
 	}
-	file := filepath.Join(dir, "routes.go")
+	file := filepath.Join(dir, fmt.Sprintf("routes-%x.go", sha256.Sum256(src)))
 	if err = ReplaceFile(file, src); err != nil {
 		return "", err
 	}

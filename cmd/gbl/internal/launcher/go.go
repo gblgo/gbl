@@ -12,9 +12,8 @@ import (
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
-// runGo is the workspace's go.alternateTools.go entry. Pass IDE probes, builds
-// and subpackage tests straight through. Only the main package can receive
-// GBL's generated init function.
+// runGo is the workspace's go.alternateTools.go entry. Only go test
+// invocations launched from the workspace root can receive a route overlay.
 func runGo(args []string) error {
 	goTool, err := exec.LookPath("go")
 	if err != nil {
@@ -36,9 +35,13 @@ func runGo(args []string) error {
 	if len(src) == 0 {
 		return startTool(goTool, args)
 	}
-	return overlay.Run(goTool, "test", args[1:], src)
+	return overlay.Run(goTool, "test", args[1:], src, nil)
 }
 
+// inTestRoot checks whether GBL_TEST_ROOT and the working directory refer
+// to the same directory, regardless of path spelling. If the variable is
+// unset, either lookup fails, or the directories differ, runGo forwards
+// the original command without generating routes.
 func inTestRoot(root string) bool {
 	if root == "" {
 		return false

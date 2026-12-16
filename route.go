@@ -12,28 +12,11 @@ import (
 	"runtime"
 	"strings"
 	"time"
-	"unicode"
+
+	"github.com/gblgo/gbl/internal/routepath"
 )
 
-// isGoIdentifier reports whether s is a valid, non-keyword Go identifier: a
-// letter or underscore first, then letters, digits or underscores. Path
-// parameter names bind handler arguments by name, so anything else could never
-// match. Go keywords are lexically identifier-shaped but cannot be parameter
-// names, so they are rejected here as well.
-func isGoIdentifier(s string) bool {
-	if s == empty || token.Lookup(s).IsKeyword() {
-		return false
-	}
-	for i, r := range s {
-		switch {
-		case r == '_' || unicode.IsLetter(r):
-		case i > 0 && unicode.IsDigit(r):
-		default:
-			return false
-		}
-	}
-	return true
-}
+func isGoIdentifier(s string) bool { return token.IsIdentifier(s) }
 
 // httpMethod is the internal enum of supported HTTP verbs, indexed against
 // methodNames and the per-method route trees. Its values are unexported, and it
@@ -41,8 +24,7 @@ func isGoIdentifier(s string) bool {
 type httpMethod uint8
 
 // Constants used only by this file: the wire spelling of each method, shared
-// between the names table and methodOf switch so a new verb is written once,
-// and the path parameter braces.
+// between the names table and methodOf switch so a new verb is written once.
 const (
 	// nameMethodGet is the wire spelling of GET shared by methodNames and methodOf.
 	nameMethodGet = "GET"
@@ -58,10 +40,6 @@ const (
 	nameMethodDelete = "DELETE"
 	// nameMethodOptions is the wire spelling of OPTIONS.
 	nameMethodOptions = "OPTIONS"
-	// leftCurlyBrace opens a named path parameter, as in /user/{id}.
-	leftCurlyBrace = "{"
-	// rightCurlyBrace closes a named path parameter.
-	rightCurlyBrace = "}"
 )
 
 // methodNames holds the wire spelling of every supported method, indexed by
@@ -174,75 +152,15 @@ type routeHandler struct {
 // startup; the reason is logged through the engine before the panic, so a bad
 // registration stays explainable after deploy.
 func (e *engine) dealPath(path string) ([]segmentMeta, string) {
-	path = strings.TrimSpace(path)
-	if path == empty {
-		e.failStartup("when registering a route, the path cannot be empty")
-	}
-
-	parts, ok := splitPathIntoLimited(nil, path)
-	if !ok {
-		e.failStartup(fmt.Sprintf(
-			"when registering a route, the path cannot exceed %d segments",
-			maxRoutePathSegments,
-		))
+	parts, err := routepath.Parse(path)
+	if err != nil {
+		e.failStartup("when registering a route, " + err.Error())
 	}
 	segmentMetas := make([]segmentMeta, 0, len(parts))
-	// paramNames tracks names already claimed by dynamic segments in this path.
-	var paramNames map[string]struct{}
-
 	for _, part := range parts {
-		meta := segmentMeta{segment: part}
-		switch {
-		case strings.HasPrefix(part, colon):
-			if len(part) == 1 ||
-				strings.ContainsAny(part[1:], colon+leftCurlyBrace+rightCurlyBrace) {
-				e.failStartup("when registering a route, a ':' parameter marker must lead a segment " +
-					"and appear once, so the path cannot be '/:' or '/::' or '/:id:id'")
-			}
-			meta.isVar = true
-			meta.paramName = part[1:]
-		case strings.ContainsAny(part, leftCurlyBrace+rightCurlyBrace):
-			if len(part) < 3 || part[0] != '{' || part[len(part)-1] != '}' ||
-				strings.ContainsAny(part[1:len(part)-1], leftCurlyBrace+rightCurlyBrace) {
-				e.failStartup("when registering a route, a '{name}' parameter marker must wrap the " +
-					"whole segment, so the path cannot be '/{}' or '/{id' or '/{{id}}' " +
-					"or '/v1{id}'")
-			}
-			meta.isVar = true
-			meta.paramName = part[1 : len(part)-1]
-		}
-
-		// The name has to be usable as a Go parameter name, or it could never
-		// match any handler argument: a keyword or a name carrying characters Go
-		// identifiers forbid would register silently and bind the zero value on
-		// every request. The blank identifier is rejected for the same reason:
-		// a handler parameter named "_" has no usable name, so nothing can bind it.
-		if meta.isVar {
-			if !isGoIdentifier(meta.paramName) {
-				e.failStartup("when registering a route, the parameter name in '/" + part +
-					"' must be a valid Go identifier, like ':id' or '{id}'; Go keywords are not allowed")
-			}
-			if meta.paramName == blankIdentifier {
-				e.failStartup("when registering a route, the parameter name in '/" + part +
-					"' cannot be the blank identifier '_', because no handler parameter can bind it")
-			}
-			if paramNames == nil {
-				paramNames = make(map[string]struct{})
-			}
-			if _, exists := paramNames[meta.paramName]; exists {
-				e.failStartup("when registering a route, the parameter name '" + meta.paramName +
-					"' appears more than once; each path position needs a distinct name")
-			}
-			paramNames[meta.paramName] = struct{}{}
-		}
-
-		segmentMetas = append(segmentMetas, meta)
+		name := routepath.Param(part)
+		segmentMetas = append(segmentMetas, segmentMeta{segment: part, paramName: name, isVar: name != ""})
 	}
-
-	if len(segmentMetas) == 0 {
-		e.failStartup("when registering a route, the path cannot be empty or '/'")
-	}
-
 	return segmentMetas, slash + strings.Join(parts, slash)
 }
 

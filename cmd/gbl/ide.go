@@ -28,7 +28,7 @@ const runConfig = `<component name="ProjectRunConfigurationManager">
     <kind value="DIRECTORY" />
     <directory value="$PROJECT_DIR$" />
     <method v="2">
-      <option name="GoBeforeRunTask" enabled="true" command="run ` + framework + `/cmd/gbl prepare" />
+      <option name="GoBeforeRunTask" enabled="true" command="run ` + framework + `/cmd/gbl %s" />
     </method>
   </configuration>
 </component>
@@ -91,9 +91,22 @@ func planIDE() ([]ideFile, error) {
 		return nil, err
 	}
 	dir := cachePath(project)
+	// Each GoLand configuration uses a fixed manifest. Give Run and Test
+	// separate paths and request one active launch per configuration. Only
+	// upgrade exact copies generated before the split.
+	config := func(file, name, kind, factory, suffix, action string) ideFile {
+		render := func(dir, command string) string {
+			return fmt.Sprintf(runConfig, name, kind, factory, escaped.String(), dir, command)
+		}
+		return ideFile{
+			name:     file,
+			content:  strings.Replace(render(dir+suffix, action), "<configuration ", `<configuration singleton="true" `, 1),
+			previous: render(dir, "prepare"),
+		}
+	}
 	files := []ideFile{
-		{name: "GBL.run.xml", content: fmt.Sprintf(runConfig, "GBL", "GoApplicationRunConfiguration", "Go Application", escaped.String(), dir)},
-		{name: "GBL_Test.run.xml", content: fmt.Sprintf(runConfig, "GBL Test", "GoTestRunConfiguration", "Go Test", escaped.String(), dir)},
+		config("GBL.run.xml", "GBL", "GoApplicationRunConfiguration", "Go Application", "", "prepare"),
+		config("GBL_Test.run.xml", "GBL Test", "GoTestRunConfiguration", "Go Test", "/test", "prepare-test"),
 	}
 	return planIDEFiles(".run", files)
 }
@@ -198,12 +211,16 @@ func writeIDEFiles(dir string, files []ideFile) error {
 
 // prepareIDE is the before-launch task. It only refreshes build inputs and
 // never installs tools or modifies user settings.
-func prepareIDE(src []byte) error {
-	_, err := refreshOverlay(src)
+func prepareIDE(src []byte, test bool) error {
+	subdivide := ""
+	if test {
+		subdivide = "test"
+	}
+	_, err := refreshOverlay(src, subdivide, test)
 	return err
 }
 
-func refreshOverlay(src []byte) (string, error) {
+func refreshOverlay(src []byte, subdivide string, test bool) (string, error) {
 	project, err := os.Getwd()
 	if err != nil {
 		return "", err
@@ -212,9 +229,9 @@ func refreshOverlay(src []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(home, cachePath(project))
+	dir := filepath.Join(home, cachePath(project), subdivide)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
-	return overlay.Write(dir, src)
+	return overlay.Write(dir, src, test)
 }

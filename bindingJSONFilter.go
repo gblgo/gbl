@@ -10,64 +10,28 @@ import (
 	"reflect"
 )
 
-// filterJSONExactForType validates data and applies exact-field filtering for
-// struct targets. It leaves types with a custom JSON decoder untouched because
-// that decoder owns key matching and unknown-field behavior.
+// filterJSONExactForType returns the bytes to decode and whether to use the
+// identity decoder. A hidden field requires identity decoding of the original,
+// validated input. Otherwise, encoding/json decodes the original or rewritten
+// bytes. The scan can stop early, so callers must still check for syntax errors.
 func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 	terminal, ok := derefType(t)
-	if ok && !hasCustomJSONDecoder(terminal) {
-		parser := jsonExactParser{data: data, index: skipJSONSpace(data, 0)}
-		parser.validValue(terminal)
-		if parser.changed && json.Valid(data) {
-			// The identity decoder reads the original, validated input. If the
-			// first mismatch already requires it, skip the entire rewrite pass.
-			if parser.direct {
-				return data, true
-			}
-			return filterExactJSONValue(data, terminal, parser.discardStart)
-		}
-	}
-	return data, false
-}
-
-// filterExactJSONValue rewrites an already validated value in O(N) time. Known
-// containers recurse directly instead of being skipped and then scanned again;
-// scalar, custom-decoder and shape-mismatched values are copied once into one
-// shared buffer. Every exact member occurrence retains its order, so the
-// standard decoder still reports a type error in an earlier duplicate even when
-// a later duplicate has a valid value. A hidden field anywhere in the tree
-// stops the rewrite and selects the identity decoder on the original input.
-func filterExactJSONValue(data []byte, t reflect.Type, discardStart int) ([]byte, bool) {
-	t, ok := derefType(t)
-	if !ok || hasCustomJSONDecoder(t) {
+	if !ok || hasCustomJSONDecoder(terminal) {
 		return data, false
 	}
-	parser := jsonExactParser{data: data}
-	parser.index = skipJSONSpace(data, 0)
-	switch t.Kind() {
-	case reflect.Struct, reflect.Map:
-		if parser.index == len(data) || data[parser.index] != '{' {
-			return data, false
-		}
-	case reflect.Array, reflect.Slice:
-		if t.Elem().Kind() == reflect.Uint8 ||
-			parser.index == len(data) ||
-			data[parser.index] != '[' {
-			return data, false
-		}
-	default:
-		return data, false
+	start := skipJSONSpace(data, 0)
+	parser := jsonExactParser{data: data, index: start}
+	parser.validValue(terminal)
+	if !parser.changed || parser.direct {
+		return data, parser.direct
 	}
 
-	capacity := len(data)
-	if discardStart != 0 && capacity > 4<<10 {
-		parser.discardStart = discardStart
-		parser.discardEnd = skipJSONValueEnd(data, discardStart)
-		capacity -= parser.discardEnd - discardStart
-	}
+	// Small inputs rewrite immediately. For large inputs the scan has
+	// already ruled out hidden fields and measured discarded values.
+	parser.index = start
 	var out bytes.Buffer
-	out.Grow(capacity)
-	if parser.value(t, &out) {
+	out.Grow(len(data) - parser.discardBytes)
+	if parser.value(terminal, &out) {
 		return data, true
 	}
 	return out.Bytes(), false
@@ -76,7 +40,8 @@ func filterExactJSONValue(data []byte, t reflect.Type, discardStart int) ([]byte
 // value writes one filtered value. It returns true only when a hidden member
 // requires the identity decoder and the caller must discard the partial output.
 func (p *jsonExactParser) value(t reflect.Type, out *bytes.Buffer) bool {
-	if p.index == len(p.data) || t == nil {
+	if p.data[p.index] != '{' && p.data[p.index] != '[' {
+		p.copyRawValue(out)
 		return false
 	}
 	t, ok := derefType(t)
@@ -214,15 +179,15 @@ func (p *jsonExactParser) scanKey() ([]byte, bool) {
 
 // copyRawValue consumes and retains one value without inspecting its target type.
 func (p *jsonExactParser) copyRawValue(out *bytes.Buffer) {
-	end := skipJSONValueEnd(p.data, p.index)
-	out.Write(p.data[p.index:end])
-	p.index = end
+	start := p.index
+	p.discardRawValue()
+	out.Write(p.data[start:p.index])
 }
 
 // discardRawValue consumes one value without retaining it.
 func (p *jsonExactParser) discardRawValue() {
-	if p.discardEnd != 0 && p.index == p.discardStart {
-		p.index = p.discardEnd
+	if p.rawEnd != 0 && p.index == p.rawStart {
+		p.index = p.rawEnd
 		return
 	}
 	p.index = skipJSONValueEnd(p.data, p.index)

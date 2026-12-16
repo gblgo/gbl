@@ -87,6 +87,7 @@ The CLI reports misspellings such as `@GET`, `@post`, and `@scan` with the sourc
 recursively under the application directory in the same module. There is no
 required folder or filename suffix. Go build constraints apply. Test files,
 dependencies, nested modules, and other main packages are excluded.
+GBL skips `internal` packages that the main package cannot import.
 
 **With `@Scan`**, GBL scans the entire main package plus files matching
 any listed rule. For example, replace the `main` function above with this one.
@@ -116,6 +117,8 @@ double-quoted rules. Paths are relative to the main package. Use `/` on all
 platforms. Directory and file names are **case-sensitive even on Windows**.
 A missing or incorrectly cased directory such as `"Controller"` instead of
 `"controller"` causes an error. Filename patterns can match zero files.
+If `@Scan` selects a handler in an `internal` package the main package
+cannot import, the CLI reports an error.
 
 ## GBL CLI
 
@@ -138,12 +141,19 @@ For another project, run `gbl init` or `gbl init --vscode` once to create
 its local editor configuration in `.run/` or `.vscode/`. Adding routes or
 changing `@Scan` requires no further setup. VS Code debugging requires Delve.
 
+If you set up GoLand with an earlier version of GBL, run `gbl init` again
+to update the generated configurations. GBL won't overwrite customized files.
+
 ### Everyday commands
+
+Use package paths such as `.` or `./...` with `gbl build` and `gbl test`.
+Individual `.go` files are unsupported.
 
 | Task | With the shortcut | Without setup |
 | --- | --- | --- |
 | Start the app | `gbl run` | `go run github.com/gblgo/gbl/cmd/gbl run` |
 | Run tests | `gbl test ./...` | `go run github.com/gblgo/gbl/cmd/gbl test ./...` |
+| Run tests with coverage | `gbl test -cover ./...` | `go run github.com/gblgo/gbl/cmd/gbl test -cover ./...` |
 | Build a binary | `gbl build` | `go run github.com/gblgo/gbl/cmd/gbl build` |
 | Show help | `gbl help` | `go run github.com/gblgo/gbl/cmd/gbl help` |
 

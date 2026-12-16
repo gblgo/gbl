@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // This file holds JSON binding entry points and the identity decoder for hidden members.
@@ -195,7 +196,9 @@ func (d *jsonIdentityDecoder) decodeWrapped(raw []byte, dst reflect.Value, quote
 		return err
 	}
 	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-		// Report the original request location, excluding the wrapper key.
+		// Remove the wrapper prefix and restore the offset within this
+		// argument's JSON. For multiple arguments, each top-level member
+		// has its own offsets starting at the beginning of its value.
 		typeErr.Offset += int64(offset - len(jsonProbePrefix))
 		if typeErr.Field == jsonProbeValue {
 			typeErr.Field = ""
@@ -278,9 +281,30 @@ func (d *jsonIdentityDecoder) rawInto(dst reflect.Value, quoted bool) error {
 	return d.leaf(d.data[start:d.index], dst, quoted, start)
 }
 
-// objectInto matches exact struct names or converts map keys with encoding/json.
-// Unknown members are consumed without changing the destination.
+// mapKey delegates numeric and custom keys to encoding/json, preserving
+// its error offsets and continuation rules for a rejected key.
+func (d *jsonIdentityDecoder) mapKey(t reflect.Type, raw []byte, offset int) (reflect.Value, error) {
+	keyMap := reflect.New(reflect.MapOf(t, reflect.TypeFor[struct{}]())).Elem()
+	keyData := append(append([]byte{'{'}, raw...), `:null}`...)
+	if err := d.leaf(keyData, keyMap, false, offset-1); err != nil {
+		return reflect.Value{}, err
+	}
+	iter := keyMap.MapRange()
+	if !iter.Next() {
+		return reflect.Value{}, nil
+	}
+	return iter.Key(), nil
+}
+
+// objectInto matches exact struct names or converts map keys. Unknown
+// members are consumed without changing the destination.
 func (d *jsonIdentityDecoder) objectInto(dst reflect.Value, fields map[string]*jsonFieldCandidate) error {
+	var stringKey reflect.Value
+	if dst.Kind() == reflect.Map && dst.Type().Key() == reflect.TypeFor[string]() {
+		// SetMapIndex copies the key. Reuse only its addressable slot,
+		// never a string view into the request buffer.
+		stringKey = reflect.New(reflect.TypeFor[string]()).Elem()
+	}
 	d.index = skipJSONSpace(d.data, d.index+1)
 	for d.data[d.index] != '}' {
 		keyStart := d.index
@@ -288,18 +312,27 @@ func (d *jsonIdentityDecoder) objectInto(dst reflect.Value, fields map[string]*j
 		d.index = skipJSONSpace(d.data, d.index)
 		d.index = skipJSONSpace(d.data, d.index+1)
 		if dst.Kind() == reflect.Map {
-			keyMap := reflect.New(reflect.MapOf(dst.Type().Key(), reflect.TypeFor[struct{}]())).Elem()
-			keyData := append(append([]byte{'{'}, rawKey...), `:null}`...)
-			if err := d.leaf(keyData, keyMap, false, keyStart-1); err != nil {
-				return err
+			key := stringKey
+			if key.IsValid() {
+				text := rawKey[1 : len(rawKey)-1]
+				if !escaped && utf8.Valid(text) {
+					key.SetString(string(text))
+				} else if err := json.Unmarshal(rawKey, key.Addr().Interface()); err != nil {
+					return err
+				}
+			} else {
+				var err error
+				key, err = d.mapKey(dst.Type().Key(), rawKey, keyStart)
+				if err != nil {
+					return err
+				}
 			}
-			iter := keyMap.MapRange()
-			if iter.Next() {
+			if key.IsValid() {
 				elem := reflect.New(dst.Type().Elem()).Elem()
 				if err := d.valueInto(elem, false); err != nil {
 					return err
 				}
-				dst.SetMapIndex(iter.Key(), elem)
+				dst.SetMapIndex(key, elem)
 			} else {
 				d.discardRawValue()
 			}

@@ -10,15 +10,22 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
+type scanPlan struct {
+	rules  []*scanRule
+	scanAt token.Position
+}
+
 // setScan reads one @Scan on func main. Parse a Go call so commas, escapes and
 // whitespace inside quoted arguments cannot change how rules are separated.
-func (r *routeSet) setScan(tail string, pos token.Position) error {
+func (r *scanPlan) setScan(tail string, pos token.Position) error {
 	if r.scanAt.IsValid() {
 		return fmt.Errorf("%s: duplicate @Scan (first declared at %s)", pos, r.scanAt)
 	}
@@ -50,10 +57,32 @@ func (r *routeSet) setScan(tail string, pos token.Position) error {
 	return nil
 }
 
+type scanRule struct {
+	*regexp.Regexp
+	target string
+}
+
+// scanTarget restricts go list to the longest fixed directory prefix.
+// Explicitly naming directories normally skipped by ./... would change
+// which packages Go considers, so stop before those segments as well.
+func scanTarget(dirs []string) string {
+	for i, dir := range dirs {
+		if strings.ContainsAny(dir, "*@") || strings.Contains(dir, "...") ||
+			strings.HasPrefix(dir, ".") || strings.HasPrefix(dir, "_") ||
+			dir == "testdata" || dir == "vendor" {
+			if i == 0 {
+				return "./..."
+			}
+			return "./" + strings.Join(dirs[:i], "/") + "/..."
+		}
+	}
+	return "./" + strings.Join(dirs, "/")
+}
+
 // scanPattern compiles a case-sensitive rule against a slash-separated path
 // relative to the application. Bare Go filenames match at any depth. A plain
 // directory includes its whole subtree. ** consumes zero or more directories.
-func scanPattern(rule string, checked map[string]bool) (*regexp.Regexp, error) {
+func scanPattern(rule string, checked map[string]bool) (*scanRule, error) {
 	rule = strings.TrimPrefix(rule, "./")
 	rule = strings.TrimSuffix(rule, "/")
 	if rule == "." {
@@ -101,7 +130,11 @@ func scanPattern(rule string, checked map[string]bool) (*regexp.Regexp, error) {
 		}
 	}
 	pattern.WriteString("$")
-	return regexp.Compile(pattern.String())
+	compiled, err := regexp.Compile(pattern.String())
+	if err != nil {
+		return nil, err
+	}
+	return &scanRule{compiled, scanTarget(parts[:len(parts)-1])}, nil
 }
 
 // checkScanDir checks the spelling returned by the directory, since Stat can
@@ -119,9 +152,41 @@ func checkScanDir(parent, name string) error {
 	return fmt.Errorf("directory %q not found (paths are case-sensitive)", filepath.Join(parent, name))
 }
 
-// matches tests each file only once, even when several rules select it.
-// Without @Scan every eligible file in the application is selected.
-func (r *routeSet) matches(dir, file string) bool {
+// targets removes duplicate and overlapping go list patterns. Filename
+// matching still runs on active files, including for a bare filename rule.
+func (r *scanPlan) targets() []string {
+	if len(r.rules) == 0 {
+		return []string{"./..."}
+	}
+	seen := make(map[string]bool)
+	for _, rule := range r.rules {
+		if rule.target == "./..." {
+			return []string{"./..."}
+		}
+		seen[rule.target] = true
+	}
+	var targets []string
+	for target := range seen {
+		dir := strings.TrimPrefix(strings.TrimSuffix(target, "/..."), "./")
+		covered := false
+		for ; dir != "."; dir = path.Dir(dir) {
+			if scope := "./" + dir + "/..."; target != scope && seen[scope] {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			targets = append(targets, target)
+		}
+	}
+	slices.Sort(targets)
+	return targets
+}
+
+// matches accepts every eligible subpackage file when @Scan is absent.
+// Otherwise, it stops at the first matching rule. scanPackage scans each
+// selected file once, even when several rules match.
+func (r *scanPlan) matches(dir, file string) bool {
 	if len(r.rules) == 0 {
 		return true
 	}
