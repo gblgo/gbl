@@ -17,6 +17,8 @@ import (
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
+const framework = "github.com/gblgo/gbl"
+
 const usage = `Usage: gbl init [--vscode]
        gbl run [build flags] [. program arguments]
        gbl build [go build flags]
@@ -114,7 +116,10 @@ func execute(action string, args []string) error {
 	if err != nil {
 		return err
 	}
-	data, err := discover(flags)
+	test := action == "test" || action == "test-source"
+	// Delve chooses between application and test mode after debug-flags
+	// runs. Avoid in-package test identifiers in either debug mode.
+	data, err := discover(flags, test || action == "debug-flags")
 	if err != nil {
 		return err
 	}
