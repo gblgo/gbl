@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/gblgo/gbl/internal/routepath"
 )
 
 var (
@@ -185,7 +187,7 @@ var segmentPool = sync.Pool{
 const maxPooledPathSegments = 64
 
 // maxRoutePathSegments bounds recursive dynamic-route matching.
-const maxRoutePathSegments = 1024
+const maxRoutePathSegments = routepath.MaxSegments
 
 // releaseSegments clears path references and pools a reasonably sized slice.
 func releaseSegments(bufPool *[]string, segments []string) {
@@ -245,7 +247,7 @@ func appendNormalizedPath(dst []byte, path string) []byte {
 	// Share the request normalization pools to avoid allocations from full
 	// segmentation and string concatenation.
 	bufPool := segmentPool.Get().(*[]string)
-	segments, _ := splitPathIntoLimited((*bufPool)[:0], path)
+	segments, _ := routepath.Split((*bufPool)[:0], path)
 	dst = normalizePathBytes(dst, segments)
 	if len(dst) == 0 {
 		// A path made only of separators normalizes to the root path. Registration
@@ -317,25 +319,6 @@ func releasePathBytes(bufPool *[]byte, buffer []byte) {
 	}
 	*bufPool = buffer[:0]
 	pathBufPool.Put(bufPool)
-}
-
-// splitPathIntoLimited stops before allocating a segment beyond the router
-// maximum depth. The boolean reports whether the whole path fit.
-func splitPathIntoLimited(dst []string, path string) ([]string, bool) {
-	for {
-		for len(path) > 0 && path[0] == '/' {
-			path = path[1:]
-		}
-		if len(path) == 0 {
-			return dst, true
-		}
-		if len(dst) >= maxRoutePathSegments {
-			return dst, false
-		}
-		var segment string
-		segment, path, _ = strings.Cut(path, slash)
-		dst = append(dst, segment)
-	}
 }
 
 // matchRequestNode preserves the exact-static fast path while ensuring every
