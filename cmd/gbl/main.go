@@ -82,18 +82,20 @@ func splitRun(args []string) (build, program []string) {
 }
 
 // execute waits for the Go command before releasing its temporary inputs.
+//
+// GoLand calls prepare and prepare-test to refresh separate application
+// and test manifests on disk. The VS Code adapters read stdout directly.
+// debug-flags prints GOFLAGS for Delve, and test-source writes Go source
+// for the test overlay. Both leave stdout empty when no routes are generated.
+// Keep diagnostics on stderr so they stay out of the generated flags and source.
 func execute(action string, args []string) error {
 	var program []string
 	switch action {
 	case "init":
 		return initializeProject(args, addUserPath)
-	case "prepare":
+	case "prepare", "prepare-test", "debug-flags":
 		if len(args) != 0 {
-			return errors.New("prepare takes no arguments")
-		}
-	case "debug-flags":
-		if len(args) != 0 {
-			return errors.New("debug-flags takes no arguments")
+			return fmt.Errorf("%s takes no arguments", action)
 		}
 	case "run":
 		args, program = splitRun(args)
@@ -109,22 +111,20 @@ func execute(action string, args []string) error {
 	if err != nil {
 		return err
 	}
-	test := action == "test" || action == "test-source"
+	test := action == "test" || action == "test-source" || action == "prepare-test"
 	// Delve chooses between application and test mode after debug-flags
 	// runs. Avoid in-package test identifiers in either debug mode.
 	data, err := discover(flags, test || action == "debug-flags")
 	if err != nil {
 		return err
 	}
-	if action == "prepare" {
-		return prepareIDE(data)
-	}
-	if action == "debug-flags" {
+	switch action {
+	case "prepare", "prepare-test":
+		return prepareIDE(data, test)
+	case "debug-flags":
 		return printDebugFlags(data, strings.TrimSpace(string(defaults)))
-	}
-	if action == "test-source" {
-		// The VS Code launcher asks the application's module for the active
-		// routes, then runs go test directly to preserve its exit status.
+	case "test-source":
+		// The VS Code launcher runs go test directly to preserve its exit status.
 		_, err := os.Stdout.Write(data)
 		return err
 	}

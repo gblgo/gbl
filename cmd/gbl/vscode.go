@@ -5,6 +5,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,12 @@ func planVSCode(adapter string) ([]ideFile, string, error) {
 	return files, "VS Code: existing files preserved. Open .vscode/GBL.code-workspace to enable Run Test and Debug Test.", err
 }
 
+// Delve accepts a dynamic manifest path. A concurrent launch with different
+// build tags must not change it before Go opens the file.
+func debugManifest(src []byte) (string, error) {
+	return refreshOverlay(src, fmt.Sprintf("debug/%x", sha256.Sum256(src)), false)
+}
+
 // printDebugFlags is called by the VS Code launcher before starting Delve.
 // Quote the whole flag (Go's GOFLAGS syntax) to preserve spaces in home paths.
 // An empty result tells the launcher to leave its environment unchanged.
@@ -89,7 +96,7 @@ func printDebugFlags(src []byte, defaults string) error {
 	if len(src) == 0 {
 		return nil
 	}
-	path, err := refreshOverlay(src)
+	path, err := debugManifest(src)
 	if err != nil {
 		return err
 	}
