@@ -3,7 +3,8 @@
 // license that can be found in the LICENSE file.
 
 // Command gbl runs the Go tool with annotation-based route registration.
-// Run it from the application's main package. It never edits the application's Go files.
+// Run it from the application's main package. Only init installs a launcher
+// and writes IDE configurations. It never edits the application's Go files.
 package main
 
 import (
@@ -16,7 +17,8 @@ import (
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
-const usage = `Usage: gbl run [build flags] [. program arguments]
+const usage = `Usage: gbl init [--vscode]
+       gbl run [build flags] [. program arguments]
        gbl build [go build flags]
        gbl test [go test flags] [./...]
 
@@ -29,6 +31,14 @@ Use // @Get("/users/{id}") above a function. Export it outside the main package.
 Supported verbs: @Get, @Post, @Put, @Patch, @Delete, @Head, @Options.
 Ordinary registrations keep working. Generated Go files stay outside the project.
 Use "gbl run . -port 8080" to pass flags to the application.
+
+Optional one-time setup per application and editor:
+  go run github.com/gblgo/gbl/cmd/gbl init
+  go run github.com/gblgo/gbl/cmd/gbl init --vscode
+Installs a per-user gbl launcher, updates the user PATH if needed and adds
+GoLand configurations in .run. Use init --vscode for VS Code instead, including
+the Go extension's Run Test and Debug Test actions. Debugging requires Delve.
+Each project selects its own GBL version through Go modules.
 `
 
 func main() {
@@ -73,9 +83,26 @@ func splitRun(args []string) (build, program []string) {
 func execute(action string, args []string) error {
 	var program []string
 	switch action {
+	case "init":
+		switch {
+		case len(args) == 0:
+			return initialize(addUserPath)
+		case len(args) == 1 && args[0] == "--vscode":
+			return initializeProject(addUserPath, true)
+		default:
+			return errors.New("usage: gbl init [--vscode]")
+		}
+	case "prepare":
+		if len(args) != 0 {
+			return errors.New("prepare takes no arguments")
+		}
+	case "debug-flags":
+		if len(args) != 0 {
+			return errors.New("debug-flags takes no arguments")
+		}
 	case "run":
 		args, program = splitRun(args)
-	case "test", "build":
+	case "test", "build", "test-source":
 	default:
 		return fmt.Errorf("unknown command %q (use gbl help)", action)
 	}
@@ -89,6 +116,18 @@ func execute(action string, args []string) error {
 	}
 	data, err := discover(flags)
 	if err != nil {
+		return err
+	}
+	if action == "prepare" {
+		return prepareIDE(data)
+	}
+	if action == "debug-flags" {
+		return printDebugFlags(data, strings.TrimSpace(string(defaults)))
+	}
+	if action == "test-source" {
+		// The VS Code launcher asks the application's module for the active
+		// routes, then runs go test directly to preserve its exit status.
+		_, err := os.Stdout.Write(data)
 		return err
 	}
 	if action == "run" {
