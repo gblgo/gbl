@@ -86,14 +86,7 @@ func execute(action string, args []string) error {
 	var program []string
 	switch action {
 	case "init":
-		switch {
-		case len(args) == 0:
-			return initialize(addUserPath)
-		case len(args) == 1 && args[0] == "--vscode":
-			return initializeProject(addUserPath, true)
-		default:
-			return errors.New("usage: gbl init [--vscode]")
-		}
+		return initializeProject(args, addUserPath)
 	case "prepare":
 		if len(args) != 0 {
 			return errors.New("prepare takes no arguments")
