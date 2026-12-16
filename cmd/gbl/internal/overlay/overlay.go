@@ -21,7 +21,7 @@ import (
 // Run keeps generated inputs private to one invocation. In particular, two
 // tests running with different build tags cannot overwrite each other's routes.
 // The Go tool owns the output streams, including the test explorer's JSON.
-func Run(goTool, action string, args []string, src []byte) error {
+func Run(goTool, action string, args []string, src []byte, cover *Coverage) error {
 	params := []string{action}
 	if len(src) > 0 {
 		dir, err := os.MkdirTemp("", "gbl-routes-*")
@@ -34,6 +34,17 @@ func Run(goTool, action string, args []string, src []byte) error {
 			return err
 		}
 		params = append(params, "-overlay="+manifest)
+		if cover != nil {
+			flag, err := cover.flag(manifest)
+			if err != nil {
+				return err
+			}
+			// The last -toolexec takes precedence. Insert the composed
+			// wrapper after the original option and before package targets.
+			params = append(params, args[:cover.After]...)
+			params = append(params, flag)
+			args = args[cover.After:]
+		}
 	}
 	cmd := exec.Command(goTool, append(params, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

@@ -21,7 +21,7 @@ const framework = "github.com/gblgo/gbl"
 
 const usage = `Usage: gbl init [--vscode]
        gbl run [build flags] [. program arguments]
-       gbl build [go build flags]
+       gbl build [go build flags] [.]
        gbl test [go test flags] [./...]
 
 Run from the main package. By default GBL scans it and all eligible subpackages
@@ -32,6 +32,7 @@ package is always scanned. Paths, filenames and annotations are case-sensitive.
 Use // @Get("/users/{id}") above a function. Export it outside the main package.
 Supported verbs: @Get, @Post, @Put, @Patch, @Delete, @Head, @Options.
 Ordinary registrations keep working. Generated Go files stay outside the project.
+Use package targets for build and test. Named .go files omit generated routes.
 Use "gbl run . -port 8080" to pass flags to the application.
 
 Optional one-time setup per application and editor:
@@ -58,29 +59,6 @@ func main() {
 	}
 }
 
-// splitRun separates Go flags from application arguments. PowerShell functions
-// can consume a standalone "--", so also accept "." and bare positional values.
-func splitRun(args []string) (build, program []string) {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "." || a == "--" {
-			return args[:i], args[i+1:]
-		}
-		if !strings.HasPrefix(a, "-") {
-			return args[:i], args[i:]
-		}
-		// A flag value can itself be a path or a string starting with '-'.
-		// The -flag=value spelling needs no special handling.
-		switch strings.TrimPrefix(a, "-") {
-		case "asmflags", "buildmode", "compiler", "covermode", "coverpkg", "exec",
-			"gccgoflags", "gcflags", "installsuffix", "ldflags", "mod", "modfile",
-			"p", "pgo", "pkgdir", "tags", "toolexec":
-			i++
-		}
-	}
-	return args, nil
-}
-
 // execute waits for the Go command before releasing its temporary inputs.
 //
 // GoLand calls prepare and prepare-test to refresh separate application
@@ -89,17 +67,18 @@ func splitRun(args []string) (build, program []string) {
 // for the test overlay. Both leave stdout empty when no routes are generated.
 // Keep diagnostics on stderr so they stay out of the generated flags and source.
 func execute(action string, args []string) error {
-	var program []string
 	switch action {
+	case "cover-tool":
+		// Go invokes this helper via -toolexec during coverage builds.
+		// Forward the tool's streams without running route discovery again.
+		return overlay.CoverTool(args)
 	case "init":
 		return initializeProject(args, addUserPath)
 	case "prepare", "prepare-test", "debug-flags":
 		if len(args) != 0 {
 			return fmt.Errorf("%s takes no arguments", action)
 		}
-	case "run":
-		args, program = splitRun(args)
-	case "test", "build", "test-source":
+	case "run", "test", "build", "test-source":
 	default:
 		return fmt.Errorf("unknown command %q (use gbl help)", action)
 	}
@@ -107,14 +86,14 @@ func execute(action string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("reading GOFLAGS: %s", err)
 	}
-	flags, err := listFlags(args, string(defaults))
+	flags, err := parseGoArgs(action, args, string(defaults))
 	if err != nil {
 		return err
 	}
 	test := action == "test" || action == "test-source" || action == "prepare-test"
 	// Delve chooses between application and test mode after debug-flags
 	// runs. Avoid in-package test identifiers in either debug mode.
-	data, err := discover(flags, test || action == "debug-flags")
+	data, err := discover(flags.list, test || action == "debug-flags")
 	if err != nil {
 		return err
 	}
@@ -128,50 +107,9 @@ func execute(action string, args []string) error {
 		_, err := os.Stdout.Write(data)
 		return err
 	}
-	if action == "run" {
-		// splitRun returns two slices of the same argv. Keep the first
-		// application argument intact when inserting the package name.
-		args = append(args[:len(args):len(args)], ".")
-		args = append(args, program...)
+	cover, err := flags.coverage(action, data)
+	if err != nil {
+		return err
 	}
-	return overlay.Run("go", action, args, data)
-}
-
-// listFlags mirrors source selection in go list. Go applies GOFLAGS itself.
-// An existing overlay may change handler signatures or add source files, so
-// never replace it with an independently generated view of the application.
-func listFlags(args []string, defaults string) ([]string, error) {
-	for flag := range strings.FieldsSeq(defaults) {
-		key, value, _ := strings.Cut(strings.Trim(flag, "\"'"), "=")
-		if (key == "-overlay" || key == "--overlay") && value != "" {
-			return nil, errors.New("cannot combine a GOFLAGS overlay with generated routes")
-		}
-	}
-	var flags []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "-args" || a == "--args" || a == "--" {
-			break
-		}
-		if !strings.HasPrefix(a, "-") {
-			continue
-		}
-		name, _, assigned := strings.Cut(strings.TrimPrefix(a, "-"), "=")
-		switch strings.TrimPrefix(name, "-") {
-		case "overlay", "C":
-			return nil, fmt.Errorf("unsupported %s, run gbl from the application directory without a custom overlay", a)
-		case "race", "msan", "asan":
-			flags = append(flags, a)
-		case "tags", "mod", "modfile", "compiler":
-			flags = append(flags, a)
-			if !assigned {
-				i++
-				if i >= len(args) {
-					return nil, fmt.Errorf("missing value for %s", a)
-				}
-				flags = append(flags, args[i])
-			}
-		}
-	}
-	return flags, nil
+	return overlay.Run("go", action, flags.args, data, cover)
 }
