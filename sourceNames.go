@@ -184,18 +184,24 @@ func readSourceNames(path string, cutoff time.Time) (map[sourcePosition][]string
 		return nil, fmt.Errorf("%s changed while parsing; rebuild and restart", path)
 	}
 	entries := make(map[sourcePosition][]string)
+	// An optimized single-return handler may have no instruction on its
+	// declaration line. FileLine(Entry()) then points at the return itself.
+	// Defer aliases until declarations with ambiguous positions are marked.
+	type returnSite struct{ site, decl sourcePosition }
+	var returns []returnSite
 	ast.Inspect(file, func(n ast.Node) bool {
 		var typ *ast.FuncType
+		var body *ast.BlockStmt
 		var key sourcePosition
 		switch f := n.(type) {
 		case *ast.FuncDecl:
 			if f.Recv != nil || f.Type.TypeParams != nil || f.Body == nil {
 				return true
 			}
-			typ = f.Type
+			typ, body = f.Type, f.Body
 			key.name = f.Name.Name
 		case *ast.FuncLit:
-			typ = f.Type
+			typ, body = f.Type, f.Body
 		default:
 			return true
 		}
@@ -204,6 +210,15 @@ func readSourceNames(path string, cutoff time.Time) (map[sourcePosition][]string
 			return true
 		}
 		key.line = pos.Line
+		if len(body.List) == 1 {
+			if ret, ok := body.List[0].(*ast.ReturnStmt); ok {
+				retPos := fs.PositionFor(ret.Pos(), false)
+				if retPos.Line != key.line && retPos == fs.PositionFor(ret.Pos(), true) {
+					site := sourcePosition{line: retPos.Line, name: key.name}
+					returns = append(returns, returnSite{site, key})
+				}
+			}
+		}
 		if _, exists := entries[key]; exists {
 			entries[key] = nil
 			return true
@@ -220,5 +235,13 @@ func readSourceNames(path string, cutoff time.Time) (map[sourcePosition][]string
 		entries[key] = names
 		return true
 	})
+	for _, loc := range returns {
+		if _, exists := entries[loc.site]; exists {
+			// A different literal also owns the line. Never guess by arity.
+			entries[loc.site] = nil
+		} else {
+			entries[loc.site] = entries[loc.decl]
+		}
+	}
 	return entries, nil
 }
