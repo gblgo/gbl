@@ -86,7 +86,7 @@ type jsonIdentityError struct{ err error }
 func (e *jsonIdentityError) UnmarshalJSON([]byte) error { return e.err }
 
 // customError replays only the error, never the user's decoder. The legacy
-// and jsonv2 implementations can differ on whether decoding continues.
+// and json-v2 implementations can differ on whether decoding continues.
 func (d *jsonIdentityDecoder) customError(err error) error {
 	if err == nil {
 		return nil
