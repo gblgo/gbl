@@ -4,6 +4,8 @@
 
 package gbl
 
+import "bytes"
+
 // This file holds allocation-free whitespace and value skipping over validated JSON.
 
 // skipJSONSpace returns the first non-whitespace position at or after index.
@@ -35,6 +37,13 @@ func scanJSONStringEnd(body []byte, index int) int {
 func skipJSONValueEnd(body []byte, index int) int {
 	switch body[index] {
 	case '"':
+		// Long raw strings are common in discarded and forwarded fields.
+		// The first quote ends the string if no escape precedes it.
+		if text := body[index+1:]; len(text) > 256 {
+			if end := bytes.IndexByte(text, '"'); end >= 0 && bytes.IndexByte(text[:end], '\\') < 0 {
+				return index + end + 2
+			}
+		}
 		return scanJSONStringEnd(body, index)
 	case '{', '[':
 		depth := 0

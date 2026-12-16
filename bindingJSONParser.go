@@ -33,7 +33,7 @@ type jsonExactParser struct {
 	data []byte
 	// index is the next unread input position.
 	index int
-	// changed records exact-field differences during validation.
+	// changed means a rewrite is needed and json.Valid checked the whole input.
 	changed bool
 	// direct records that a member is hidden from the standard decoder and must
 	// be written by the identity decoder instead.
@@ -43,9 +43,11 @@ type jsonExactParser struct {
 	// lastString owns the last unescaped value. Consecutive equal strings
 	// in a batch can share it without retaining the request body.
 	lastString string
-	// discardStart and discardEnd reuse the unknown value scan when sizing filtered output.
-	discardStart int
-	discardEnd   int
+	// Count discarded bytes for sizing the rewrite. Cache the largest
+	// raw span, kept or discarded, so the writer can skip rescanning it.
+	discardBytes int
+	rawStart     int
+	rawEnd       int
 }
 
 // maxJSONNestingDepth bounds recursive descent through JSON containers.
@@ -283,12 +285,19 @@ func (p *jsonExactParser) decodeFlatScalar(t reflect.Type, dst reflect.Value) bo
 	}
 }
 
-// validValue validates one typed value and marks members that exact filtering would remove.
+// For small inputs, rewriting at the first mismatch is cheaper than a
+// complete second walk. Above this size, avoid speculative large buffers.
+const jsonRewriteThreshold = 4 << 10
+
+// validValue scans typed members for changes. A false result can mean
+// invalid JSON, a small rewrite, or a field requiring identity decoding.
 func (p *jsonExactParser) validValue(t reflect.Type) bool {
 	if p.index == len(p.data) {
 		return false
 	}
-	if t == nil {
+	// Only objects and arrays can contain keys. Primitive tokens need
+	// no type inspection, including when the requested shape mismatches.
+	if t == nil || (p.data[p.index] != '{' && p.data[p.index] != '[') {
 		return p.validRawValue()
 	}
 	t, ok := derefType(t)
@@ -320,6 +329,14 @@ func (p *jsonExactParser) validValue(t reflect.Type) bool {
 func (p *jsonExactParser) validRawValue() bool {
 	if p.index >= len(p.data) {
 		return false
+	}
+	if p.changed {
+		start := p.index
+		p.index = skipJSONValueEnd(p.data, start)
+		if p.index-start > p.rawEnd-p.rawStart {
+			p.rawStart, p.rawEnd = start, p.index
+		}
+		return true
 	}
 	switch p.data[p.index] {
 	case '"':
@@ -373,30 +390,33 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jso
 		p.index = skipJSONSpace(p.data, p.index+1)
 
 		var fieldType reflect.Type
-		exists := true
 		if filterMembers {
 			field, found := jsonFieldByKey(fields, rawKey, escaped)
-			exists = found
-			if found {
-				if field.rewrite {
+			if !found || field.rewrite {
+				if !p.changed {
+					if !json.Valid(p.data) {
+						return false
+					}
 					p.changed = true
-					p.direct = field.direct
+				}
+				if len(p.data) <= jsonRewriteThreshold || found && field.direct {
+					p.direct = found && field.direct
 					return false
 				}
+			}
+			if found {
 				fieldType = field.typ
 			}
 		} else if typedValues {
 			fieldType = t.Elem()
 		}
-		if filterMembers && !exists {
-			p.discardStart = p.index
-			p.changed = true
-			return false
-		}
+		start := p.index
 		if !p.validValue(fieldType) {
 			return false
 		}
-
+		if filterMembers && fieldType == nil {
+			p.discardBytes += p.index - start
+		}
 		p.index = skipJSONSpace(p.data, p.index)
 		if p.index == len(p.data) {
 			return false
