@@ -4,27 +4,52 @@
     <img alt="Go Badge" src="https://img.shields.io/badge/Go-2b7d9c?logo=go&logoColor=fff&style=flat"/>
     <img alt="License Badge" src="https://img.shields.io/github/license/gblgo/gbl"/>
 </p>
+
 <p align="center">
-    <img alt="GitHub Repo stars" src="https://img.shields.io/github/stars/gblgo/gbl.svg">
-    <img alt="GitHub forks" src="https://img.shields.io/github/forks/gblgo/gbl.svg">
-    <img alt="GitHub watchers" src="https://img.shields.io/github/watchers/gblgo/gbl.svg">
+    <a href="https://gblgo.pages.dev/">Visit the official GBL documentation</a>
 </p>
 
-> **Full documentation: <https://gblgo.pages.dev/>** — this README covers the essentials only.
+## Project setup
 
----
+Use **Go 1.27 or later**. In a new project directory, run these commands once.
+Skip `go mod init` if you already have a module.
 
-## Quick start
-
-Requires **Go 1.27+**.
-
-```bash
-mkdir hello-gbl && cd hello-gbl
-go mod init hello-gbl
+```sh
+go mod init example.com/hello
 go get github.com/gblgo/gbl
 ```
 
-`main.go`:
+## 1. Register routes in Go
+
+Call `gbl.Get`, `gbl.Post`, or another registration function before `gbl.Run()`.
+You can also register routes in `init()` or group them under a shared prefix.
+
+```go
+package main
+
+import "github.com/gblgo/gbl"
+
+func hello(name string) string {
+	return "Hello, " + name + "!"
+}
+
+func main() {
+	gbl.Get("/hello", hello)
+	gbl.Group("/v1").Get("/ping", func() string { return "pong" })
+	gbl.Run()
+}
+```
+
+Save this as `main.go` and run `go run .`. Open
+[http://localhost:9801/hello?name=Ada](http://localhost:9801/hello?name=Ada)
+to see `Hello, Ada!`. Manual registration needs no CLI setup.
+
+## 2. Register routes with annotations
+
+For the same greeting, use this alternative `main.go` and add
+`controller/hello.go`. Use a GBL version that includes `cmd/gbl`.
+
+**`main.go`**
 
 ```go
 package main
@@ -32,114 +57,95 @@ package main
 import "github.com/gblgo/gbl"
 
 func main() {
-    gbl.Get("/hello", func() string {
-        return "hello, gbl"
-    })
-
-    gbl.Run() // listens on :9801 by default
+	gbl.Run()
 }
 ```
 
-```bash
-go run .
-# GET http://localhost:9801/hello -> hello, gbl
-```
-
-## Handlers and binding
-
-A handler is a non-nil function with **at most one return value**. gbl fills its
-parameters by type and name, then writes the return value as the response.
-
-| Parameter | What gbl supplies |
-|---|---|
-| `*gbl.Context` | Request context and middleware helpers |
-| `*http.Request` / `http.ResponseWriter` | Direct request and response control |
-| `gbl.SSEWriter` | SSE stream on GET routes |
-| Any other type | Business value bound from path, query, form or JSON |
+**`controller/hello.go`**
 
 ```go
-type User struct {
-    Id   int
-    Name string
-}
+package controller
 
-// path parameter + query value
-gbl.Get("/user/:id", func(id int, verbose bool) string {
-    return fmt.Sprintf("user %d verbose=%v", id, verbose)
-})
-
-// JSON body in, JSON out
-gbl.Post("/user", func(u User) *User {
-    u.Name = strings.ToUpper(u.Name)
-    return &u
-})
-```
-
-Binding rules in short:
-
-- A same-named **path parameter wins** over every other source.
-- A non-empty JSON `Content-Type` reads the body; other content types read form
-  and query values.
-- Only `POST`, `PUT` and `PATCH` read request bodies.
-- Struct fields match by JSON tag, or by field name with the first letter
-  lowercased (`Name` becomes `name`).
-
-Return values are serialized automatically: plain text for scalars, JSON for
-composites, the message for `error`, an empty body when nothing is returned.
-
-## Validation
-
-Implement `Validate() error` on a bound type. It runs after binding and before
-the handler; a non-nil error answers `400` with your message.
-
-```go
-func (u User) Validate() error {
-    if u.Name == "" {
-        return errors.New("name is required")
-    }
-    return nil
+// @Get("/hello")
+func Hello(name string) string {
+	return "Hello, " + name + "!"
 }
 ```
 
-## Routes, groups and middleware
+Run `go run github.com/gblgo/gbl/cmd/gbl run` from the directory containing
+the main package. The CLI imports the handler package and registers the route
+through a temporary Go build overlay. Generated Go files stay outside the project.
+
+Place each annotation directly above an ordinary, non-generic function.
+Handlers outside the main package must be exported. **Spelling is case-sensitive.**
+Use `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, or `@Options`.
+The CLI reports misspellings such as `@GET`, `@post`, and `@scan` with the source location.
+
+### Choose which files to scan
+
+**Without `@Scan`**, GBL scans the main package and eligible subpackages
+recursively under the application directory in the same module. There is no
+required folder or filename suffix. Go build constraints apply. Test files,
+dependencies, nested modules, and other main packages are excluded.
+
+**With `@Scan`**, GBL scans the entire main package plus files matching
+any listed rule. For example, replace the `main` function above with this one.
 
 ```go
-gbl.Get("/items/:id", func(id int) string { return strconv.Itoa(id) })
-gbl.Post("/items", func(item Item) Item { return item })
-gbl.Delete("/items/:id", func(id int) { deleteItem(id) })
-
-api := gbl.Group("/api")
-api.Get("/ping", func() string { return "pong" })
-
-gbl.Use(func(c *gbl.Context) {
-    start := time.Now()
-    c.Next()
-    gbl.Info("request", "path", c.Path(),
-        "status", c.StatusCode(), "cost", time.Since(start))
-})
+// @Scan("controller", "*Handler.go")
+func main() {
+	gbl.Run()
+}
 ```
 
-- Static routes take precedence over dynamic routes; overlapping dynamic patterns
-  are rejected at startup.
-- `c.Next()` runs the remaining chain; code after it runs while the chain unwinds.
-- `AbortWithStatusString` / `AbortWithStatusJSON`, binding errors and validation
-  errors stop downstream execution.
+This includes all files under `controller/` and files ending in `Handler.go`
+at any depth. A file matching several rules is scanned once. The `api/`
+directory has no special status.
 
-## Configuration
+| Rule | Matches |
+| --- | --- |
+| `"controller"` | All Go files in `controller/` and its subdirectories |
+| `"hello.go"` | Files named `hello.go` at any depth |
+| `"*Api.go"` | Files such as `UserApi.go`, with that exact case |
+| `"api_*.go"` | Filenames starting with `api_` at any depth |
+| `"api/*.go"` | Only Go files directly inside `api/` |
+| `"internal/**/*Controller.go"` | Matching files in `internal/` and its descendants |
 
-Every registration and configuration call must run **before `Run`**.
-`SetConfig` replaces the whole configuration and may be called only once.
+Use one `// @Scan(...)` directly above `func main()` with one or more
+double-quoted rules. Paths are relative to the main package. Use `/` on all
+platforms. Directory and file names are **case-sensitive even on Windows**.
+A missing or incorrectly cased directory such as `"Controller"` instead of
+`"controller"` causes an error. Filename patterns can match zero files.
 
-```go
-gbl.SetConfig(&gbl.Config{
-    Port:         "8080",
-    WriteTimeout: 30 * time.Second,
-})
+## GBL CLI
 
-gbl.Get("/ready", func() string { return "ok" })
-gbl.Run() // handles SIGINT/SIGTERM and shuts down gracefully
-```
+Run commands in the main package directory. Plain `go run .`, `go test`,
+and `go build` only include manual registrations. For annotated routes,
+use the GBL commands or the editor configurations below.
 
-## License
+### Optional one-time setup
 
-[MIT](./LICENSE) © lutme
+Choose the command for your editor **once per project and editor**.
+
+| Editor | First setup | What to use afterwards |
+| --- | --- | --- |
+| GoLand | `go run github.com/gblgo/gbl/cmd/gbl init` | **GBL** or **GBL Test** in the run configurations |
+| VS Code | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | **GBL**, **GBL Test**, **Run Test**, or **Debug Test** |
+
+The first setup installs the shared `gbl` shortcut for your user account
+and updates PATH if needed. Reopen your terminal or IDE after a PATH change.
+For another project, run `gbl init` or `gbl init --vscode` once to create
+its local editor configuration in `.run/` or `.vscode/`. Adding routes or
+changing `@Scan` requires no further setup. VS Code debugging requires Delve.
+
+### Everyday commands
+
+| Task | With the shortcut | Without setup |
+| --- | --- | --- |
+| Start the app | `gbl run` | `go run github.com/gblgo/gbl/cmd/gbl run` |
+| Run tests | `gbl test ./...` | `go run github.com/gblgo/gbl/cmd/gbl test ./...` |
+| Build a binary | `gbl build` | `go run github.com/gblgo/gbl/cmd/gbl build` |
+| Show help | `gbl help` | `go run github.com/gblgo/gbl/cmd/gbl help` |
+
+Each run, test, or build refreshes annotated routes automatically.
+The built binary runs on its own without source files or the GBL CLI.
