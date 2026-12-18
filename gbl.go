@@ -18,19 +18,15 @@ import (
 	"time"
 )
 
-// engine owns routing, registration, middleware, lifecycle and engine-scoped configuration.
-//
-// GBL exposes exactly one public engine — the package-level API (Get, Post,
-// Group, Use, Run, ...) operates on the single defaultEngine behind the scenes,
-// so registration and startup can never land on two different instances. The
-// type stays unexported so routing trees, registration state and hooks remain
-// encapsulated behind the package-level API.
+// engine owns generated routes, global middleware, lifecycle and runtime configuration.
 type engine struct {
 	// one routing tree per supported method (dynamic routes with path params)
 	roots []*routeNode
 	// registrations queued before generateRoute
 	routeMetaSlice []*routeMeta
-	// global chain, merged with each group at generation
+	// routesLoaded records whether the CLI-generated route table was installed.
+	routesLoaded bool
+	// global middleware shared by every compiled route
 	middlewares []HandlerFunc
 
 	// user hook that renders panic values
@@ -60,21 +56,11 @@ type engine struct {
 	cfg *Config
 	// nil disables the CORS layer
 	cors *CorsConfig
-	// dwarfIndex is a symbol index of input parameter names and scoped first-input type identities.
-	dwarfIndex map[string]dwarfParamNames
-	// dwarfIndexErr records why the last DWARF index build failed, so route
-	// generation can report the real cause instead of the generic stripped-DWARF
-	// guidance. It is written and read only during serial route generation.
-	dwarfIndexErr error
-	// sourceNames is a per-engine startup cache for local handlers missing DWARF names.
-	// It is never consulted by request handlers.
-	sourceNames *sourceNameIndex
-	// handler symbols collected before generation so DWARF indexes only relevant entries.
-	dwarfTargets map[string]struct{}
 	// server and startupListener are published by Run before startup logging;
 	// startupListener keeps the bound listener visible to the Shutdown method
 	// until Run exits.
-	server          *http.Server
+	server *http.Server
+	// startupListener exposes the bound listener to Shutdown until Run exits.
 	startupListener net.Listener
 	// owns connections removed from net/http by Hijack
 	hijacks *hijackRegistry
@@ -144,14 +130,9 @@ func newEngine() *engine {
 // until it stops. Only the first call may start it; concurrent and subsequent
 // calls panic with a duplicate-run diagnostic, even if the first startup fails.
 //
-// Routes that bind by function parameter name normally read DWARF at startup.
-// If a handler lacks DWARF names, go test and recognized go run binaries can
-// use matching local Go files with absolute source paths. Keep source unchanged
-// between compilation and startup. Source lookup cannot verify a build-time
-// -overlay against the files on disk. For builds using overlays or deployed
-// binaries, retain DWARF or use a single request struct whose fields describe
-// the input. The -trimpath build flag removes local paths but does not by
-// itself strip DWARF.
+// The GBL CLI supplies annotated handlers and parameter names at build time.
+// Startup requires that generated table, even when it contains no routes.
+// Route compilation reads neither executable DWARF nor application source files.
 //
 // On SIGINT or SIGTERM it performs a graceful shutdown instead of exiting
 // abruptly: the listener closes and in-flight requests get a window to finish.
@@ -201,6 +182,10 @@ func (e *engine) run() {
 			<-watcherDone
 		}
 	}()
+
+	if !e.routesLoaded {
+		e.failStartup("gbl: generated routes are missing; use the GBL CLI to run, test or build")
+	}
 
 	// The configuration is whatever SetConfig left on the engine, defaults
 	// included. The kernel reads no file; an integration layer resolves its

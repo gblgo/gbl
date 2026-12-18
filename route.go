@@ -7,16 +7,12 @@ package gbl
 import (
 	"context"
 	"fmt"
-	"go/token"
 	"reflect"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/gblgo/gbl/internal/routepath"
 )
-
-func isGoIdentifier(s string) bool { return token.IsIdentifier(s) }
 
 // httpMethod is the internal enum of supported HTTP verbs, indexed against
 // methodNames and the per-method route trees. Its values are unexported, and it
@@ -94,15 +90,12 @@ func equalMethodName(name, upper string) bool {
 	return name == upper
 }
 
-// isBodyMethod permits automatic body binding for POST, PUT and PATCH; other methods may still read Context.Body.
+// isBodyMethod enables POST, PUT and PATCH binding; other verbs can use Context.Body.
 func (m httpMethod) isBodyMethod() bool {
 	return m == methodPost || m == methodPut || m == methodPatch
 }
 
-// routeHandler is a compiled route: the reflection handle to the user function,
-// the content type chosen for its return value, the recovered parameter names,
-// the precomputed bind plan and the frozen middleware chain. Built once in
-// generateRoute and reused verbatim by every matching request.
+// routeHandler retains the compiled handler, generated names and immutable request chain.
 type routeHandler struct {
 	// v is the reflected handler function.
 	v reflect.Value
@@ -117,9 +110,7 @@ type routeHandler struct {
 	paramNames []string
 	// pathParams lists names in capture order, local to this terminal route.
 	pathParams []string
-	// handlers is the frozen request chain for this route: engine middleware,
-	// then group middleware, then the terminal routeEndpoint. Routes sharing a
-	// group share one chain regardless of method.
+	// handlers shares the global middleware chain followed by routeEndpoint.
 	handlers []HandlerFunc
 
 	// plan holds request keys and route-specific query or JSON decoders.
@@ -164,42 +155,14 @@ func (e *engine) dealPath(path string) ([]segmentMeta, string) {
 	return segmentMetas, slash + strings.Join(parts, slash)
 }
 
-// generateRoute turns every queued registration into live routing: it validates
-// the handler, chooses a response content type from its return kind, builds the
-// bind plan and recovers parameter names (aborting at startup if name-based
-// binding would be unreliable), freezes the request middleware chain, and
-// publishes it in the static map or dynamic tree. It runs once at startup, then
-// releases the registration queue and startup name caches.
+// generateRoute validates generated metadata and publishes immutable routes once at startup.
 func (e *engine) generateRoute() {
-	defer func() {
-		e.dwarfIndex = nil
-		e.dwarfTargets = nil
-		e.sourceNames = nil
-	}()
-	// Only registered symbols and their abstract origins need DWARF metadata.
-	e.dwarfTargets = make(map[string]struct{}, len(e.routeMetaSlice))
-	for _, meta := range e.routeMetaSlice {
-		v := reflect.ValueOf(meta.fn)
-		if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
-			continue
-		}
-		if fun := runtime.FuncForPC(v.Pointer()); fun != nil {
-			e.dwarfTargets[fun.Name()] = struct{}{}
-		}
-	}
-
-	chains := make(map[*routeGroup][]HandlerFunc)
+	chain := e.freezeRouteChain()
 	for _, meta := range e.routeMetaSlice {
 		segmentMetas, path := e.dealPath(meta.path)
 		method := meta.method
 		methodName := methodNames[method]
 		handler := e.compileRouteHandler(meta, method, methodName, segmentMetas)
-		// The nil group is the engine-wide chain.
-		chain, exists := chains[meta.group]
-		if !exists {
-			chain = e.freezeRouteChain(meta.group)
-			chains[meta.group] = chain
-		}
 		handler.handlers = chain
 		handler.bindingOnly = method.isBodyMethod() && len(chain) == 1 &&
 			handler.plan.needsParse && len(handler.plan.businessIndexes) == handler.t.NumIn()
@@ -214,11 +177,15 @@ func (e *engine) compileRouteHandler(
 	meta *routeMeta, method httpMethod, methodName string, segmentMetas []segmentMeta,
 ) *routeHandler {
 	v := reflect.ValueOf(meta.fn)
-	t := e.validateRouteSignature(v, methodName, meta.path, meta.literalInScope)
+	t := e.validateRouteSignature(v, methodName, meta.path)
+	if len(meta.paramNames) != t.NumIn() {
+		e.failStartup(fmt.Errorf("gbl: generated parameter count does not match %s %s", methodName, meta.path))
+	}
 	handler := &routeHandler{
 		contentType:  e.routeContentType(t, methodName, meta.path),
 		v:            v,
 		t:            t,
+		paramNames:   meta.paramNames,
 		streamCtx:    e.streamCtx,
 		writeTimeout: e.cfg.WriteTimeout,
 	}
@@ -230,14 +197,8 @@ func (e *engine) compileRouteHandler(
 	return handler
 }
 
-// validateRouteSignature rejects unsupported handler shapes and returns the
-// reflected function type after checking returns, variadic parameters, and
-// runtime function identity. These restrictions only make the handler's runtime
-// identity classifiable. Reflection exposes parameter types but not names.
-// Source-based name recovery cannot resolve ambiguous receiver identities.
-func (e *engine) validateRouteSignature(
-	v reflect.Value, methodName, path string, literalInScope bool,
-) reflect.Type {
+// validateRouteSignature checks the runtime types of a CLI-selected package function.
+func (e *engine) validateRouteSignature(v reflect.Value, methodName, path string) reflect.Type {
 	if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
 		e.failStartup(fmt.Errorf("invalid route handler: %s %s, the method is illegal", methodName, path))
 	}
@@ -248,67 +209,10 @@ func (e *engine) validateRouteSignature(
 	if t.IsVariadic() {
 		e.failStartup("variadic handlers are not supported")
 	}
-	fun := runtime.FuncForPC(v.Pointer())
-	if fun == nil {
-		e.failStartup(fmt.Errorf("gbl: handler for %s %s is not supported: "+
-			"runtime function identity is unavailable; register a declared function "+
-			"or a function literal instead", methodName, path))
-	}
-	name := fun.Name()
-	switch {
-	case strings.HasSuffix(name, methodValueSuffix):
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: method value; "+
-				"register a declared function or a function literal instead",
-			methodName, path,
-		))
-	case isGenericInstantiationName(name):
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: generic instantiation; "+
-				"register a declared function or a function literal instead",
-			methodName, path,
-		))
-	case isCompilerWrapperName(name):
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: compiler-generated wrapper %q; "+
-				"register a declared function or a function literal instead",
-			methodName, path, name,
-		))
-	case strings.HasPrefix(name, reflectFuncPrefix), strings.HasPrefix(name, goPseudoPackage):
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: synthesized function %q; "+
-				"register a declared function or a function literal instead",
-			methodName, path, name,
-		))
-	case functionLiteralOwner(name) == empty && !isDeclaredFunctionName(name):
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: unrecognized handler shape %q; "+
-				"register a declared function or a function literal instead",
-			methodName, path, name,
-		))
-	}
-	if method, err := e.isMethodExpression(v, t); err != nil {
-		e.failStartup(fmt.Errorf("gbl: handler for %s %s has ambiguous handler identity: "+
-			"cannot distinguish a closure from a method expression: %w; "+
-			"keep DWARF debug information or rename the shadowing local type", methodName, path, err))
-	} else if method {
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: method expression",
-			methodName, path,
-		))
-	}
-	if functionLiteralOwner(name) != empty && !literalInScope {
-		e.failStartup(fmt.Errorf(
-			"gbl: handler for %s %s is not supported: function literal %q was defined outside "+
-				"the registration call chain; register a declared function or define the literal "+
-				"inside an active registration scope",
-			methodName, path, name,
-		))
-	}
 	return t
 }
 
-// routeContentType requires supported concrete or error return types and derives a provisional media type.
+// routeContentType validates return types and derives their provisional response media type.
 func (e *engine) routeContentType(
 	t reflect.Type, methodName, path string,
 ) string {
@@ -427,18 +331,8 @@ func (e *engine) validateRoutePathBinding(
 	}
 }
 
-// resolveRouteParamNames resolves and validates handler names, then precomputes binding keys.
+// resolveRouteParamNames validates generated input metadata and precomputes binding keys.
 func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path string) {
-	t := handler.t
-	if handler.plan.needsNames {
-		names, err := e.resolveParamNames(handler.v)
-		if err != nil {
-			e.failStartup(fmt.Errorf("gbl: handler for %s %s: %w", methodName, path, err))
-		}
-		handler.paramNames = names
-	} else {
-		handler.paramNames = normalizeParamNames(nil, t.NumIn())
-	}
 	if index, missing := handler.plan.missingParamName(handler.paramNames); missing {
 		e.failStartup(fmt.Sprintf("gbl: handler for %s %s has no usable name for parameter %d; "+
 			"name every business and file parameter or bind through a single self-describing struct",
@@ -447,32 +341,15 @@ func (e *engine) resolveRouteParamNames(handler *routeHandler, methodName, path 
 	handler.plan.prepareKeys(handler.paramNames)
 }
 
-// freezeRouteChain copies global and group middleware into one immutable
-// request chain. Both lists are read here, at startup, so within the assembly
-// window Use, GroupUse, and route registration may appear in any order. Safety
-// needs no extra lock: the group slices are only writable while
-// assertAssembling still accepts changes, and Run claims the engine first.
-func (e *engine) freezeRouteChain(group *routeGroup) []HandlerFunc {
-	var groupMiddleware []HandlerFunc
-	if group != nil {
-		groupMiddleware = group.middlewares
-	}
-	chain := make([]HandlerFunc, 0, len(e.middlewares)+len(groupMiddleware)+1)
+// freezeRouteChain copies global middleware and the terminal endpoint into one shared chain.
+func (e *engine) freezeRouteChain() []HandlerFunc {
+	chain := make([]HandlerFunc, 0, len(e.middlewares)+1)
 	chain = append(chain, e.middlewares...)
-	chain = append(chain, groupMiddleware...)
 	chain = append(chain, routeEndpoint)
 	return chain
 }
 
-// insertCompiledRoute publishes a static route or delegates dynamic insertion to the segment tree.
-//
-// Static routes are stored only in staticRoutes and never enter the dynamic
-// tree. Matching checks the static map first, so static and dynamic routes
-// coexist regardless of registration order and static routes always win.
-// This keeps pure static paths out of the tree and gives them an O(1) map
-// lookup. findEquivalentRoute only detects structural overlaps between
-// dynamic routes. No static-versus-dynamic conflict check is needed here, so
-// registration order cannot decide whether insertion succeeds.
+// insertCompiledRoute publishes a route in the static map or the dynamic tree.
 func (e *engine) insertCompiledRoute(method httpMethod, methodName, path string,
 	segmentMetas []segmentMeta, handler *routeHandler) {
 	for _, seg := range segmentMetas {

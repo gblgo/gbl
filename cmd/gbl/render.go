@@ -9,19 +9,19 @@ import (
 	"fmt"
 	"go/format"
 	"strconv"
+	"strings"
 )
 
 // Discovery checks these prefixes before parsing unannotated main files.
 const (
+	// frameworkAlias is the preferred framework import alias in generated route registration.
 	frameworkAlias = "gblRoutes"
-	handlerAlias   = "gblAPI"
+	// handlerAlias prefixes generated aliases for packages that contain route handlers.
+	handlerAlias = "gblAPI"
 )
 
-// renderRoutes assigns aliases in discovery order and returns nil for ordinary builds.
+// renderRoutes emits a complete route table, including an empty CLI application.
 func renderRoutes(calls []routeCall, reserved map[string]bool) ([]byte, error) {
-	if len(calls) == 0 {
-		return nil, nil
-	}
 	var src bytes.Buffer
 	lib := frameworkAlias
 	for i := 0; reserved[lib]; i++ {
@@ -44,14 +44,20 @@ func renderRoutes(calls []routeCall, reserved map[string]bool) ([]byte, error) {
 			}
 		}
 	}
-	fmt.Fprintln(&src, ")\nfunc init(){")
+	fmt.Fprintf(&src, ")\n// init installs the CLI-generated route table.\n"+
+		"func init(){\n%s.RegisterRoutes([]%s.Route{\n", lib, lib)
 	for _, call := range calls {
 		name := call.name
 		if call.pkg != "" {
 			name = aliases[call.pkg] + "." + name
 		}
-		fmt.Fprintf(&src, "%s.%s(%q, %s)\n", lib, call.method, call.path, name)
+		fmt.Fprintf(&src, "{Method:%q, Path:%q, Handler:%s, ParamNames:[]string{",
+			strings.ToUpper(call.method), call.path, name)
+		for _, parameter := range call.paramNames {
+			fmt.Fprintf(&src, "%q,", parameter)
+		}
+		fmt.Fprintln(&src, "}},")
 	}
-	fmt.Fprintln(&src, "}")
+	fmt.Fprintln(&src, "})\n}")
 	return format.Source(src.Bytes())
 }
