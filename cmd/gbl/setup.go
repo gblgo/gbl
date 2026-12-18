@@ -123,6 +123,7 @@ func launcherPath(home string) (string, bool, error) {
 	return filepath.Join(fallback, exe), true, nil
 }
 
+// onPath checks cleaned PATH entries for dir using case-insensitive matching on Windows.
 func onPath(path, dir string) bool {
 	dir = filepath.Clean(dir)
 	for _, item := range filepath.SplitList(path) {

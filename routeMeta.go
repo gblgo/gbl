@@ -4,71 +4,61 @@
 
 package gbl
 
-// routeMeta is a single queued route registration, recorded at Get/Post/... call
-// time and turned into a real handler later, when generateRoute runs at startup.
+import "slices"
+
+// Route carries the handler and parameter metadata emitted by the GBL CLI.
+type Route struct {
+	// Method is the case-sensitive HTTP method.
+	Method string
+	// Path is the complete route pattern, including its package prefix.
+	Path string
+	// Handler is the annotated package function.
+	Handler any
+	// ParamNames preserves input slots; unnamed inputs carry an empty name.
+	ParamNames []string
+}
+
+// routeMeta retains one generated registration until startup compiles its handler.
 type routeMeta struct {
-	// method is the HTTP verb for this registration
+	// method indexes the supported HTTP methods.
 	method httpMethod
-	// literalInScope records whether the literal owner is on the registration call chain.
-	literalInScope bool
-	// path is the route pattern before normalization
+	// path is the route pattern before normalization.
 	path string
-	// fn is the user handler
+	// fn is the annotated handler.
 	fn any
-	// group is the route group this registration came through, or nil for
-	// engine-level routes. The group's middleware is read late, when the chain
-	// freezes at startup, so GroupUse and registration order do not matter.
-	group *routeGroup
+	// paramNames is a private copy of the generated source parameter names.
+	paramNames []string
 }
 
-// register queues a route without group middleware and records its current literal scope.
-func (e *engine) register(method httpMethod, path string, fn any) {
-	e.registerWith(method, path, fn, nil)
+// RegisterRoutes accepts the CLI-generated route table once before Run; applications use annotations.
+func RegisterRoutes(routes []Route) {
+	defaultEngine.registerRoutes(routes)
 }
 
-// registerWith queues a route together with the group it was registered
-// through. The engine global middleware and the group middleware are both
-// merged later, at route-generation time (see freezeRouteChain), so within the
-// assembly window routes and GroupUse calls may be written in any order. The
-// read-only-after-Run-claim contract is checked by every public verb under its
-// user-facing name, so nothing is asserted here.
-func (e *engine) registerWith(method httpMethod, path string, fn any, group *routeGroup) {
-	e.routeMetaSlice = append(e.routeMetaSlice,
-		&routeMeta{
-			method:         method,
-			literalInScope: literalInRegistrationScope(fn),
-			path:           path,
-			fn:             fn,
-			group:          group,
-		},
-	)
+// registerRoutes claims and copies the complete generated route table.
+func (e *engine) registerRoutes(routes []Route) {
+	unlock := e.assertAssembling("RegisterRoutes")
+	if e.routesLoaded {
+		unlock()
+		e.failStartup("gbl: RegisterRoutes may only be called once")
+		return
+	}
+	e.routesLoaded = true
+	for _, route := range routes {
+		method, ok := methodOf(route.Method)
+		if !ok {
+			unlock()
+			e.failStartup("gbl: unsupported generated route method " + route.Method)
+			return
+		}
+		e.registerRoute(method, route.Path, route.Handler, route.ParamNames)
+	}
+	unlock()
 }
 
-// registerVerb queues an engine-level route while holding the assembly lock, so
-// the read-only-after-Run guard and the registration itself cannot drift apart.
-func (e *engine) registerVerb(method httpMethod, op, path string, fn any) {
-	defer e.assertAssembling(op)()
-	e.register(method, path, fn)
+// registerRoute queues a handler with its generated parameter names.
+func (e *engine) registerRoute(method httpMethod, path string, fn any, names []string) {
+	e.routeMetaSlice = append(e.routeMetaSlice, &routeMeta{
+		method: method, path: path, fn: fn, paramNames: slices.Clone(names),
+	})
 }
-
-// Get registers a GET handler; all verbs accept declared functions and active-scope literals.
-// All route patterns must contain at least one nonempty segment; "/" is rejected.
-func Get(path string, fn any) { defaultEngine.registerVerb(methodGet, "Get", path, fn) }
-
-// Head registers a HEAD handler; GET is tried only after all static and dynamic HEAD routes miss.
-func Head(path string, fn any) { defaultEngine.registerVerb(methodHead, "Head", path, fn) }
-
-// Post registers a POST handler; automatic body binding follows Content-Type when needed.
-func Post(path string, fn any) { defaultEngine.registerVerb(methodPost, "Post", path, fn) }
-
-// Put registers a PUT handler; automatic body binding follows Content-Type when needed.
-func Put(path string, fn any) { defaultEngine.registerVerb(methodPut, "Put", path, fn) }
-
-// Patch registers a PATCH handler; automatic body binding follows Content-Type when needed.
-func Patch(path string, fn any) { defaultEngine.registerVerb(methodPatch, "Patch", path, fn) }
-
-// Delete registers a DELETE handler; automatic binding uses path and query values, not the body.
-func Delete(path string, fn any) { defaultEngine.registerVerb(methodDelete, "Delete", path, fn) }
-
-// Options registers an OPTIONS handler; absent a match, reachable paths get 204 with Allow and unknown paths get 404.
-func Options(path string, fn any) { defaultEngine.registerVerb(methodOptions, "Options", path, fn) }

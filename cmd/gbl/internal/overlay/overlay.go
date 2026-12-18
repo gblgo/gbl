@@ -58,9 +58,8 @@ func Write(dir string, src []byte, test bool) (string, error) {
 		// An IDE build still passes -overlay after the last route is removed.
 		return publishOverlay(dir, map[string]string{})
 	}
-	// Go's coverage tool reads production files from disk, bypassing the
-	// overlay. Register routes in an internal test file for test builds so
-	// only the application's real source is instrumented.
+	// Test builds keep registration in an internal test file, outside
+	// production coverage. Build and run use the coverage tool shim.
 	names := []string{"zz_gbl_routes.go"}
 	if test {
 		names = append(names, "zz_gbl_routes_test.go")
@@ -85,6 +84,7 @@ func Write(dir string, src []byte, test bool) (string, error) {
 	return publishOverlay(dir, map[string]string{path: file})
 }
 
+// publishOverlay writes the replacement mapping as a complete manifest and returns its path.
 func publishOverlay(dir string, files map[string]string) (string, error) {
 	overlay := filepath.Join(dir, "overlay.json")
 	data, err := json.Marshal(map[string]map[string]string{"Replace": files})

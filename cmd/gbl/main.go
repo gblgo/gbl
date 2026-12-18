@@ -17,8 +17,10 @@ import (
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
+// framework is the module import path used to locate GBL commands and generated imports.
 const framework = "github.com/gblgo/gbl"
 
+// usage describes CLI commands, route annotations and optional editor setup.
 const usage = `Usage: gbl init [--vscode]
        gbl run [build flags] [. program arguments]
        gbl build [go build flags] [.]
@@ -31,7 +33,9 @@ Directories include descendants. Bare filenames match at any depth. The main
 package is always scanned. Paths, filenames and annotations are case-sensitive.
 Use // @Get("/users/{id}") above a function. Export it outside the main package.
 Supported verbs: @Get, @Post, @Put, @Patch, @Delete, @Head, @Options.
-Ordinary registrations keep working. Generated Go files stay outside the project.
+Routes use annotations only. Generated Go files stay outside the project.
+Use // @Group("/api") above one package declaration for that package's route prefix.
+Register global middleware and exception handlers in code before gbl.Run().
 Use package targets for build and test. Named .go files omit generated routes.
 Use "gbl run . -port 8080" to pass flags to the application.
 
@@ -44,6 +48,7 @@ the Go extension's Run Test and Debug Test actions. Debugging requires Delve.
 Each project selects its own GBL version through Go modules.
 `
 
+// main prints help or executes a CLI action while preserving command failure exit codes.
 func main() {
 	if len(os.Args) == 1 || os.Args[1] == "help" || os.Args[1] == "-h" || os.Args[1] == "--help" {
 		fmt.Print(usage)
@@ -64,7 +69,7 @@ func main() {
 // GoLand calls prepare and prepare-test to refresh separate application
 // and test manifests on disk. The VS Code adapters read stdout directly.
 // debug-flags prints GOFLAGS for Delve, and test-source writes Go source
-// for the test overlay. Both leave stdout empty when no routes are generated.
+// for the test overlay. Library packages leave stdout empty.
 // Keep diagnostics on stderr so they stay out of the generated flags and source.
 func execute(action string, args []string) error {
 	switch action {

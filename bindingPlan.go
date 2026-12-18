@@ -89,11 +89,6 @@ type (
 		needsParse bool
 		// hasSSE is true when any parameter declares gbl.SSEWriter.
 		hasSSE bool
-		// needsNames is true when at least one business or file parameter must be
-		// matched against the request by its handler parameter name. A lone struct
-		// or pointer-to-struct is self-describing: its fields come from reflection,
-		// so name recovery is unnecessary. Handler identity may still need DWARF.
-		needsNames bool
 	}
 )
 
@@ -269,11 +264,7 @@ func derefType(t reflect.Type) (reflect.Type, bool) {
 	return t, true
 }
 
-// selfDescribing reports whether a business parameter can be bound without its
-// handler parameter name. A struct — or any pointer chain leading to one — names
-// its values by field, which reflection supplies even when DWARF is unavailable
-// at runtime; every other kind (scalar, slice, map, interface and
-// pointer to those) is matched against the request by the parameter name.
+// selfDescribing reports whether reflected fields supply a business argument's binding keys.
 func selfDescribing(t reflect.Type) bool {
 	terminal, ok := derefType(t)
 	return ok && terminal.Kind() == reflect.Struct
@@ -452,9 +443,6 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			if terminal.Kind() == reflect.Struct {
 				plan.structFields[i] = structFieldsOf(terminal)
 			}
-			if !selfDescribing(t) {
-				plan.needsNames = true
-			}
 			if t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(validatableType) {
 				plan.validatableTargets = append(plan.validatableTargets, validatableTarget{
 					index: i, pointer: true,
@@ -464,7 +452,6 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			}
 		case classFiles:
 			plan.needsParse = true
-			plan.needsNames = true
 		case classWriter:
 			if plan.writerOK == nil {
 				plan.writerOK = make([]bool, n)
@@ -478,15 +465,12 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			// Injected directly, so the plan records nothing for it.
 		}
 	}
-	if len(plan.businessIndexes) > 1 {
-		plan.needsNames = true
-	}
 	return plan, nil
 }
 
 // missingParamName reports the first parameter that needs a request-data name
 // but has none. Injected collaborators and a lone self-describing struct do not
-// require parameter names from DWARF or source.
+// require names in the generated metadata.
 func (p *bindPlan) missingParamName(names []string) (int, bool) {
 	multiple := len(p.businessIndexes) > 1
 	for i, class := range p.classes {
@@ -509,7 +493,7 @@ func (p *bindPlan) missingParamName(names []string) (int, bool) {
 }
 
 // prepareKeys records the exact query and JSON names this handler can consume.
-// It runs after parameter-name recovery and never changes during serving.
+// It runs after generated-name validation and never changes during serving.
 func (p *bindPlan) prepareKeys(names []string) {
 	if p.needsParse && p.queryKeys == nil {
 		p.queryKeys = make(requestKeySet)

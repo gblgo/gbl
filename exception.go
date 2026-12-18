@@ -17,7 +17,8 @@ import (
 type HTTPStatus int
 
 // PanicProcessor renders panics reaching the outer request boundary only while
-// the response is uncommitted and unhijacked, excluding local SSE serialization recovery.
+// the response is uncommitted and unhijacked, excluding HTTP aborts and local SSE
+// serialization recovery.
 // The body is any supported payload (string, error, struct, map, ...).
 // Within this scope it owns rendering even genuine crashes and must avoid
 // leaking internal error details to the client.
@@ -182,13 +183,15 @@ func errorMediaTypeDepth(err any, depth int) string {
 	}
 }
 
-// safeErrorMessage keeps user-defined Error methods from escaping a panic during
-// response rendering. The fallback is fixed and contains no recovered detail.
+// safeErrorMessage contains ordinary Error panics but propagates HTTP aborts.
 func safeErrorMessage(err error) (message string) {
 	panicked := true
 	defer func() {
 		if panicked {
-			_ = recover()
+			recovered := recover()
+			if recovered == http.ErrAbortHandler {
+				panic(recovered)
+			}
 			message = string(typeRecognitionError)
 		}
 	}()
@@ -275,12 +278,16 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 }
 
 // catchRuntimePanic handles panics recovered at the outer request boundary.
+// HTTP aborts propagate to net/http without framework logging or response rendering.
 // A nil value is still a panic when GODEBUG=panicnil=1 is enabled.
 // Committed or hijacked responses are preserved. For uncommitted, unhijacked
 // responses, only framework aborts or registered PanicProcessor payloads are
 // rendered; other values are logged server-side and answered with a generic 500
 // so internal details never leak.
 func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
+	if err == http.ErrAbortHandler {
+		panic(err)
+	}
 	if rw.hijacked() || (rw.flushed() && !rw.written()) {
 		if _, ok := err.(responseAbort); !ok {
 			e.logRecoveredPanic(err)
@@ -302,6 +309,9 @@ func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
 	defer func() {
 		if panicked {
 			recovered := recover()
+			if recovered == http.ErrAbortHandler {
+				panic(recovered)
+			}
 			e.logger.Error("panic rendering panicked", "original", err,
 				"render_error", recovered, "stack", string(debug.Stack()))
 			e.writeGeneric500(rw)

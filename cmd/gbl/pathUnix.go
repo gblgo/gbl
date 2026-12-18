@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 )
 
+// addUserPath configures the current Unix shell to include the user's GBL launcher directory.
 func addUserPath(home, _ string) error {
 	return configureShell(home, filepath.Base(os.Getenv("SHELL")))
 }

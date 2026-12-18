@@ -15,9 +15,12 @@ const maxDirectQueryFields = 8
 // queryField identifies a direct scalar or byte slice. A negative slot selects the
 // first query value. Nonnegative slots refer to the route's path captures.
 type queryField struct {
-	name  string
+	// name is the binding name matched against query keys and path parameters.
+	name string
+	// index identifies the direct destination field in the argument struct.
 	index int
-	slot  int
+	// slot selects a path capture or is negative to use the first query value.
+	slot int
 }
 
 // planQueryFields selects single value structs whose fields need no recursion,

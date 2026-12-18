@@ -25,9 +25,9 @@ var (
 	pathParamsPool = sync.Pool{
 		New: func() any { return make(map[string]string, 4) },
 	}
-	// Writers must not modify their input. Share only the immutable response
-	// bytes, never the header slices exposed to callers.
-	notFoundBody         = []byte(http.StatusText(http.StatusNotFound))
+	// notFoundBody holds the immutable 404 response body for an unknown route.
+	notFoundBody = []byte(http.StatusText(http.StatusNotFound))
+	// methodNotAllowedBody holds the immutable 405 body for a known path with another method.
 	methodNotAllowedBody = []byte(http.StatusText(http.StatusMethodNotAllowed))
 )
 

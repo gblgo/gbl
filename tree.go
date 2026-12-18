@@ -23,7 +23,7 @@ var (
 
 // routeNode is a method-tree segment; a non-nil handler marks a registered route.
 type routeNode struct {
-	// full route path, set only on a terminal node
+	// path is the full route pattern stored on a terminal node.
 	path string
 	// handler is nil for nodes that only lead to longer routes.
 	handler *routeHandler
@@ -114,12 +114,7 @@ func newNode() *routeNode {
 	return &routeNode{}
 }
 
-// insertNode walks segmentMetas down the tree for method, creating static and
-// variable nodes as needed and attaching handler at the terminal node. Duplicate
-// concrete routes and structurally equivalent variable routes abort startup with
-// a panic, since both would leave matching ambiguous. All wildcard segments at
-// one position share a node regardless of marker or parameter name; the terminal
-// handler owns the names used to bind that matched route.
+// insertNode publishes a dynamic route after rejecting structural conflicts.
 func (e *engine) insertNode(segmentMetas []segmentMeta, path string,
 	method httpMethod, handler *routeHandler) {
 	root := e.roots[method]
@@ -369,7 +364,7 @@ func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
 	return handler
 }
 
-// isNormalized accepts paths of at least two bytes without repeated or trailing slashes; it does not check a leading slash.
+// isNormalized rejects short paths and repeated or trailing slashes, not missing leading slashes.
 func isNormalized(path string) bool {
 	if len(path) < 2 || path[len(path)-1] == '/' {
 		return false

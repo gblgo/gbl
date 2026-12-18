@@ -15,6 +15,7 @@ import (
 	"strings"
 )
 
+// main runs the selected launcher mode and preserves command failure exit codes.
 func main() {
 	if err := run(); err != nil {
 		var exit *exec.ExitError
@@ -26,6 +27,7 @@ func main() {
 	}
 }
 
+// run selects a launcher mode by executable name or invokes the project's GBL command.
 func run() error {
 	switch strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") {
 	case "gbl-dlv":

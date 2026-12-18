@@ -314,13 +314,10 @@ func (c *Context) Cookie(name string) (string, bool) {
 	return cookie.Value, true
 }
 
-// Query returns the first URL query value for name. This accessor keeps the
-// tolerant net/url-style decoding because it cannot return an error; request
-// parameter binding rejects semicolons and invalid percent escapes with 400.
+// Query tolerantly returns the first query value; JSON binding skips strict query/form parsing.
 func (c *Context) Query(name string) string { return c.queryValues().Get(name) }
 
-// QueryValues returns a copy of all URL query values for name. Malformed query
-// syntax follows the same tolerant accessor rule as Query.
+// QueryValues tolerantly returns a copy of all URL query values for name.
 func (c *Context) QueryValues(name string) []string {
 	return slices.Clone(c.queryValues()[name])
 }

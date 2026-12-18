@@ -161,8 +161,7 @@ func parseRequestParameters(
 		if memory <= 0 {
 			memory = defaultMaxFileMemory
 		}
-		// Clamp the aggregate file-content memory threshold to the per-file cap;
-		// the pre-scan in parseMultipartBody rejects oversized file parts.
+		// The per-file cap also bounds the effective aggregate file-memory budget.
 		memory = min(memory, maxUpload)
 
 		if r.MultipartForm != nil {
@@ -280,13 +279,18 @@ func readJSONBuffer(reader io.Reader, length, limit int64) (*bytes.Buffer, error
 	return nil, err
 }
 
-// parseMultipartBody consumes the capped stream once, leaving it at EOF on
-// success. Only bodies larger than the per-file limit need a pre-scan before
-// ReadForm can spill to disk. The total body limit also bounds the buffer.
+// minMultipartStreamSize keeps small uploads on the pooled bulk-read path.
+const minMultipartStreamSize = 64 << 10
+
+// parseMultipartBody streams only when total limits also guarantee file size and memory bounds.
 func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64) error {
 	body := r.Body
 	if body == nil {
 		body = http.NoBody
+	}
+	if r.ContentLength >= minMultipartStreamSize &&
+		requestBodyLimit() <= min(maxUpload, memory) {
+		return parseMultipartStream(r, body, boundary, memory)
 	}
 	buf := bodyBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -308,6 +312,25 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 	if err != nil {
 		cleanupMultipart(r)
 		return classifyMultipartParseError(err)
+	}
+	r.MultipartForm = parsed
+	r.PostForm = cloneFormValues(parsed.Value)
+	return nil
+}
+
+// parseMultipartStream parses multipart data and verifies the capped stream reaches EOF.
+func parseMultipartStream(r *http.Request, body io.Reader, boundary string, memory int64) error {
+	parsed, parseErr := multipart.NewReader(body, boundary).ReadForm(memory)
+	// ReadForm may stop at the closing boundary before the capped stream reaches EOF.
+	_, readErr := io.Copy(io.Discard, body)
+	if readErr != nil {
+		if parsed != nil {
+			_ = parsed.RemoveAll()
+		}
+		return classifyBodyReadError(readErr)
+	}
+	if parseErr != nil {
+		return classifyMultipartParseError(parseErr)
 	}
 	r.MultipartForm = parsed
 	r.PostForm = cloneFormValues(parsed.Value)

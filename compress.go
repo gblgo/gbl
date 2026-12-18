@@ -44,6 +44,8 @@ const (
 	encodingGzip = "gzip"
 	// legacy spelling of gzip some old clients still send
 	encodingXGzip = "x-gzip"
+	// unencoded representation used when compression is optional
+	encodingIdentity = "identity"
 )
 
 // SetCompress installs gzip compression as ordinary middleware on the default
@@ -53,7 +55,7 @@ const (
 // called once and before Run. Requests bypassing the chain bypass compression
 // and its Vary header.
 //
-// Compression applies to the response body when beneficial. It checks:
+// When identity is acceptable, compression uses these eligibility checks:
 //
 //  1. Accept-Encoding allows gzip/x-gzip or a positive wildcard fallback;
 //     an explicit zero or malformed gzip/x-gzip weight refuses compression
@@ -61,13 +63,16 @@ const (
 //  3. The response body is at least minCompressSize bytes
 //  4. The response is not a 206 Partial Content representation
 //
-// Compression happens after the handler has produced its result. It replaces
-// the body only when the compressed data is smaller and sets Content-Encoding:
-// gzip. A successful replacement also removes length, digest and range metadata
-// tied to the plaintext bytes (preserving existing Content-Range for 416) and
-// weakens a strong Etag. NoCompression explicitly requests store-only gzip and
-// keeps that behavior. Every response
-// passing through also gains Vary: Accept-Encoding, whether compressed or not:
+// Compression happens after the handler has produced its result. When identity
+// is acceptable, it replaces the body only when the compressed data is smaller
+// and sets Content-Encoding: gzip. If identity is refused, an acceptable gzip
+// representation bypasses size, MIME and benefit checks; otherwise an empty 406
+// replaces the automatic response. Already encoded, committed, hijacked, streaming,
+// partial and body-forbidden responses remain under their existing ownership.
+// A successful gzip replacement removes length, digest and range metadata tied
+// to the plaintext bytes (preserving existing Content-Range for 416) and weakens
+// a strong Etag. NoCompression explicitly requests store-only gzip and keeps that
+// behavior. Every response passing through also gains Vary: Accept-Encoding:
 // whether a cached representation fits depends on the client encoding, so
 // caches must key on it.
 //
@@ -99,10 +104,7 @@ func (e *engine) setCompress(level int) {
 	unlock()
 }
 
-// compress builds the compression middleware installed by SetCompress. It
-// stays unexported so compression cannot be injected with Use or GroupUse:
-// making it a normal middleware argument would permit stacking and per-group
-// policies that the engine-wide contract excludes.
+// compress stays unexported to preserve SetCompress's single engine-wide policy.
 func compress(level int) HandlerFunc {
 	// gzip.Writers are heavy (a deflate window each), so one middleware
 	// instance recycles its own across requests; Reset rebinds a writer to
@@ -115,37 +117,62 @@ func compress(level int) HandlerFunc {
 	}
 
 	return func(c *Context) {
-		c.writer.(*pooledResponseWriter).varyAcceptEncoding = true
-		ensureVaryAcceptEncoding(c.writer.Header())
+		rw := c.writer.(*pooledResponseWriter)
+		rw.varyAcceptEncoding = true
+		ensureVaryAcceptEncoding(rw.Header())
 
 		c.Next()
 
-		// Only compress if the handler produced a result and nothing wrote yet
-		if c.chainStopped() || !c.handled || c.writer.written() || c.writer.flushed() ||
-			c.writer.status() == http.StatusPartialContent || !bodyAllowedForStatus(c.writer.status()) {
+		values := c.request.Header[acceptEncoding]
+		small := len(c.bytes) < minCompressSize
+		// Plain gzip and absent headers cannot exclude identity, so small bodies need no further checks.
+		if small && (len(values) == 0 || len(values) == 1 && values[0] == encodingGzip) {
 			return
 		}
 
-		// The size threshold avoids compression overhead for small responses, so
-		// skip header and MIME parsing entirely for the common case.
-		if len(c.bytes) < minCompressSize {
+		// Only replace an automatic response whose bytes and connection are still owned here.
+		status := rw.status()
+		if c.chainStopped() || !c.handled || c.skipWriteback || rw.written() || rw.flushed() ||
+			rw.hijacked() || status == http.StatusPartialContent || !bodyAllowedForStatus(status) {
 			return
 		}
 
-		// Read repeated field lines directly because negotiation never mutates them.
-		if !acceptsGzipValues(c.request.Header.Values(acceptEncoding)) {
+		// Small responses avoid token and MIME parsing unless identity might be excluded.
+		if small && !mayExcludeIdentity(values) {
 			return
 		}
 
-		// The handler may have replaced the provisional Content-Type, so the
-		// response header decides eligibility.
-		if !isCompressible(c.writer.Header().Get(contentType)) {
+		// Small responses parse only identity; large responses decide both encodings in one pass.
+		var acceptance gzipAcceptance
+		for _, value := range values {
+			acceptance.scan(value, small)
+		}
+		identityAllowed := acceptance.identityAllowed()
+		if small && identityAllowed {
 			return
 		}
 
-		// SetCompress installs at most one engine-wide instance. An existing
-		// Content-Encoding marks an already encoded response and skips compression.
-		if c.writer.Header().Get(contentEncoding) != empty {
+		// Any existing encoding, including one on a repeated field line, belongs to the handler.
+		header := rw.Header()
+		for _, value := range header[contentEncoding] {
+			if value != empty {
+				return
+			}
+		}
+		if small {
+			// Gzip weights matter for small responses only after identity has been refused.
+			for _, value := range values {
+				acceptance.add(value)
+			}
+		}
+		gzipAllowed := acceptance.result()
+		if identityAllowed {
+			// Optional compression retains the size, negotiated gzip and MIME policies.
+			if !gzipAllowed || !isCompressible(header.Get(contentType)) {
+				return
+			}
+		} else if !gzipAllowed {
+			rejectUnacceptableResponse(c)
 			return
 		}
 
@@ -162,11 +189,14 @@ func compress(level int) HandlerFunc {
 		writerPool.Put(gw)
 		if writeErr != nil || closeErr != nil {
 			releaseResponseBuffer(buf)
+			if !identityAllowed {
+				rejectUnacceptableResponse(c)
+			}
 			return
 		}
 
 		compressed := buf.Bytes()
-		if level != NoCompression && len(compressed) >= len(c.bytes) {
+		if identityAllowed && level != NoCompression && len(compressed) >= len(c.bytes) {
 			releaseResponseBuffer(buf)
 			return
 		}
@@ -178,8 +208,45 @@ func compress(level int) HandlerFunc {
 		}
 		c.bytes = buf.Bytes()
 		c.responseBuf = buf
-		prepareCompressedResponseHeaders(c.writer.Header(), c.writer.status())
+		prepareCompressedResponseHeaders(header, status)
 	}
+}
+
+// rejectUnacceptableResponse stages an empty 406 without default response headers or body.
+func rejectUnacceptableResponse(c *Context) {
+	if c.responseBuf != nil {
+		releaseResponseBuffer(c.responseBuf)
+		c.responseBuf = nil
+	}
+	c.bytes = nil
+	c.skipWriteback = true
+	header := c.writer.Header()
+	resetRepresentationHeaders(header)
+	header.Del(contentType)
+	header.Del("Content-Disposition")
+	header.Del("Content-Language")
+	header.Del("Content-Location")
+	header.Del("Last-Modified")
+	header.Del("Accept-Ranges")
+	header.Del("Trailer")
+	for key := range header {
+		if strings.HasPrefix(key, http.TrailerPrefix) {
+			delete(header, key)
+		}
+	}
+	c.writer.replaceStatus(http.StatusNotAcceptable)
+}
+
+// mayExcludeIdentity detects whether a field can contain identity or a wildcard without parsing it.
+func mayExcludeIdentity(values []string) bool {
+	for _, value := range values {
+		// Every case-insensitive identity token ends in y; gzip and deflate do not contain it.
+		if strings.IndexByte(value, '*') >= 0 || strings.IndexByte(value, 'y') >= 0 ||
+			strings.IndexByte(value, 'Y') >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareCompressedResponseHeaders advertises gzip and invalidates metadata
@@ -205,19 +272,19 @@ func writeGzipAndClose(gw io.WriteCloser, data []byte) (error, error) {
 	return writeErr, closeErr
 }
 
-// ensureVaryHeader adds one cache-key field once, preserving other Vary tokens
-// and recognizing combined or repeated field lines. The token constant is
-// already in canonical form, so the map is indexed directly instead of paying
-// for canonicalization on every call.
+// ensureVaryHeader adds a cache-key field once, recognizing combined and repeated values.
 func ensureVaryHeader(header http.Header, token string) {
 	for _, value := range header[vary] {
+		if value == token {
+			return
+		}
 		for existing := range strings.SplitSeq(value, comma) {
 			if strings.EqualFold(strings.TrimSpace(existing), token) {
 				return
 			}
 		}
 	}
-	header.Add(vary, token)
+	header[vary] = append(header[vary], token)
 }
 
 // ensureVaryAcceptEncoding adds the gzip cache-key field.
@@ -237,23 +304,47 @@ type gzipAcceptance struct {
 	wildcard bool
 	// wildcardRefused records a wildcard entry with a zero or malformed weight.
 	wildcardRefused bool
+	// identityExplicit records an identity entry overriding the wildcard default.
+	identityExplicit bool
+	// identityRefused records an identity entry with a zero or malformed weight.
+	identityRefused bool
 }
 
-// add scans one Accept-Encoding field line.
+// add scans both encodings in one Accept-Encoding field line.
 func (a *gzipAcceptance) add(header string) {
+	a.scan(header, false)
+}
+
+// scan can defer gzip quality parsing when only the small-response identity policy matters.
+func (a *gzipAcceptance) scan(header string, identityOnly bool) {
 	for part := range strings.SplitSeq(header, comma) {
 		token, params, _ := strings.Cut(part, ";")
-		weight, valid := parseEncodingQuality(params)
-		allowed := valid && weight > 0
-		switch strings.ToLower(strings.TrimSpace(token)) {
-		case encodingGzip, encodingXGzip:
+		token = strings.TrimSpace(token)
+		gzip := !identityOnly && (strings.EqualFold(token, encodingGzip) ||
+			strings.EqualFold(token, encodingXGzip))
+		identity := strings.EqualFold(token, encodingIdentity)
+		if !gzip && !identity && token != asterisk {
+			continue
+		}
+		allowed := true
+		if params != empty {
+			weight, valid := parseEncodingQuality(params)
+			allowed = valid && weight > 0
+		}
+		switch {
+		case gzip:
 			a.explicit = true
 			if allowed {
 				a.allowed = true
 			} else {
 				a.refused = true
 			}
-		case asterisk:
+		case identity:
+			a.identityExplicit = true
+			if !allowed {
+				a.identityRefused = true
+			}
+		default:
 			if allowed {
 				a.wildcard = true
 			} else {
@@ -270,6 +361,14 @@ func (a *gzipAcceptance) result() bool {
 		return a.allowed && !a.refused
 	}
 	return a.wildcard && !a.wildcardRefused
+}
+
+// identityAllowed preserves the implicit identity default unless an applicable entry refuses it.
+func (a *gzipAcceptance) identityAllowed() bool {
+	if a.identityExplicit {
+		return !a.identityRefused
+	}
+	return !a.wildcardRefused
 }
 
 // acceptsGzipValues scans repeated header lines without joining them.

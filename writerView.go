@@ -38,7 +38,7 @@ func (w *responseWriterView) WriteString(data string) (int, error) {
 	return io.WriteString(w.ResponseWriter, data)
 }
 
-// ReadFrom drains src into the wrapped writer, keeping its ReaderFrom fast path.
+// ReadFrom copies src through the framework's Write path to preserve byte counts.
 func (w *responseWriterView) ReadFrom(src io.Reader) (int64, error) {
 	return copyResponse(w.ResponseWriter, src)
 }

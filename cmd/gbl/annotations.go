@@ -16,17 +16,21 @@ import (
 	"strings"
 )
 
+// annotation recognizes one line-comment directive.
 var annotation = regexp.MustCompile(`^//\s*@([A-Za-z]+)\b(.*)$`)
 
-var directiveNames = [...]string{"Scan", "Get", "Post", "Put", "Delete", "Patch", "Head", "Options"}
+// directiveNames lists the supported case-sensitive annotations.
+var directiveNames = [...]string{"Scan", "Group", "Get", "Post", "Put", "Delete", "Patch", "Head", "Options"}
 
+// directive retains an annotation and its source location.
 type directive struct {
+	// name and args identify the directive and its call arguments.
 	name, args string
-	pos        token.Position
+	// pos locates the directive for diagnostics.
+	pos token.Position
 }
 
-// Unknown annotations belong to other tools. A known name with the wrong
-// case is an error, since ignoring @scan would enable the default scope.
+// parseDirective reads supported case-sensitive annotations and ignores other names.
 func parseDirective(fs *token.FileSet, comment *ast.Comment) (directive, error) {
 	parts := annotation.FindStringSubmatch(comment.Text)
 	if parts == nil {
@@ -59,11 +63,27 @@ func (a directive) routePath() (string, error) {
 	return path, nil
 }
 
-// parseSource reads directives only from a function's own documentation.
-// In-package tests can reserve names but never declare application routes.
+// parseSourceDirective ignores route directives in files outside Scan's selection.
+func parseSourceDirective(fs *token.FileSet, comment *ast.Comment, selected bool) (directive, error) {
+	if !selected {
+		parts := annotation.FindStringSubmatch(comment.Text)
+		if parts == nil || !strings.EqualFold(parts[1], "Group") {
+			return directive{}, nil
+		}
+	}
+	return parseDirective(fs, comment)
+}
+
+// parseSource reads package prefixes and routes from an active selected source file.
 func (d *discovery) parseSource(file, pkg string, data []byte) error {
+	return d.parseSourceSelection(file, pkg, data, true)
+}
+
+// parseSourceSelection reads package prefixes even when Scan excludes a file's routes.
+func (d *discovery) parseSourceSelection(file, pkg string, data []byte, selected bool) error {
 	test := strings.HasSuffix(file, "_test.go")
-	reserve := pkg == "" && (bytes.Contains(data, []byte(frameworkAlias)) || bytes.Contains(data, []byte(handlerAlias)))
+	reserve := selected && pkg == "" &&
+		(bytes.Contains(data, []byte(frameworkAlias)) || bytes.Contains(data, []byte(handlerAlias)))
 	if !reserve && (test || !bytes.Contains(data, []byte("@"))) {
 		return nil
 	}
@@ -78,27 +98,64 @@ func (d *discovery) parseSource(file, pkg string, data []byte) error {
 	if test {
 		return nil
 	}
-	for _, decl := range src.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Doc == nil {
-			continue
-		}
-		for _, comment := range fn.Doc.List {
-			a, err := parseDirective(fs, comment)
+	consumed := make(map[token.Pos]bool)
+	if src.Doc != nil {
+		for _, comment := range src.Doc.List {
+			a, err := parseSourceDirective(fs, comment, selected)
 			if err != nil {
 				return err
 			}
-			if a.name == "" {
+			if a.name != "Group" {
 				continue
 			}
-			if err := d.register(fn, pkg, a); err != nil {
+			if err := d.setGroup(pkg, a); err != nil {
 				return err
+			}
+			consumed[comment.Pos()] = true
+		}
+	}
+	if selected {
+		for _, decl := range src.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Doc == nil {
+				continue
+			}
+			for _, comment := range fn.Doc.List {
+				a, err := parseSourceDirective(fs, comment, selected)
+				if err != nil {
+					return err
+				}
+				if a.name == "" {
+					continue
+				}
+				if err := d.register(fn, pkg, a); err != nil {
+					return err
+				}
+				consumed[comment.Pos()] = true
+			}
+		}
+	}
+	for _, group := range src.Comments {
+		for _, comment := range group.List {
+			if consumed[comment.Pos()] {
+				continue
+			}
+			a, err := parseSourceDirective(fs, comment, selected)
+			if err != nil {
+				return err
+			}
+			if a.name == "Group" {
+				return fmt.Errorf("%s: @Group must be above the package declaration", a.pos)
+			}
+			if selected && a.name != "" {
+				return fmt.Errorf("%s: @%s must be above an ordinary package function", a.pos, a.name)
 			}
 		}
 	}
 	return nil
 }
 
+// reserveNames records identifiers outside function bodies that could conflict with import aliases.
 func (d *discovery) reserveNames(src *ast.File) {
 	if d.reserved == nil {
 		d.reserved = make(map[string]bool)

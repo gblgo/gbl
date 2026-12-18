@@ -46,8 +46,10 @@ type jsonExactParser struct {
 	// Count discarded bytes for sizing the rewrite. Cache the largest
 	// raw span, kept or discarded, so the writer can skip rescanning it.
 	discardBytes int
-	rawStart     int
-	rawEnd       int
+	// rawStart marks the start of the largest cached raw JSON span.
+	rawStart int
+	// rawEnd marks the first byte after the largest cached raw JSON span.
+	rawEnd int
 }
 
 // maxJSONNestingDepth bounds recursive descent through JSON containers.

@@ -111,8 +111,10 @@ func compileObjectPlan(t reflect.Type, allowChildren bool) *flatExactPlan {
 // jsonArgumentPlan resolves reflection and cache lookups once per body route.
 // Containers can require exact matching without supporting flat decoding.
 type jsonArgumentPlan struct {
+	// exact requires case-sensitive JSON member matching for the argument type.
 	exact bool
-	flat  *flatExactPlan
+	// flat selects the supported record decoder or is nil for general decoding.
+	flat *flatExactPlan
 }
 
 // planJSONArgument chooses exact-name filtering and an optional record decoder at startup.

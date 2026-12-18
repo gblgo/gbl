@@ -18,8 +18,11 @@ import (
 	"strings"
 )
 
+// scanPlan stores source selection rules and the location of their declaring annotation.
 type scanPlan struct {
-	rules  []*scanRule
+	// rules lists compiled file selection patterns in annotation order.
+	rules []*scanRule
+	// scanAt locates the first Scan annotation for duplicate declaration diagnostics.
 	scanAt token.Position
 }
 
@@ -57,8 +60,11 @@ func (r *scanPlan) setScan(tail string, pos token.Position) error {
 	return nil
 }
 
+// scanRule pairs a compiled source path pattern with a Go package listing target.
 type scanRule struct {
+	// Regexp matches slash-separated source paths relative to the application.
 	*regexp.Regexp
+	// target limits package listing to the rule's longest fixed directory prefix.
 	target string
 }
 

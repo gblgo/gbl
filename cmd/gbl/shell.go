@@ -65,6 +65,7 @@ esac`
 	return nil
 }
 
+// appendProfile adds a missing launcher entry without replacing existing shell profile content.
 func appendProfile(path, entry string) error {
 	info, err := os.Lstat(path)
 	if err == nil {

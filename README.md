@@ -9,88 +9,67 @@
     <a href="https://gblgo.pages.dev/">Visit the official GBL documentation</a>
 </p>
 
-## Project setup
+## Annotation-only quickstart
 
-Use **Go 1.27 or later**. In a new project directory, run these commands once.
-Skip `go mod init` if you already have a module.
+Use **Go 1.27 or later**. In your application directory, create a module if
+needed and add GBL:
 
 ```sh
 go mod init example.com/hello
 go get github.com/gblgo/gbl
 ```
 
-## 1. Register routes in Go
-
-Call `gbl.Get`, `gbl.Post`, or another registration function before `gbl.Run()`.
-You can also register routes in `init()` or group them under a shared prefix.
+Save this complete program as **`main.go`** before running any GBL command:
 
 ```go
 package main
 
 import "github.com/gblgo/gbl"
 
+func main() {
+	gbl.Run()
+}
+
+// @Get("/hello")
 func hello(name string) string {
 	return "Hello, " + name + "!"
 }
-
-func main() {
-	gbl.Get("/hello", hello)
-	gbl.Group("/v1").Get("/ping", func() string { return "pong" })
-	gbl.Run()
-}
 ```
 
-Save this as `main.go` and run `go run .`. Open
-[http://localhost:9801/hello?name=Ada](http://localhost:9801/hello?name=Ada)
-to see `Hello, Ada!`. Manual registration needs no CLI setup.
+Run from the directory containing that main package:
 
-## 2. Register routes with annotations
-
-For the same greeting, use this alternative `main.go` and add
-`controller/hello.go`. Use a GBL version that includes `cmd/gbl`.
-
-**`main.go`**
-
-```go
-package main
-
-import "github.com/gblgo/gbl"
-
-func main() {
-	gbl.Run()
-}
+```sh
+go run github.com/gblgo/gbl/cmd/gbl run
 ```
 
-**`controller/hello.go`**
+Open [http://localhost:9801/hello?name=Ada](http://localhost:9801/hello?name=Ada)
+to get `Hello, Ada!`.
 
-```go
-package controller
+The CLI generates `RegisterRoutes([]Route{...})` with each route's method,
+path, handler and parameter names, then passes it to Go through a build overlay.
+Generated source stays outside your checkout. `Run` requires that generated
+table, even for an application with no routes. There is no manual route
+registration workflow: plain `go run .` omits the table and fails at startup;
+plain Go builds and tests likewise do not discover annotations.
 
-// @Get("/hello")
-func Hello(name string) string {
-	return "Hello, " + name + "!"
-}
-```
+Place route annotations directly above ordinary, non-generic package functions,
+not methods, `main` or `init`. Handlers outside the main package must be exported.
+Use `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head` or `@Options`.
+Spelling is case-sensitive; known directives with the wrong case produce
+source-location diagnostics. Path parameters support both `/users/{id}` and
+`/users/:id`. Route paths and package prefixes must contain a nonempty segment;
+`/` alone is not supported.
 
-Run `go run github.com/gblgo/gbl/cmd/gbl run` from the directory containing
-the main package. The CLI imports the handler package and registers the route
-through a temporary Go build overlay. Generated Go files stay outside the project.
+## Scan scope
 
-Place each annotation directly above an ordinary, non-generic function.
-Handlers outside the main package must be exported. **Spelling is case-sensitive.**
-Use `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, or `@Options`.
-The CLI reports misspellings such as `@GET`, `@post`, and `@scan` with the source location.
+Without `@Scan`, the CLI scans the main package and eligible subpackages
+recursively below the application directory in the same module. No folder name
+or filename suffix is required. Go's active-file selection and build constraints
+apply. Test files do not declare routes; dependencies, nested modules, other main
+packages and packages skipped by Go's recursive package listing are excluded.
+By default, internal packages that the main package cannot import are skipped.
 
-### Choose which files to scan
-
-**Without `@Scan`**, GBL scans the main package and eligible subpackages
-recursively under the application directory in the same module. There is no
-required folder or filename suffix. Go build constraints apply. Test files,
-dependencies, nested modules, and other main packages are excluded.
-GBL skips `internal` packages that the main package cannot import.
-
-**With `@Scan`**, GBL scans the entire main package plus files matching
-any listed rule. For example, replace the `main` function above with this one.
+To limit additional route files, put one `@Scan` directly above `func main()`:
 
 ```go
 // @Scan("controller", "*Handler.go")
@@ -99,63 +78,178 @@ func main() {
 }
 ```
 
-This includes all files under `controller/` and files ending in `Handler.go`
-at any depth. A file matching several rules is scanned once. The `api/`
-directory has no special status.
+The entire main package is always scanned. Other packages contribute routes only
+from files matching at least one rule; a file matching several rules is scanned
+once. The example includes descendants of `controller/` and filenames ending in
+`Handler.go` at any depth. The `api/` directory has no special status.
 
 | Rule | Matches |
 | --- | --- |
-| `"controller"` | All Go files in `controller/` and its subdirectories |
+| `"controller"` | Active Go files in `controller/` and its descendants |
 | `"hello.go"` | Files named `hello.go` at any depth |
-| `"*Api.go"` | Files such as `UserApi.go`, with that exact case |
+| `"*Api.go"` | Filenames such as `UserApi.go`, with that exact case |
 | `"api_*.go"` | Filenames starting with `api_` at any depth |
-| `"api/*.go"` | Only Go files directly inside `api/` |
+| `"api/*.go"` | Go files directly inside `api/`, not its descendants |
 | `"internal/**/*Controller.go"` | Matching files in `internal/` and its descendants |
 
-Use one `// @Scan(...)` directly above `func main()` with one or more
-double-quoted rules. Paths are relative to the main package. Use `/` on all
-platforms. Directory and file names are **case-sensitive even on Windows**.
-A missing or incorrectly cased directory such as `"Controller"` instead of
-`"controller"` causes an error. Filename patterns can match zero files.
-If `@Scan` selects a handler in an `internal` package the main package
-cannot import, the CLI reports an error.
+Use one or more double-quoted rules relative to the main package directory,
+with `/` separators on every platform. `*` matches within a path segment;
+`**` must be a whole directory segment and matches zero or more directories.
+Directory and filename matching is case-sensitive even on Windows. Fixed
+directory prefixes must exist with the exact spelling; filename patterns may
+match zero files. Selecting a handler in an internal package that main cannot
+import is an error. Scan rules do not override Go's active-file or package rules.
 
-## GBL CLI
+## Package route prefixes
 
-Run commands in the main package directory. Plain `go run .`, `go test`,
-and `go build` only include manual registrations. For annotated routes,
-use the GBL commands or the editor configurations below.
+Optionally replace the `package main` line in the quickstart with:
 
-### Optional one-time setup
+```go
+// @Group("/v1")
+package main
+```
 
-Choose the command for your editor **once per project and editor**.
+The greeting then lives at `/v1/hello`. Declare `@Group` above the package
+declaration in **only one active non-test file per package**. It prefixes every
+selected route in that package, including routes in other files. It is only a
+path prefix: there is no `@GroupUse`, group middleware or inheritance into
+subpackages. Each subpackage declares its own prefix independently.
 
-| Editor | First setup | What to use afterwards |
+When `@Scan` selects route files in a package, prefix metadata is still read from
+all its active non-test files, even if the file declaring `@Group` is excluded
+from route selection. Build-excluded files do not contribute that metadata.
+Duplicate package declarations of `@Group` are errors, even with equal prefixes.
+
+## Middleware and exceptions
+
+Inject global middleware and the panic processor through ordinary code in
+`main`, before `Run`, not annotations. For example, replace the quickstart's
+`main` function with:
+
+```go
+func main() {
+	gbl.Use(func(c *gbl.Context) {
+		c.Next()
+	})
+	gbl.RegisterPanicProcessor(func(_ any) (any, gbl.HTTPStatus) {
+		return "Internal Server Error", gbl.HTTPStatus(500)
+	})
+	gbl.Run()
+}
+```
+
+`Use` appends middleware to the global route chain. A panic processor renders
+panics reaching the outer request boundary only while the response is
+uncommitted and unhijacked; it must not expose internal error details.
+`http.ErrAbortHandler` bypasses framework logging and panic rendering and
+propagates to `net/http` to abort the request, rather than becoming a 500 reply.
+
+## CLI and optional editor integration
+
+The full `go run github.com/gblgo/gbl/cmd/gbl ...` command needs no installation
+or editor setup. Every run, test or build regenerates the route table.
+Use package targets such as `.` or `./...` for build and test, not named Go files:
+
+```text
+named Go file "main.go" would omit generated routes; use a package target such as . or ./...
+```
+
+`gbl run` always builds the current main package; use `gbl run . <arguments>`
+to pass arguments to your program. Arguments after `.` are not build targets.
+There is no `setup` command.
+
+If you want a per-user `gbl` shortcut and editor integration, optionally run
+one of these commands once per application/editor:
+
+| Editor | Optional initialization | Afterwards |
 | --- | --- | --- |
-| GoLand | `go run github.com/gblgo/gbl/cmd/gbl init` | **GBL** or **GBL Test** in the run configurations |
-| VS Code | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | **GBL**, **GBL Test**, **Run Test**, or **Debug Test** |
+| GoLand | `go run github.com/gblgo/gbl/cmd/gbl init` | **GBL** (Run/Debug) or **GBL Test** |
+| VS Code | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | **GBL**, **GBL Test**, **Run Test** or **Debug Test** |
 
-The first setup installs the shared `gbl` shortcut for your user account
-and updates PATH if needed. Reopen your terminal or IDE after a PATH change.
-For another project, run `gbl init` or `gbl init --vscode` once to create
-its local editor configuration in `.run/` or `.vscode/`. Adding routes or
-changing `@Scan` requires no further setup. VS Code debugging requires Delve.
+Before `init`, have an existing `go.mod` and a buildable main package with its
+`func main()` entry point. `init` is not a project scaffolder and creates no Go
+source. It installs shared launchers, may update the user PATH and writes local
+editor configurations; restart the terminal/IDE if PATH changed. Debugging
+requires Delve. Each project uses the GBL version selected by its Go module.
+After the shortcut exists, another project can use `gbl init` or
+`gbl init --vscode`. Route changes require no repeated initialization.
 
-If you set up GoLand with an earlier version of GBL, run `gbl init` again
-to update the generated configurations. GBL won't overwrite customized files.
+GoLand configurations live in `.run/`. For fresh generated configurations,
+`init` also creates `.run/.gitignore` when no local ignore file already exists,
+ignoring only its generated configuration files and that ignore file. This is
+an intentional local Git ignore, not a build exclusion: **GBL Run/Debug still
+works**. Existing ignore rules are not overwritten, and customized editor
+configurations are not replaced. Exact older generated configurations may be
+upgraded; VS Code can use a separate `GBL.code-workspace` when existing settings
+conflict.
 
-### Everyday commands
-
-Use package paths such as `.` or `./...` with `gbl build` and `gbl test`.
-Individual `.go` files are unsupported.
-
-| Task | With the shortcut | Without setup |
+| Task | With the optional shortcut | Without initialization |
 | --- | --- | --- |
 | Start the app | `gbl run` | `go run github.com/gblgo/gbl/cmd/gbl run` |
 | Run tests | `gbl test ./...` | `go run github.com/gblgo/gbl/cmd/gbl test ./...` |
-| Run tests with coverage | `gbl test -cover ./...` | `go run github.com/gblgo/gbl/cmd/gbl test -cover ./...` |
-| Build a binary | `gbl build` | `go run github.com/gblgo/gbl/cmd/gbl build` |
+| Test coverage | `gbl test -coverprofile=coverage.out ./...` | `go run github.com/gblgo/gbl/cmd/gbl test -coverprofile=coverage.out ./...` |
+| Build | `gbl build -o hello .` | `go run github.com/gblgo/gbl/cmd/gbl build -o hello .` |
+| Build with coverage | `gbl build -cover -o hello .` | `go run github.com/gblgo/gbl/cmd/gbl build -cover -o hello .` |
 | Show help | `gbl help` | `go run github.com/gblgo/gbl/cmd/gbl help` |
 
-Each run, test, or build refreshes annotated routes automatically.
-The built binary runs on its own without source files or the GBL CLI.
+Test registration is injected as a `_test.go` file, outside production coverage.
+Instrumented `gbl build -cover` and `gbl run -cover` exclude generated registration
+through a coverage-tool wrapper while retaining application instrumentation.
+An existing `-toolexec` wrapper is preserved. Inspect test coverage with
+`go tool cover -func=coverage.out`. For binary coverage, set `GOCOVERDIR` to an
+existing directory when running the instrumented binary, exercise the app and
+stop it gracefully, then use `go tool covdata textfmt -i=<directory> -o=coverage.out`.
+Generated route source is not part of production coverage.
+
+For a stripped deployment binary:
+
+```sh
+go run github.com/gblgo/gbl/cmd/gbl build -trimpath -ldflags="-s -w" -o hello .
+```
+
+Run the binary itself with `./hello`. On Windows, build with `-o hello.exe` and
+run `hello.exe`. It needs neither application source nor the GBL CLI or DWARF
+metadata at runtime; parameter names
+and route metadata are compiled into the generated table. `-trimpath` and
+symbol/DWARF stripping are supported.
+
+## Request semantics
+
+- `Context.Query` and `QueryValues` are tolerant accessors. Strict query/form
+  syntax checks run only on binding paths that parse those inputs; JSON binding
+  does not parse an unused malformed query.
+- For JSON struct arguments, successful JSON decoding and field-type checks
+  precede path-field overrides. A path value does not hide an invalid JSON field
+  type. Scalar parameters retain their separate path-first rule; JSON syntax
+  is still checked even when path values supply all business parameters.
+- With `SetCompress`, rejecting `identity` forces an acceptable gzip encoding
+  even for small, noncompressible or non-beneficial automatic responses; if gzip
+  is also unacceptable, the automatic response becomes an empty 406. This does
+  not take ownership of already encoded, committed, hijacked, streaming, partial
+  or body-forbidden responses.
+- Multipart uses `SetMaxBodySize` for the total body cap (5 MiB by default) and
+  `SetMaxUploadFileSize` for each file (1 MiB by default). `SetMaxFileSize` controls
+  aggregate in-memory file content, not upload size or total request memory; its
+  effective budget is capped by the per-file limit. Known bodies of at least
+  64 KiB stream only when the total cap fits both that limit and the file memory
+  budget. Other bodies remain buffered and may require a file-size scan before
+  parsing can spill to disk.
+
+## Generated-source cache
+
+CLI run/test/build overlays are private temporary inputs removed after the Go
+command finishes. IDE preparation instead retains immutable generated sources
+under the user home at `.gbl/overlays/<checkout-hash>/`, with separate application,
+test and debug manifests. The checkout path determines the hash.
+
+Old persistent sources are not automatically garbage-collected: native Go/IDE
+build readers do not register their lifetime, so even an older manifest's source
+may still be in use. **Stop all related Go builds, IDE launches and debug sessions
+first**, then, if needed, manually remove only this checkout's cache directory
+under the user home. The
+next `prepare`/`prepare-test` (including IDE pre-launch preparation), debug
+preparation or initialized editor launch recreates the needed inputs. `init`
+can restore generated editor integration but does not itself populate the route
+cache. The manifest path appears in GoLand's generated run configurations or
+`gbl debug-flags` output. Do not remove another checkout's cache or clear it during
+active builds or debugging.
