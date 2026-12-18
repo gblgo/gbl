@@ -17,19 +17,27 @@ import (
 // goArgs is a single interpretation of the build flags, package targets and
 // application arguments. Only flags affecting source selection go to go list.
 type goArgs struct {
-	args, list  []string
-	cover       bool
-	toolExec    string
+	// args contains command-line arguments forwarded to the Go tool.
+	args []string
+	// list contains options forwarded to active-package discovery.
+	list []string
+	// cover records whether the requested options enable coverage instrumentation.
+	cover bool
+	// toolExec retains the existing tool-execution command and arguments.
+	toolExec string
+	// toolExecEnd locates the end of the wrapper option; GOFLAGS wrappers use zero.
 	toolExecEnd int
 }
 
-// Describe argument consumption and go list forwarding together. Boolean
-// flags accept an explicit value only with "=". Unknown flags pass through.
+// flagSpec describes option value consumption and source-selection forwarding.
 type flagSpec struct {
+	// takesValue marks options that consume a following argument when '=' is absent.
 	takesValue bool
-	forList    bool
+	// forList forwards this option to active-package discovery.
+	forList bool
 }
 
+// goFlagSpec classifies supported build options and, when enabled, test options.
 func goFlagSpec(name string, test bool) flagSpec {
 	switch name {
 	case "race", "msan", "asan":
@@ -53,10 +61,12 @@ func goFlagSpec(name string, test bool) flagSpec {
 	return flagSpec{}
 }
 
+// splitFlag extracts a flag name and optional '=' value after one or two dashes.
 func splitFlag(arg string) (name, value string, assigned bool) {
 	return strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
 }
 
+// buildOption records coverage and wrapper options with their argument positions.
 func (g *goArgs) buildOption(name, value string, assigned bool, end int) {
 	switch name {
 	case "cover":
@@ -69,8 +79,7 @@ func (g *goArgs) buildOption(name, value string, assigned bool, end int) {
 	}
 }
 
-// Go permits single or double quotes around a whole word in GOFLAGS and
-// -toolexec. Interior quotes and backslashes are literal.
+// goWords splits Go-style quoted words without interpreting escapes.
 func goWords(s string) ([]string, error) {
 	var words []string
 	for {
@@ -94,8 +103,7 @@ func goWords(s string) ([]string, error) {
 	}
 }
 
-// The Go tool already applies GOFLAGS. Inspect only the settings that
-// influence overlay handling, before applying any command-line overrides.
+// defaults reads inherited coverage and wrapper settings and rejects a conflicting overlay.
 func (g *goArgs) defaults(s string) error {
 	words, err := goWords(s)
 	if err != nil {
@@ -117,7 +125,8 @@ func (g *goArgs) consumeFlag(start int, test bool) (int, error) {
 	arg := g.args[start]
 	name, value, assigned := splitFlag(arg)
 	if name == "overlay" || name == "C" {
-		return start, fmt.Errorf("unsupported %s, run gbl from the application directory without a custom overlay", arg)
+		return start, fmt.Errorf("unsupported %s, run gbl from the application directory "+
+			"without a custom overlay", arg)
 	}
 	spec := goFlagSpec(name, test)
 	end := start + 1
@@ -135,17 +144,18 @@ func (g *goArgs) consumeFlag(start int, test bool) (int, error) {
 	return end, nil
 }
 
-// Named-file builds ignore files added by an overlay. A directory or
-// import path ending in .go is still a valid package target.
+// checkTarget rejects existing named Go files that would omit overlay-generated routes.
 func checkTarget(arg string) error {
 	if strings.HasSuffix(arg, ".go") {
 		if info, err := os.Stat(arg); err == nil && !info.IsDir() {
-			return fmt.Errorf("named Go file %q would omit generated routes; use a package target such as ", arg)
+			return fmt.Errorf("named Go file %q would omit generated routes; "+
+				"use a package target such as . or ./...", arg)
 		}
 	}
 	return nil
 }
 
+// parseGoArgs separates build options, package targets and application arguments.
 func parseGoArgs(action string, args []string, defaults string) (goArgs, error) {
 	g := goArgs{args: args}
 	if err := g.defaults(defaults); err != nil {
@@ -186,8 +196,7 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 	return g, nil
 }
 
-// Tests inject a _test.go file. Only instrumented production builds with
-// generated routes need to compose a wrapper with the user's -toolexec.
+// coverage selects the wrapper needed to exclude generated registration from covered builds.
 func (g *goArgs) coverage(action string, src []byte) (*overlay.Coverage, error) {
 	if !g.cover || action == "test" || len(src) == 0 {
 		return nil, nil
