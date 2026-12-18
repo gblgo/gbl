@@ -69,8 +69,12 @@ func moduleName(project string) (string, error) {
 	return filepath.Base(project), nil
 }
 
+// ideFile describes an editor configuration to create or safely upgrade.
 type ideFile struct {
-	name, content string
+	// name is the configuration filename relative to the editor directory.
+	name string
+	// content holds the complete configuration text to write.
+	content string
 	// Only an exact match with an unmodified generated file may be upgraded.
 	previous string
 }
@@ -115,6 +119,7 @@ func planIDE() ([]ideFile, error) {
 // in a standalone workspace when the project already has a configuration.
 var errIDEConflict = errors.New("existing IDE configuration")
 
+// planIDEFiles selects missing or safely upgradeable configurations after checking every conflict.
 func planIDEFiles(dir string, files []ideFile) ([]ideFile, error) {
 	info, err := os.Lstat(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -173,10 +178,12 @@ func planIDEFiles(dir string, files []ideFile) ([]ideFile, error) {
 	return missing, nil
 }
 
+// installIDE writes the planned GoLand configurations to the project's run directory.
 func installIDE(files []ideFile) error {
 	return writeIDEFiles(".run", files)
 }
 
+// writeIDEFiles creates planned configurations or replaces only unchanged prior generated versions.
 func writeIDEFiles(dir string, files []ideFile) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -220,6 +227,7 @@ func prepareIDE(src []byte, test bool) error {
 	return err
 }
 
+// refreshOverlay publishes build inputs in the project's selected per-user overlay cache.
 func refreshOverlay(src []byte, subdivide string, test bool) (string, error) {
 	project, err := os.Getwd()
 	if err != nil {

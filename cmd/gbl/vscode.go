@@ -24,8 +24,7 @@ func adapterPath(home string) string {
 	return filepath.Join(home, ".gbl", "vscode", "bin", name)
 }
 
-// Use a separate executable name so tooling launched by Delve still finds
-// the original go on PATH. Neither adapter is installed as go or dlv.
+// goAdapterPath selects the test adapter without shadowing the original Go executable.
 func goAdapterPath(adapter string) string {
 	return filepath.Join(filepath.Dir(adapter), "gbl-go"+filepath.Ext(adapter))
 }
@@ -83,8 +82,7 @@ func planVSCode(adapter string) ([]ideFile, string, error) {
 	return files, "VS Code: existing files preserved. Open .vscode/GBL.code-workspace to enable Run Test and Debug Test.", err
 }
 
-// Delve accepts a dynamic manifest path. A concurrent launch with different
-// build tags must not change it before Go opens the file.
+// debugManifest publishes a content-isolated overlay for Delve builds.
 func debugManifest(src []byte) (string, error) {
 	return refreshOverlay(src, fmt.Sprintf("debug/%x", sha256.Sum256(src)), false)
 }
@@ -108,6 +106,7 @@ func printDebugFlags(src []byte, defaults string) error {
 	return nil
 }
 
+// debugFlags appends an overlay option to GOFLAGS and quotes paths containing whitespace.
 func debugFlags(defaults, overlay string) (string, error) {
 	flag := "-overlay=" + filepath.ToSlash(overlay)
 	if strings.ContainsAny(flag, "\r\n") {

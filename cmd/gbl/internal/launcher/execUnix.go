@@ -11,7 +11,7 @@ import (
 	"syscall"
 )
 
-// Replace the launcher to preserve signals and Delve's log descriptor 3.
+// startTool replaces the launcher, preserving signals and inherited file descriptors.
 func startTool(path string, args []string) error {
 	return syscall.Exec(path, append([]string{path}, args...), os.Environ())
 }

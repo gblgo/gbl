@@ -170,8 +170,7 @@ func bindJSONValue(t reflect.Type, name string, body []byte, fields *pooledJSONF
 	return decodeJSON(t, body)
 }
 
-// applyJSONPathPlan overlays captured segments after decoding one JSON argument.
-// A deferred planning error affects JSON requests only.
+// applyJSONPathPlan overlays struct fields after successful JSON decoding and type checks.
 func applyJSONPathPlan(plan *jsonPathPlan, value reflect.Value,
 	path *pathValueSource, state *formBindState) error {
 	if plan == nil {
@@ -236,7 +235,7 @@ func jsonPathStructValue(value reflect.Value) (reflect.Value, error) {
 	return value, nil
 }
 
-// paramNameAt returns the recovered name for a parameter, or an empty string
+// paramNameAt returns the generated name for a parameter, or an empty string
 // when no name is available. Route generation rejects missing names for every
 // parameter class that requires request-data lookup.
 func paramNameAt(names []string, index int) string {

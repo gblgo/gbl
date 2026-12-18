@@ -30,6 +30,7 @@ func checkLauncher(path string) error {
 	return checkLauncherPackage(info.Path)
 }
 
+// checkLauncherPackage accepts the expected launcher package and rejects incompatible commands.
 func checkLauncherPackage(pkg string) error {
 	if pkg == launcherPackage {
 		return nil
@@ -40,6 +41,7 @@ func checkLauncherPackage(pkg string) error {
 	return fmt.Errorf("unrelated command %q", pkg)
 }
 
+// buildLauncher compiles the shared launcher package to the requested output path.
 func buildLauncher(output string) error {
 	cmd := exec.Command("go", "build", "-o", output, launcherPackage)
 	cmd.Stderr = os.Stderr
@@ -68,8 +70,7 @@ func missingLaunchers(paths []string) ([]string, error) {
 	return missing, nil
 }
 
-// Build once for all missing names. An existing launcher can belong to a
-// different framework release, so only copy the newly built executable.
+// installLaunchers builds one executable and publishes it under every missing launcher name.
 func installLaunchers(paths []string, build func(string) error) error {
 	missing, err := missingLaunchers(paths)
 	if err != nil || len(missing) == 0 {
@@ -97,6 +98,7 @@ func installLaunchers(paths []string, build func(string) error) error {
 	return nil
 }
 
+// publishLauncher installs a completed launcher without overwriting a concurrently created file.
 func publishLauncher(built, path string) error {
 	// Link the finished executable in one step, without replacing a file
 	// created by another process between the initial check and the build.

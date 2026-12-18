@@ -16,6 +16,7 @@ const pathCapabilityAdvice = "a path segment is a single string, so only scalars
 
 // jsonPathOperation either assigns a captured segment or enters a nested field.
 type jsonPathOperation struct {
+	// field identifies the destination field assigned or entered by this operation.
 	field *structField
 	// end skips the complete child subtree in the flattened operation sequence.
 	end int
@@ -25,7 +26,9 @@ type jsonPathOperation struct {
 
 // jsonPathPlan holds immutable overrides for a single argument or a deferred traversal error.
 type jsonPathPlan struct {
+	// ops lists the flattened field traversal and path assignment operations.
 	ops []jsonPathOperation
+	// err retains a traversal error to report when JSON path overrides are applied.
 	err error
 }
 

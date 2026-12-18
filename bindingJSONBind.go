@@ -52,11 +52,14 @@ func unmarshalJSONExact(data []byte, dst reflect.Value) error {
 
 // jsonIdentityDecoder traverses validated JSON while preserving standard error continuation rules.
 type jsonIdentityDecoder struct {
+	// jsonExactParser tracks the input and cursor used for identity decoding.
 	jsonExactParser
 	// saved retains the first recoverable error until traversal ends; fatal errors return directly.
-	saved      error
+	saved error
+	// structName identifies the current destination struct in type errors.
 	structName string
-	fieldPath  string
+	// fieldPath records the current nested field path for type errors.
+	fieldPath string
 	// probeData is reused only within this decode, never across requests.
 	probeData []byte
 }
@@ -65,9 +68,13 @@ type jsonIdentityDecoder struct {
 // continued after an error in an object. Wrap just that value with a trailing
 // End marker. These names are private to the wrapper, never request keys.
 const (
-	jsonProbeValue  = "Value"
-	jsonProbeEnd    = "End"
+	// jsonProbeValue names the wrapped field whose decoding behavior is being probed.
+	jsonProbeValue = "Value"
+	// jsonProbeEnd names the trailing marker that detects continued decoding.
+	jsonProbeEnd = "End"
+	// jsonProbePrefix opens the wrapper object and introduces the value field.
 	jsonProbePrefix = `{"` + jsonProbeValue + `":`
+	// jsonProbeSuffix appends the continuation marker and closes the wrapper object.
 	jsonProbeSuffix = `,"` + jsonProbeEnd + `":null}`
 )
 
@@ -81,7 +88,10 @@ func (p *jsonIdentityProbe) UnmarshalJSON([]byte) error {
 }
 
 // jsonIdentityError replays a custom decoder error through encoding/json.
-type jsonIdentityError struct{ err error }
+type jsonIdentityError struct {
+	// err preserves the custom decoder's original failure for replay.
+	err error
+}
 
 // UnmarshalJSON returns the original error unchanged.
 func (e *jsonIdentityError) UnmarshalJSON([]byte) error { return e.err }
@@ -106,10 +116,13 @@ func (d *jsonIdentityDecoder) customError(err error) error {
 
 // jsonIdentityLeafKey distinguishes plain and string-encoded leaves of the same type.
 type jsonIdentityLeafKey struct {
-	typ    reflect.Type
+	// typ is the destination type decoded by the cached leaf wrapper.
+	typ reflect.Type
+	// quoted selects string-encoded JSON decoding for the wrapped value field.
 	quoted bool
 }
 
+// jsonIdentityLeafCache stores leaf wrapper types by destination type and string encoding mode.
 var jsonIdentityLeafCache sync.Map
 
 // jsonIdentityLeafType caches a wrapper that decodes one field and then probes continuation.

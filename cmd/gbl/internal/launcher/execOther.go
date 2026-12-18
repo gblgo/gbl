@@ -11,7 +11,7 @@ import (
 	"os/exec"
 )
 
-// Preserve standard streams, including Delve's listening address on Windows.
+// startTool runs a child with the launcher's standard streams.
 func startTool(path string, args []string) error {
 	cmd := exec.Command(path, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
