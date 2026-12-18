@@ -62,6 +62,8 @@ type SSEWriter interface {
 	// delivered to a registered OnError, which also receives it when it registers
 	// after the failure. An ordinary serialization error is returned to the caller
 	// and leaves the stream open.
+	// http.ErrAbortHandler bypasses local recovery; panic with it only on the request
+	// goroutine so net/http can abort the response.
 	Send(v any) error
 	// Done closes when the client disconnects, a write fails or the handler exits.
 	Done() <-chan struct{}
@@ -204,13 +206,16 @@ func sseDirectFrame(value any) ([]byte, bool) {
 	return nil, false
 }
 
-// serializeSSEValue contains panics, including panic(nil), from user Error and
-// MarshalJSON methods so concurrent Send calls cannot escape and terminate the process.
+// serializeSSEValue contains user Error and MarshalJSON panics, including panic(nil).
+// HTTP aborts propagate to the caller so the request goroutine can reach net/http recovery.
 func serializeSSEValue(buf *bytes.Buffer, value any) (mediaType string, err error) {
 	panicked := true
 	defer func() {
 		if panicked {
-			_ = recover()
+			recovered := recover()
+			if recovered == http.ErrAbortHandler {
+				panic(recovered)
+			}
 			err = errSSESerializationPanic
 		}
 	}()
@@ -363,8 +368,12 @@ func (s *sseWriter) writeFrame(frame []byte) error {
 	return nil
 }
 
-// newSSEWriterPanicError describes a recovered writer panic without formatting arbitrary values.
+// newSSEWriterPanicError propagates HTTP aborts and describes other recovered writer panics
+// without formatting arbitrary values.
 func newSSEWriterPanicError(value any) error {
+	if value == http.ErrAbortHandler {
+		panic(value)
+	}
 	if text, ok := value.(string); ok {
 		return fmt.Errorf("SSE writer panic: %s", text)
 	}
