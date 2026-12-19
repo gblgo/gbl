@@ -58,7 +58,9 @@ type CorsConfig struct {
 	AllowedOrigins []string
 	// methods permitted for cross-origin requests
 	AllowedMethods []string
-	// request headers accepted in a preflight
+	// request headers accepted in a preflight; wildcard "*" matches most headers
+	// but does not cover Authorization (which must be listed explicitly when needed).
+	// Preflight requests are capped at corsMaxPreflightHeaders (128) tokens.
 	AllowedHeaders []string
 	// response headers readable by the cross-origin client
 	ExposedHeaders []string
@@ -470,7 +472,11 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ServeHTTP handles CORS preflights directly; actual requests still reach the engine, and denied responses must clear policy headers.
+// ServeHTTP handles CORS preflights directly; actual requests still reach the
+// engine. Denied responses clear policy headers to prevent caching; when an
+// allowed origin's preflight is rejected for disallowed request headers, the
+// Access-Control-Allow-Origin header is retained (the origin is allowed, only
+// the specific headers are not).
 func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin := strings.TrimSpace(r.Header.Get(headerOrigin))
 	header := w.Header()

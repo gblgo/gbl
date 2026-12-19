@@ -367,7 +367,10 @@ func (c *Context) ContentLength() int64 { return c.request.ContentLength }
 // Body returns the bounded request body stream. It must not outlive the request.
 // On POST/PUT/PATCH parameter-parsing routes, reads before terminal parsing are
 // recorded within the body limit and replayed before the remaining stream. Raw
-// routes keep the original streaming path and pay no recording cost.
+// routes keep the original streaming path and pay no recording cost. After
+// automatic parsing (JSON, form, multipart), the stream is typically exhausted;
+// closing it early releases the underlying connection but does not affect
+// already-parsed parameters.
 func (c *Context) Body() io.ReadCloser {
 	wrapRequestBody(c.writer, c.request, requestBodyLimit())
 	if c.rh != nil && c.rh.plan.needsParse && !c.bodyParsed && c.method.isBodyMethod() {
@@ -527,12 +530,12 @@ func appendMiddleware(dst, middleware []HandlerFunc) ([]HandlerFunc, bool) {
 	return append(dst, middleware...), true
 }
 
-// use appends middleware that run for every route on this engine. They are
-// combined with each route group middleware at route-generation time, the
-// engine running outermost. Register all middleware before Run; calling Use
-// after Run is claimed panics, because route chains are no longer editable.
-// The whole batch is validated before append, so a nil middleware leaves the
-// chain unchanged and aborts startup outside the assembly lock.
+// use appends middleware that run for every route on this engine. The engine
+// runs its middleware outermost, before any route-specific handlers. Register
+// all middleware before Run; calling Use after Run is claimed panics, because
+// route chains are no longer editable. The whole batch is validated before
+// append, so a nil middleware leaves the chain unchanged and aborts startup
+// outside the assembly lock.
 func (e *engine) use(middleware ...HandlerFunc) {
 	unlock := e.assertAssembling("Use")
 	updated, ok := appendMiddleware(e.middlewares, middleware)

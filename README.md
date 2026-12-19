@@ -199,7 +199,9 @@ An existing `-toolexec` wrapper is preserved. Inspect test coverage with
 `go tool cover -func=coverage.out`. For binary coverage, set `GOCOVERDIR` to an
 existing directory when running the instrumented binary, exercise the app and
 stop it gracefully, then use `go tool covdata textfmt -i=<directory> -o=coverage.out`.
-Generated route source is not part of production coverage.
+Generated route source is not part of production coverage. These coverage paths
+apply to CLI-driven builds and tests; IDE debug sessions (VS Code F5, GoLand)
+use the framework's test overlay and follow standard `go test` coverage rules.
 
 For a stripped deployment binary:
 
