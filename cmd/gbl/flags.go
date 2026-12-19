@@ -31,6 +31,8 @@ type goArgs struct {
 
 // flagSpec describes option value consumption and source-selection forwarding.
 type flagSpec struct {
+	// known distinguishes Go options, including booleans, from custom test flags.
+	known bool
 	// takesValue marks options that consume a following argument when '=' is absent.
 	takesValue bool
 	// forList forwards this option to active-package discovery.
@@ -41,21 +43,32 @@ type flagSpec struct {
 func goFlagSpec(name string, test bool) flagSpec {
 	switch name {
 	case "race", "msan", "asan":
-		return flagSpec{forList: true}
+		return flagSpec{known: true, forList: true}
+	case "a", "n", "v", "x", "buildvcs", "cover", "json", "linkshared",
+		"modcacherw", "trimpath", "work":
+		return flagSpec{known: true}
 	case "tags", "mod", "modfile", "compiler":
-		return flagSpec{takesValue: true, forList: true}
+		return flagSpec{known: true, takesValue: true, forList: true}
 	case "asmflags", "buildmode", "covermode", "coverpkg", "exec",
 		"gccgoflags", "gcflags", "installsuffix", "ldflags", "o", "p", "pgo",
 		"pkgdir", "toolexec", "debug-actiongraph", "debug-runtime-trace", "debug-trace":
-		return flagSpec{takesValue: true}
+		return flagSpec{known: true, takesValue: true}
 	}
 	if test {
+		if name == "c" {
+			return flagSpec{known: true}
+		}
+		if name == "vet" {
+			return flagSpec{known: true, takesValue: true}
+		}
 		switch strings.TrimPrefix(name, "test.") {
+		case "artifacts", "benchmem", "failfast", "fullpath", "short", "v":
+			return flagSpec{known: true}
 		case "bench", "benchtime", "blockprofile", "blockprofilerate", "count",
 			"coverprofile", "cpu", "cpuprofile", "fuzz", "fuzztime", "fuzzminimizetime",
 			"list", "memprofile", "memprofilerate", "mutexprofile", "mutexprofilefraction",
-			"outputdir", "parallel", "run", "shuffle", "skip", "timeout", "trace", "vet":
-			return flagSpec{takesValue: true}
+			"outputdir", "parallel", "run", "shuffle", "skip", "timeout", "trace":
+			return flagSpec{known: true, takesValue: true}
 		}
 	}
 	return flagSpec{}
@@ -148,8 +161,7 @@ func (g *goArgs) consumeFlag(start int, test bool) (int, error) {
 func checkTarget(arg string) error {
 	if strings.HasSuffix(arg, ".go") {
 		if info, err := os.Stat(arg); err == nil && !info.IsDir() {
-			return fmt.Errorf("named Go file %q would omit generated routes; "+
-				"use a package target such as . or ./...", arg)
+			return fmt.Errorf("named Go file %q would omit generated routes; use a package target such as . or ./... ", arg)
 		}
 	}
 	return nil
@@ -162,10 +174,13 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 		return g, err
 	}
 	test := action == "test" || action == "test-source"
+	inPkgList, seenPkgList, afterFlagWithoutValue := false, false, false
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		positional := arg == "--" || !strings.HasPrefix(arg, "-")
+		wasAfterFlagWithoutValue := afterFlagWithoutValue
+		afterFlagWithoutValue = false
+		positional := arg == "--" || !strings.HasPrefix(arg, "-") || (test && arg == "-")
 		if action == "run" && positional {
 			break
 		}
@@ -173,11 +188,28 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 			break
 		}
 		if positional {
-			if err := checkTarget(arg); err != nil {
-				return g, err
+			if test && seenPkgList && !inPkgList {
+				// An unassigned unknown flag may consume one literal before Go option parsing resumes.
+				if !wasAfterFlagWithoutValue {
+					break
+				}
+			} else {
+				if err := checkTarget(arg); err != nil {
+					return g, err
+				}
+				inPkgList, seenPkgList = true, true
 			}
 			i++
 			continue
+		}
+		if test {
+			inPkgList = false
+			name, _, assigned := splitFlag(arg)
+			if !goFlagSpec(name, true).known {
+				// Unknown flags end the package list even with an '=' value.
+				seenPkgList = true
+				afterFlagWithoutValue = !assigned
+			}
 		}
 		next, err := g.consumeFlag(i, test)
 		if err != nil {

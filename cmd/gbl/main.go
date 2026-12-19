@@ -72,6 +72,18 @@ func main() {
 // for the test overlay. Library packages leave stdout empty.
 // Keep diagnostics on stderr so they stay out of the generated flags and source.
 func execute(action string, args []string) error {
+	var debugDir string
+	if action == "debug-flags" {
+		for i, arg := range args {
+			if arg == "--" {
+				if len(args[i+1:]) != 1 {
+					return errors.New("debug-flags expects one directory after -- ")
+				}
+				debugDir, args = args[i+1], args[:i]
+				break
+			}
+		}
+	}
 	switch action {
 	case "cover-tool":
 		// Go invokes this helper via -toolexec during coverage builds.
@@ -79,11 +91,11 @@ func execute(action string, args []string) error {
 		return overlay.CoverTool(args)
 	case "init":
 		return initializeProject(args, addUserPath)
-	case "prepare", "prepare-test", "debug-flags":
+	case "prepare", "prepare-test":
 		if len(args) != 0 {
 			return fmt.Errorf("%s takes no arguments", action)
 		}
-	case "run", "test", "build", "test-source":
+	case "run", "test", "build", "test-source", "debug-flags":
 	default:
 		return fmt.Errorf("unknown command %q (use gbl help)", action)
 	}
@@ -95,9 +107,14 @@ func execute(action string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if debugDir != "" {
+		defaults, err = prepareDebugDirectory(debugDir, flags.list, defaults)
+		if err != nil {
+			return err
+		}
+	}
 	test := action == "test" || action == "test-source" || action == "prepare-test"
-	// Delve chooses between application and test mode after debug-flags
-	// runs. Avoid in-package test identifiers in either debug mode.
+	// Debug builds reserve test identifiers without registering test-only handlers.
 	data, err := discover(flags.list, test || action == "debug-flags")
 	if err != nil {
 		return err
