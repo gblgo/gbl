@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -87,7 +88,7 @@ func debugManifest(src []byte) (string, error) {
 	return refreshOverlay(src, fmt.Sprintf("debug/%x", sha256.Sum256(src)), false)
 }
 
-// printDebugFlags is called by the VS Code launcher before starting Delve.
+// printDebugFlags prepares the overlay for a DAP launch's selected build inputs.
 // Quote the whole flag (Go's GOFLAGS syntax) to preserve spaces in home paths.
 // An empty result tells the launcher to leave its environment unchanged.
 func printDebugFlags(src []byte, defaults string) error {
@@ -108,19 +109,74 @@ func printDebugFlags(src []byte, defaults string) error {
 
 // debugFlags appends an overlay option to GOFLAGS and quotes paths containing whitespace.
 func debugFlags(defaults, overlay string) (string, error) {
-	flag := "-overlay=" + filepath.ToSlash(overlay)
+	flag, err := quoteGoFlag("-overlay=" + filepath.ToSlash(overlay))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(defaults + " " + flag), nil
+}
+
+func quoteGoFlag(flag string) (string, error) {
 	if strings.ContainsAny(flag, "\r\n") {
-		return "", errors.New("line break in overlay path")
+		return "", errors.New("line break in GOFLAGS option")
 	}
 	if strings.ContainsAny(flag, " \t") {
 		switch {
 		case !strings.Contains(flag, "\""):
-			flag = "\"" + flag + "\""
+			return "\"" + flag + "\"", nil
 		case !strings.Contains(flag, "'"):
-			flag = "'" + flag + "'"
+			return "'" + flag + "'", nil
 		default:
-			return "", errors.New("cannot quote overlay path for GOFLAGS")
+			return "", errors.New("cannot quote option for GOFLAGS")
 		}
 	}
-	return strings.TrimSpace(defaults + " " + flag), nil
+	return flag, nil
+}
+
+func prepareDebugDirectory(dir string, flags []string, defaults []byte) ([]byte, error) {
+	words, err := goWords(string(defaults))
+	if err != nil {
+		return nil, err
+	}
+	for _, args := range [][]string{flags, words} {
+		for i := 0; i < len(args); i++ {
+			name, value, assigned := splitFlag(args[i])
+			if name != "modfile" {
+				continue
+			}
+			if !assigned {
+				i++
+				if i == len(args) {
+					return nil, errors.New("missing value for -modfile")
+				}
+				value = args[i]
+			}
+			if value == "" {
+				continue
+			}
+			path, err := filepath.Abs(value)
+			if err != nil {
+				return nil, err
+			}
+			if assigned {
+				args[i] = "-modfile=" + path
+			} else {
+				args[i] = path
+			}
+		}
+	}
+	for i, word := range words {
+		words[i], err = quoteGoFlag(word)
+		if err != nil {
+			return nil, err
+		}
+	}
+	normalized := strings.Join(words, " ")
+	if err := os.Setenv("GOFLAGS", normalized); err != nil {
+		return nil, err
+	}
+	if err := os.Chdir(dir); err != nil {
+		return nil, err
+	}
+	return []byte(normalized), nil
 }

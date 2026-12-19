@@ -8,10 +8,21 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"syscall"
 )
 
 // startTool replaces the launcher, preserving signals and inherited file descriptors.
 func startTool(path string, args []string) error {
 	return syscall.Exec(path, append([]string{path}, args...), os.Environ())
+}
+
+func cancelDebugGenerator(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != syscall.ESRCH {
+			return err
+		}
+		return os.ErrProcessDone
+	}
 }

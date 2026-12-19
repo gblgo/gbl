@@ -7,11 +7,9 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 )
 
 // runDelve preserves the native Go extension's DAP connection and test filter.
@@ -23,18 +21,7 @@ func runDelve(args []string) error {
 		return err
 	}
 	if len(args) > 0 && args[0] == "dap" && os.Getenv("GBL_DEBUG_ROUTES") == "1" {
-		cmd := exec.Command("go", "run", "github.com/gblgo/gbl/cmd/gbl", "debug-flags")
-		cmd.Stderr = os.Stderr
-		out, err := cmd.Output()
-		if err != nil {
-			return fmt.Errorf("preparing debug routes: %v", err)
-		}
-		// Scope GOFLAGS to this launch. Do not change go env or the parent IDE.
-		if flags := strings.TrimSpace(string(out)); flags != "" {
-			if err := os.Setenv("GOFLAGS", flags); err != nil {
-				return err
-			}
-		}
+		return runDebugDAP(path, args)
 	}
 	return startTool(path, args)
 }

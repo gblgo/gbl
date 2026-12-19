@@ -313,8 +313,7 @@ func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int6
 		cleanupMultipart(r)
 		return classifyMultipartParseError(err)
 	}
-	r.MultipartForm = parsed
-	r.PostForm = cloneFormValues(parsed.Value)
+	installParsedMultipart(r, parsed)
 	return nil
 }
 
@@ -332,9 +331,14 @@ func parseMultipartStream(r *http.Request, body io.Reader, boundary string, memo
 	if parseErr != nil {
 		return classifyMultipartParseError(parseErr)
 	}
+	installParsedMultipart(r, parsed)
+	return nil
+}
+
+// installParsedMultipart assigns the parsed form and clones its values into PostForm.
+func installParsedMultipart(r *http.Request, parsed *multipart.Form) {
 	r.MultipartForm = parsed
 	r.PostForm = cloneFormValues(parsed.Value)
-	return nil
 }
 
 // validateMultipartFileSizes scans the already bounded body before the standard

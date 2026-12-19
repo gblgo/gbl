@@ -176,10 +176,11 @@ func SetMaxFileSize(size ByteSize) {
 // SetMaxUploadFileSize sets a hard cap on each framework-parsed multipart part
 // that carries a filename, not raw-stream uploads and not non-file fields. A file
 // exceeding the cap aborts the request with 413, before the handler runs. It
-// defaults to defaultMaxUploadFileSize (1 MiB). Non-file fields are bounded only
-// by SetMaxBodySize, which caps the total body. Distinct from SetMaxFileSize,
-// which is only the in-memory spill threshold. It may be called only once. Panics
-// on a non-positive size, a second call, and once Run is claimed.
+// defaults to defaultMaxUploadFileSize (1 MiB). Non-file fields are bounded by
+// SetMaxBodySize (total body) and the standard multipart parser's own limits on
+// field count and memory. Distinct from SetMaxFileSize, which is only the
+// in-memory spill threshold. It may be called only once. Panics on a
+// non-positive size, a second call, and once Run is claimed.
 func SetMaxUploadFileSize(size ByteSize) {
 	unlock := defaultEngine.assertAssembling("SetMaxUploadFileSize")
 	if !defaultEngine.maxUploadFileSizeSet.CompareAndSwap(false, true) {
