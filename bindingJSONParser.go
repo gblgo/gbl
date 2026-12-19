@@ -394,15 +394,15 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jso
 		var fieldType reflect.Type
 		if filterMembers {
 			field, found := jsonFieldByKey(fields, rawKey, escaped)
-			if !found || field.rewrite {
+			if found && field.rewrite {
 				if !p.changed {
 					if !json.Valid(p.data) {
 						return false
 					}
 					p.changed = true
 				}
-				if len(p.data) <= jsonRewriteThreshold || found && field.direct {
-					p.direct = found && field.direct
+				if len(p.data) <= jsonRewriteThreshold || field.direct {
+					p.direct = field.direct
 					return false
 				}
 			}
@@ -416,7 +416,7 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jso
 		if !p.validValue(fieldType) {
 			return false
 		}
-		if filterMembers && fieldType == nil {
+		if filterMembers && fieldType == nil && p.changed {
 			p.discardBytes += p.index - start
 		}
 		p.index = skipJSONSpace(p.data, p.index)

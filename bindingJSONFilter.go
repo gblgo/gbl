@@ -12,8 +12,11 @@ import (
 
 // filterJSONExactForType returns the bytes to decode and whether to use the
 // identity decoder. A hidden field requires identity decoding of the original,
-// validated input. Otherwise, encoding/json decodes the original or rewritten
-// bytes. The scan can stop early, so callers must still check for syntax errors.
+// validated input. A case-mismatched field triggers a rewrite to replace the
+// request key with the canonical JSON name. Unknown fields are left in place
+// for encoding/json to ignore; they do not trigger a rewrite. Otherwise,
+// encoding/json decodes the original or rewritten bytes. The scan can stop
+// early, so callers must still check for syntax errors.
 func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
 	terminal, ok := derefType(t)
 	if !ok || hasCustomJSONDecoder(terminal) {
