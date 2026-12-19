@@ -5,11 +5,11 @@
 package gbl
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"reflect"
 	"runtime/debug"
-	"strconv"
 )
 
 // HTTPStatus is the status code a PanicProcessor returns alongside its payload.
@@ -130,17 +130,11 @@ func errorWritebackDepth(err any, depth int) ([]byte, string) {
 			// Other kinds continue through pointer unwrapping.
 		}
 		return errorWritebackDepth(elem.Interface(), depth+1)
-	case reflect.Bool:
-		return strconv.AppendBool(nil, val.Bool()), textPlainCharset
-	case reflect.Float32, reflect.Float64:
-		return strconv.AppendFloat(nil, val.Float(), 'f', -1, val.Type().Bits()), textPlainCharset
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.AppendInt(nil, val.Int(), 10), textPlainCharset
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.AppendUint(nil, val.Uint(), 10), textPlainCharset
-	case reflect.Complex64, reflect.Complex128:
-		return []byte(strconv.FormatComplex(val.Complex(), 'f', -1, val.Type().Bits())), textPlainCharset
 	default:
+		var buf bytes.Buffer
+		if writeScalarBuffer(&buf, val, nil) {
+			return buf.Bytes(), textPlainCharset
+		}
 		return typeRecognitionError, textPlainCharset
 	}
 }
