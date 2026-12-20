@@ -96,6 +96,9 @@ func mayHaveScan() bool {
 			}
 		}
 		file.Close()
+		if scanner.Err() != nil {
+			return true
+		}
 	}
 	return false
 }

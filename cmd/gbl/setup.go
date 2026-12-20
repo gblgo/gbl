@@ -15,12 +15,12 @@ import (
 	"strings"
 )
 
-// initializeProject checks the project and existing editor configurations
-// before installing shared tools or updating the user's environment.
+// initializeProject installs shared tools, omitting editor files in launcher-only mode.
 func initializeProject(args []string, persistPath func(home, bin string) error) error {
 	vscode := len(args) == 1 && args[0] == "--vscode"
-	if len(args) > 0 && !vscode {
-		return errors.New("usage: gbl init [--vscode]")
+	launcherOnly := len(args) == 1 && args[0] == "--launcher-only"
+	if len(args) > 0 && !vscode && !launcherOnly {
+		return errors.New("usage: gbl init [--vscode|--launcher-only]")
 	}
 	cmd := exec.Command("go", "list", "-find", "-f", "{{.Name}}", ".")
 	cmd.Stderr = os.Stderr
@@ -40,7 +40,7 @@ func initializeProject(args []string, persistPath func(home, bin string) error) 
 	if vscode {
 		adapter = adapterPath(home)
 		configs, message, err = planVSCode(adapter)
-	} else {
+	} else if !launcherOnly {
 		configs, err = planIDE()
 	}
 	if err != nil {
@@ -65,6 +65,9 @@ func initializeProject(args []string, persistPath func(home, bin string) error) 
 	fmt.Println("GBL launcher:", path)
 	if addPath {
 		fmt.Println("Open a new terminal to pick up the user PATH. Restart an IDE hosting your terminal.")
+	}
+	if launcherOnly {
+		return nil
 	}
 	if vscode {
 		if err := writeIDEFiles(".vscode", configs); err != nil {

@@ -3,8 +3,8 @@
 // license that can be found in the LICENSE file.
 
 // Command gbl runs the Go tool with annotation-based route registration.
-// Run it from the application's main package. Only init installs a launcher
-// and writes IDE configurations. It never edits the application's Go files.
+// Run it from the application's main package. Only init installs a launcher;
+// editor configuration generation is optional. It never edits application Go files.
 package main
 
 import (
@@ -21,10 +21,11 @@ import (
 const framework = "github.com/gblgo/gbl"
 
 // usage describes CLI commands, route annotations and optional editor setup.
-const usage = `Usage: gbl init [--vscode]
+const usage = `Usage: gbl init [--vscode|--launcher-only]
        gbl run [build flags] [. program arguments]
        gbl build [go build flags] [.]
        gbl test [go test flags] [./...]
+       gbl check-launcher
 
 Run from the main package. By default GBL scans it and all eligible subpackages
 in the same module. To limit additional files, put this directly above func main:
@@ -42,10 +43,17 @@ Use "gbl run . -port 8080" to pass flags to the application.
 Optional one-time setup per application and editor:
   go run github.com/gblgo/gbl/cmd/gbl init
   go run github.com/gblgo/gbl/cmd/gbl init --vscode
-Installs a per-user gbl launcher, updates the user PATH if needed and adds
-GoLand configurations in .run. Use init --vscode for VS Code instead, including
-the Go extension's Run Test and Debug Test actions. Debugging requires Delve.
-Each project selects its own GBL version through Go modules.
+  go run github.com/gblgo/gbl/cmd/gbl init --launcher-only
+Installs a per-user gbl launcher and updates the user PATH if needed.
+Default init adds GoLand configurations in .run. Use init --vscode for VS Code,
+including the Go extension's Run Test and Debug Test actions. Use init --launcher-only
+for just the global command, without IDE files or debug/test adapters.
+The two options are mutually exclusive. Debugging requires Delve.
+Each project selects its own GBL version through Go modules and local replaces.
+check-launcher compares embedded launcher build information with the project's
+selected framework version, reporting "up-to-date" or "outdated" without a version number.
+init rebuilds missing or differently versioned compatible launchers. Local replacements
+use "(devel)"; edits within the same version do not trigger a rebuild.
 `
 
 // main prints help or executes a CLI action while preserving command failure exit codes.
@@ -91,6 +99,32 @@ func execute(action string, args []string) error {
 		return overlay.CoverTool(args)
 	case "init":
 		return initializeProject(args, addUserPath)
+	case "check-launcher":
+		if len(args) != 0 {
+			return errors.New("check-launcher takes no arguments")
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		path, _, err := launcherPath(home)
+		if err != nil {
+			return err
+		}
+		version, err := projectLauncherVersion()
+		if err != nil {
+			return err
+		}
+		current, err := checkLauncherVersion(path, version)
+		if err != nil {
+			return err
+		}
+		if current {
+			fmt.Println("up-to-date")
+		} else {
+			fmt.Println("outdated")
+		}
+		return nil
 	case "prepare", "prepare-test":
 		if len(args) != 0 {
 			return fmt.Errorf("%s takes no arguments", action)

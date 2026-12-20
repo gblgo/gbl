@@ -485,7 +485,7 @@ const nativeArenaChunk = 128
 func (form *pooledForm) parseNativeAndSelected(
 	keys requestKeySet, selective bool,
 ) (url.Values, int, error) {
-	raw := string(form.bodyBuffer.Bytes())
+	raw := form.bodyBuffer.String()
 	if !queryWithinParameterLimit(raw) {
 		return nil, 0, errQueryParameterLimit
 	}

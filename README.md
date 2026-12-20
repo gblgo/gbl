@@ -158,21 +158,45 @@ named Go file "main.go" would omit generated routes; use a package target such a
 to pass arguments to your program. Arguments after `.` are not build targets.
 There is no `setup` command.
 
-If you want a per-user `gbl` shortcut and editor integration, optionally run
-one of these commands once per application/editor:
+`run`, `build` and `test` forward Go build/test flags, with GBL supplying the
+route-registration overlay. Source-selection flags such as `-tags` also apply
+to route discovery.
 
-| Editor | Optional initialization | Afterwards |
+If you want a per-user `gbl` shortcut, optionally run one of these commands
+from the application's main package:
+
+| Mode | Optional initialization | Afterwards |
 | --- | --- | --- |
 | GoLand | `go run github.com/gblgo/gbl/cmd/gbl init` | **GBL** (Run/Debug) or **GBL Test** |
-| VS Code | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | **GBL**, **GBL Test**, **Run Test** or **Debug Test** |
+| VS Code without an extension | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | **GBL**, **GBL Test**, **Run Test** or **Debug Test** |
+| Launcher only | `go run github.com/gblgo/gbl/cmd/gbl init --launcher-only` | Global `gbl` command; no IDE files or debug/test adapters |
+
+`--vscode` and `--launcher-only` are mutually exclusive. Launcher-only mode is
+for command-line use or extensions that manage their own IDE integration; it
+creates neither `.vscode/` nor `.run/` configurations.
 
 Before `init`, have an existing `go.mod` and a buildable main package with its
 `func main()` entry point. `init` is not a project scaffolder and creates no Go
-source. It installs shared launchers, may update the user PATH and writes local
-editor configurations; restart the terminal/IDE if PATH changed. Debugging
-requires Delve. Each project uses the GBL version selected by its Go module.
-After the shortcut exists, another project can use `gbl init` or
-`gbl init --vscode`. Route changes require no repeated initialization.
+source. It installs shared launchers, may update the user PATH and, unless
+`--launcher-only` is selected, writes local editor configurations. Restart the
+terminal/IDE if PATH changed. Debugging requires Delve.
+
+The global launcher delegates to `go run github.com/gblgo/gbl/cmd/gbl` in the
+calling project, using that project's selected dependency and local replacements.
+It does not pin every project to one global framework version. After installation,
+another project can use `gbl init`, `gbl init --vscode` or `gbl init --launcher-only`.
+Route changes require no repeated initialization.
+
+`check-launcher` compares the launcher's embedded Go module version with the
+project's selected GBL version and prints `up-to-date` or `outdated`, not a version
+number. `init` rebuilds missing or differently versioned compatible launchers,
+including the debug/test adapters in `--vscode` mode. No separate version file or
+manually maintained version constant is needed. Versioned replacements use their
+actual release; local replacements use `(devel)`. Same-version source edits do not
+trigger a rebuild. Unrelated executables and symbolic links are never overwritten.
+Updates build before replacing the old executable. A running Windows launcher may
+leave a `.gbl-previous-*` backup until it exits; a later successful `init` removes
+unlocked compatible backups.
 
 GoLand configurations live in `.run/`. For fresh generated configurations,
 `init` also creates `.run/.gitignore` when no local ignore file already exists,
@@ -190,6 +214,7 @@ conflict.
 | Test coverage | `gbl test -coverprofile=coverage.out ./...` | `go run github.com/gblgo/gbl/cmd/gbl test -coverprofile=coverage.out ./...` |
 | Build | `gbl build -o hello .` | `go run github.com/gblgo/gbl/cmd/gbl build -o hello .` |
 | Build with coverage | `gbl build -cover -o hello .` | `go run github.com/gblgo/gbl/cmd/gbl build -cover -o hello .` |
+| Check launcher status | `gbl check-launcher` | `go run github.com/gblgo/gbl/cmd/gbl check-launcher` |
 | Show help | `gbl help` | `go run github.com/gblgo/gbl/cmd/gbl help` |
 
 Test registration is injected as a `_test.go` file, outside production coverage.
@@ -199,9 +224,9 @@ An existing `-toolexec` wrapper is preserved. Inspect test coverage with
 `go tool cover -func=coverage.out`. For binary coverage, set `GOCOVERDIR` to an
 existing directory when running the instrumented binary, exercise the app and
 stop it gracefully, then use `go tool covdata textfmt -i=<directory> -o=coverage.out`.
-Generated route source is not part of production coverage. These coverage paths
-apply to CLI-driven builds and tests; IDE debug sessions (VS Code F5, GoLand)
-use the framework's test overlay and follow standard `go test` coverage rules.
+These registration-exclusion guarantees apply to `gbl test` and CLI coverage
+builds/runs, not generally to IDE debug-test launches. IDE testing and debugging
+use separate preparation paths; do not assume identical coverage treatment.
 
 For a stripped deployment binary:
 
