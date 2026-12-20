@@ -22,9 +22,6 @@ const (
 
 // renderRoutes emits a complete route table, including an empty CLI application.
 func renderRoutes(calls []routeCall, reserved map[string]bool) ([]byte, error) {
-	if len(calls) == 0 {
-		return nil, nil
-	}
 	var src bytes.Buffer
 	lib := frameworkAlias
 	for i := 0; reserved[lib]; i++ {
