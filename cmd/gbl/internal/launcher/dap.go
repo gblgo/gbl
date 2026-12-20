@@ -438,15 +438,17 @@ func prepareDebugLaunch(ctx context.Context, body []byte) ([]byte, error) {
 		return nil, err
 	}
 	args := append([]string{"run"}, modules...)
-	args = append(args, "github.com/gblgo/gbl/cmd/gbl", "debug-flags")
+	args = append(args, cliPackage, "debug-flags")
 	args = append(args, flags...)
 	args = append(args, "--", program)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cancelDebugGenerator(cmd)
 	cmd.WaitDelay = 5 * time.Second
-	cmd.Dir, cmd.Env, cmd.Stderr = buildDir, env, os.Stderr
+	cmd.Dir, cmd.Env = buildDir, env
+	stderr := &frameworkStderr{output: os.Stderr}
+	cmd.Stderr = stderr
 	out, err := cmd.Output()
-	if err != nil {
+	if err = errors.Join(err, stderr.flush()); err != nil {
 		return nil, err
 	}
 	if generated := strings.TrimSpace(string(out)); generated != "" {
