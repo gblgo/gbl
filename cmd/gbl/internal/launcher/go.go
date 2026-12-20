@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -25,11 +26,12 @@ func runGo(args []string) error {
 
 	// Resolve annotations with the project's GBL version, including replace
 	// directives. Keep generator output separate from go test -json.
-	params := []string{"run", "github.com/gblgo/gbl/cmd/gbl", "test-source"}
+	params := []string{"run", cliPackage, "test-source"}
 	cmd := exec.Command(goTool, append(params, args[1:]...)...)
-	cmd.Stderr = os.Stderr
+	stderr := &frameworkStderr{output: os.Stderr}
+	cmd.Stderr = stderr
 	src, err := cmd.Output()
-	if err != nil {
+	if err = errors.Join(err, stderr.flush()); err != nil {
 		return fmt.Errorf("preparing test routes: %v", err)
 	}
 	if len(src) == 0 {

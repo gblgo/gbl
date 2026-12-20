@@ -9,11 +9,19 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 )
+
+const framework = "github.com/gblgo/gbl"
+const cliPackage = framework + "/cmd/gbl"
+const missingCLIError = "no required module provides package " + cliPackage + "; to add it:\n\tgo get " + cliPackage
+const frameworkDependencyHint = "WARN GBL framework dependency is missing or does not include the CLI.\nTo add it: go get " + framework
+
+var missingCLIErrors = []string{missingCLIError, strings.ReplaceAll(missingCLIError, "\n", "\r\n")}
 
 // main runs the selected launcher mode and preserves command failure exit codes.
 func main() {
@@ -35,8 +43,42 @@ func run() error {
 	case "gbl-go":
 		return runGo(os.Args[1:])
 	}
-	args := append([]string{"run", "github.com/gblgo/gbl/cmd/gbl"}, os.Args[1:]...)
+	args := append([]string{"run", cliPackage}, os.Args[1:]...)
 	cmd := exec.Command("go", args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd.Run()
+	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
+	stderr := &frameworkStderr{output: os.Stderr}
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	return errors.Join(err, stderr.flush())
+}
+
+type frameworkStderr struct {
+	output  io.Writer
+	pending string
+}
+
+func (w *frameworkStderr) Write(data []byte) (int, error) {
+	w.pending += string(data)
+	for _, diagnostic := range missingCLIErrors {
+		w.pending = strings.ReplaceAll(w.pending, diagnostic, frameworkDependencyHint)
+	}
+	keep := 0
+	for _, diagnostic := range missingCLIErrors {
+		for length := min(len(w.pending), len(diagnostic)-1); length > keep; length-- {
+			if strings.HasSuffix(w.pending, diagnostic[:length]) {
+				keep = length
+				break
+			}
+		}
+	}
+	end := len(w.pending) - keep
+	_, err := io.WriteString(w.output, w.pending[:end])
+	w.pending = w.pending[end:]
+	return len(data), err
+}
+
+func (w *frameworkStderr) flush() error {
+	_, err := io.WriteString(w.output, w.pending)
+	w.pending = ""
+	return err
 }
