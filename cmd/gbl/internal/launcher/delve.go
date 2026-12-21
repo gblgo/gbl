@@ -5,11 +5,12 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 )
 
 // runDelve preserves the native Go extension's DAP connection and test filter.
@@ -20,7 +21,7 @@ func runDelve(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(args) > 0 && args[0] == "dap" && os.Getenv("GBL_DEBUG_ROUTES") == "1" {
+	if len(args) > 0 && args[0] == "dap" && os.Getenv(cli.DebugRoutesEnv) == cli.DebugRoutesEnabled {
 		return runDebugDAP(path, args)
 	}
 	return startTool(path, args)
@@ -29,7 +30,7 @@ func runDelve(args []string) error {
 // findDelve also checks the default go install locations, since the Go
 // extension can find dlv there even when the directory isn't on PATH.
 func findDelve() (string, error) {
-	if path := os.Getenv("GBL_DLV"); path != "" {
+	if path := os.Getenv(cli.DelveEnv); path != "" {
 		if !filepath.IsAbs(path) {
 			return "", errors.New("GBL_DLV must be an absolute path to Delve")
 		}
@@ -43,15 +44,11 @@ func findDelve() (string, error) {
 		}
 		return exec.LookPath(path)
 	}
-	if path, err := exec.LookPath("dlv"); err == nil {
+	if path, err := exec.LookPath(cli.Delve); err == nil {
 		return path, nil
 	}
-	var env struct{ GOBIN, GOPATH string }
-	data, err := exec.Command("go", "env", "-json", "GOBIN", "GOPATH").Output()
+	env, err := cli.ReadGoEnv()
 	if err != nil {
-		return "", err
-	}
-	if err := json.Unmarshal(data, &env); err != nil {
 		return "", err
 	}
 	dirs := []string{env.GOBIN}
@@ -60,7 +57,7 @@ func findDelve() (string, error) {
 	}
 	for _, dir := range dirs {
 		if filepath.IsAbs(dir) {
-			if path, err := exec.LookPath(filepath.Join(dir, "dlv")); err == nil {
+			if path, err := exec.LookPath(filepath.Join(dir, cli.Delve)); err == nil {
 				return path, nil
 			}
 		}

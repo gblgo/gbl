@@ -9,7 +9,6 @@ package main
 import (
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 )
 
@@ -20,8 +19,10 @@ func startTool(path string, args []string) error {
 	return cmd.Run()
 }
 
+// cancelDebugGenerator includes the generator's children on Windows and
+// falls back to killing the direct child if task kill fails.
 func cancelDebugGenerator(cmd *exec.Cmd) {
-	if runtime.GOOS != "windows" {
+	if !isWindows {
 		return
 	}
 	cmd.Cancel = func() error {

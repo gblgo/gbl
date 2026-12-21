@@ -5,39 +5,37 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
 // runGo is the workspace's go.alternateTools.go entry. Only go test
 // invocations launched from the workspace root can receive a route overlay.
 func runGo(args []string) error {
-	goTool, err := exec.LookPath("go")
+	goTool, err := exec.LookPath(cli.GoTool)
 	if err != nil {
 		return err
 	}
-	if len(args) == 0 || args[0] != "test" || !inTestRoot(os.Getenv("GBL_TEST_ROOT")) {
+	if len(args) == 0 || args[0] != cli.Test || !inTestRoot(os.Getenv(cli.TestRootEnv)) {
 		return startTool(goTool, args)
 	}
 
 	// Resolve annotations with the project's GBL version, including replace
 	// directives. Keep generator output separate from go test -json.
-	params := []string{"run", cliPackage, "test-source"}
+	params := []string{cli.Run, cliPackage, cli.TestSource}
 	cmd := exec.Command(goTool, append(params, args[1:]...)...)
-	stderr := &frameworkStderr{output: os.Stderr}
-	cmd.Stderr = stderr
-	src, err := cmd.Output()
-	if err = errors.Join(err, stderr.flush()); err != nil {
+	src, err := frameworkOutput(cmd)
+	if err != nil {
 		return fmt.Errorf("preparing test routes: %v", err)
 	}
 	if len(src) == 0 {
 		return startTool(goTool, args)
 	}
-	return overlay.Run(goTool, "test", args[1:], src, nil)
+	return overlay.Run(goTool, cli.Test, args[1:], src, nil)
 }
 
 // inTestRoot checks whether GBL_TEST_ROOT and the working directory refer
