@@ -453,18 +453,6 @@ func (form *pooledForm) appendSelectedValues(values url.Values, keys requestKeyS
 	}
 }
 
-// appendArenaValue copies one large body field into independent selected
-// storage. mergeQueryViews never appends to a key already owned by PostForm.
-func (form *pooledForm) appendArenaValue(key string, values []string) {
-	owned := make([]string, len(values))
-	copy(owned, values)
-	set := formValueSlicePool.Get().(*pooledFormValues)
-	set.values = nil
-	form.objects[key] = set
-	form.sets = append(form.sets, set)
-	form.values[key] = owned
-}
-
 // nativeStackKeys bounds keys stored in the stack-backed native form path.
 const nativeStackKeys = 16
 
@@ -615,9 +603,13 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 	repeatedRaw, repeatedCount := repeatedQueryKey(raw)
 	pairs := strings.Count(raw, "&") + 1
 	var repeatedKey string
+	var repeatedErr error
 	var repeatedValues []string
+	var lastPair, lastValue string
 	if repeatedCount != 0 {
-		repeatedKey, _ = url.QueryUnescape(repeatedRaw)
+		// Report a malformed sampled key only when its pair is reached,
+		// preserving the first error in wire order.
+		repeatedKey, repeatedErr = url.QueryUnescape(repeatedRaw)
 		// Extrapolate the bounded sample only for dense repeats. The caller
 		// already enforced maxQueryParameters, including empty pairs.
 		estimate := min(pairs, maxQueryParameters) * repeatedCount / nativeRepeatedScanPairs
@@ -635,27 +627,41 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
+		count++
+		// Only a byte-for-byte match can reuse the previous validation
+		// and decoding. Both strings are immutable and request-local.
+		if part == lastPair {
+			repeatedValues = append(repeatedValues, lastValue)
+			continue
+		}
+		// PostForm needs every value. QueryUnescape already checks each
+		// percent escape, so only raw semicolons need a separate check.
+		if strings.Contains(part, ";") {
+			return nil, 0, errQuerySemicolon
+		}
+		rawKey, rawValue, _ := strings.Cut(part, "=")
+		key, err := repeatedKey, repeatedErr
+		if repeatedCount == 0 || rawKey != repeatedRaw {
+			key, err = url.QueryUnescape(rawKey)
+		}
 		if err != nil {
 			return nil, 0, err
 		}
-		key, value := rawKey, rawValue
-		if !plain {
-			// splitStrictQueryPair already validated every percent escape.
-			if repeatedCount != 0 && rawKey == repeatedRaw {
-				key = repeatedKey
-			} else {
-				key, _ = url.QueryUnescape(rawKey)
+		// Plain values already point into the immutable body. Two byte
+		// searches avoid the decoder's per-byte loop on this common path.
+		value := rawValue
+		if strings.Contains(rawValue, "+") || strings.Contains(rawValue, "%") {
+			value, err = url.QueryUnescape(rawValue)
+			if err != nil {
+				return nil, 0, err
 			}
-			value, _ = url.QueryUnescape(rawValue)
 		}
-		existing, seen := values[key]
-		switch {
-		case repeatedCount != 0 && key == repeatedKey:
+		if repeatedCount != 0 && key == repeatedKey {
+			lastPair, lastValue = part, value
 			repeatedValues = append(repeatedValues, value)
-		case seen:
+		} else if existing, seen := values[key]; seen {
 			values[key] = append(existing, value)
-		default:
+		} else {
 			// A single-value key takes one slot from the shared block with its
 			// capacity clamped to one, so later appends to the block cannot
 			// overwrite it and a repeat of this key reallocates instead.
@@ -666,7 +672,6 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 			arena = append(arena, value)
 			values[key] = arena[start : start+1 : start+1]
 		}
-		count++
 	}
 	if repeatedCount != 0 {
 		values[repeatedKey] = repeatedValues[:len(repeatedValues):len(repeatedValues)]
@@ -675,7 +680,9 @@ func (form *pooledForm) parseNativeAndSelectedGeneral(
 		copyRepeated := repeatedCount != 0 && len(repeatedValues) > maxPooledFormValues
 		if copyRepeated {
 			if _, wanted := keys[repeatedKey]; wanted {
-				form.appendArenaValue(repeatedKey, repeatedValues)
+				// PostForm owns this key so mergeQueryViews will never append
+				// to it. Keep the selected slice independent and out of the pool.
+				form.values[repeatedKey] = slices.Clone(repeatedValues)
 			}
 		}
 		for key := range keys {
