@@ -64,8 +64,8 @@ const (
 //  4. The response is not a 206 Partial Content representation
 //
 // Compression happens after the handler has produced its result. When identity
-// is acceptable, it replaces the body only when the compressed data is smaller
-// and sets Content-Encoding: gzip. If identity is refused, an acceptable gzip
+// is acceptable, it keeps the smaller representation. NoCompression explicitly
+// requests store-only gzip framing even if it adds bytes. If identity is refused, an acceptable gzip
 // representation bypasses size, MIME and benefit checks; otherwise an empty 406
 // replaces the automatic response. Already encoded, committed, hijacked, streaming,
 // partial and body-forbidden responses remain under their existing ownership.
@@ -142,11 +142,7 @@ func compress(level int) HandlerFunc {
 			return
 		}
 
-		// Small responses parse only identity; large responses decide both encodings in one pass.
-		var acceptance gzipAcceptance
-		for _, value := range values {
-			acceptance.scan(value, small)
-		}
+		acceptance := negotiateEncodings(values)
 		identityAllowed := acceptance.identityAllowed()
 		if small && identityAllowed {
 			return
@@ -157,12 +153,6 @@ func compress(level int) HandlerFunc {
 		for _, value := range header[contentEncoding] {
 			if value != empty {
 				return
-			}
-		}
-		if small {
-			// Gzip weights matter for small responses only after identity has been refused.
-			for _, value := range values {
-				acceptance.add(value)
 			}
 		}
 		gzipAllowed := acceptance.result()
@@ -310,18 +300,21 @@ type gzipAcceptance struct {
 	identityRefused bool
 }
 
-// add scans both encodings in one Accept-Encoding field line.
-func (a *gzipAcceptance) add(header string) {
-	a.scan(header, false)
+// negotiateEncodings scans repeated Accept-Encoding lines once without joining them.
+func negotiateEncodings(values []string) gzipAcceptance {
+	var acceptance gzipAcceptance
+	for _, value := range values {
+		acceptance.add(value)
+	}
+	return acceptance
 }
 
-// scan can defer gzip quality parsing when only the small-response identity policy matters.
-func (a *gzipAcceptance) scan(header string, identityOnly bool) {
+// add scans both encodings in one Accept-Encoding field line.
+func (a *gzipAcceptance) add(header string) {
 	for part := range strings.SplitSeq(header, comma) {
 		token, params, _ := strings.Cut(part, ";")
 		token = strings.TrimSpace(token)
-		gzip := !identityOnly && (strings.EqualFold(token, encodingGzip) ||
-			strings.EqualFold(token, encodingXGzip))
+		gzip := strings.EqualFold(token, encodingGzip) || strings.EqualFold(token, encodingXGzip)
 		identity := strings.EqualFold(token, encodingIdentity)
 		if !gzip && !identity && token != asterisk {
 			continue
@@ -369,15 +362,6 @@ func (a *gzipAcceptance) identityAllowed() bool {
 		return !a.identityRefused
 	}
 	return !a.wildcardRefused
-}
-
-// acceptsGzipValues scans repeated header lines without joining them.
-func acceptsGzipValues(values []string) bool {
-	var acceptance gzipAcceptance
-	for _, value := range values {
-		acceptance.add(value)
-	}
-	return acceptance.result()
 }
 
 // parseEncodingQuality validates the RFC quality value grammar without accepting NaN,
