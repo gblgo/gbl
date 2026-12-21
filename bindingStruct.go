@@ -328,18 +328,29 @@ func bindFieldConflictError(t reflect.Type, candidates []bindFieldCandidate) err
 // foldBindName returns a deterministic key for Unicode simple case folding.
 // Each rune is represented by the smallest member of its complete fold cycle.
 func foldBindName(name string) string {
-	var folded strings.Builder
-	folded.Grow(len(name))
+	var buf [64]byte
+	return string(appendFoldedName(buf[:0], name))
+}
+
+// appendFoldedName also supports stack-backed lookups for unknown JSON keys.
+func appendFoldedName(folded []byte, name string) []byte {
 	for _, r := range name {
+		if r < utf8.RuneSelf {
+			if 'a' <= r && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			folded = append(folded, byte(r))
+			continue
+		}
 		canonical := r
 		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
 			if next < canonical {
 				canonical = next
 			}
 		}
-		folded.WriteRune(canonical)
+		folded = utf8.AppendRune(folded, canonical)
 	}
-	return folded.String()
+	return folded
 }
 
 // recursiveStructCache records whether a struct type occurs in its own nested
@@ -398,15 +409,38 @@ func structFieldsOf(t reflect.Type) []structField {
 // promotion and dominance rules rather than the flat form-binding field list.
 var jsonStructFieldsCache sync.Map
 
-// jsonStructFieldsOf returns the cached exact-member lookup for t, including
-// promoted fields and excluding names hidden by equal-depth conflicts.
+// jsonFieldSet separates GBL's exact names from the names encoding/json
+// would also accept through case folding.
+type jsonFieldSet struct {
+	exact        map[string]*jsonFieldCandidate
+	folded       map[string]struct{}
+	maxFoldedLen int
+}
+
+// matchesFolded only runs on exact misses. An input rune can take at most
+// four bytes for every byte of its folded representation.
+func (s *jsonFieldSet) matchesFolded(name string) bool {
+	if len(name) > utf8.UTFMax*s.maxFoldedLen {
+		return false
+	}
+	var buf [64]byte
+	_, ok := s.folded[string(appendFoldedName(buf[:0], name))]
+	return ok
+}
+
+// jsonStructFieldsOf returns the dominant exact members, including promoted fields.
 func jsonStructFieldsOf(t reflect.Type) map[string]*jsonFieldCandidate {
+	return jsonFieldSetOf(t).exact
+}
+
+// jsonFieldSetOf shares immutable member lookups across routes and requests.
+func jsonFieldSetOf(t reflect.Type) *jsonFieldSet {
 	if cached, ok := jsonStructFieldsCache.Load(t); ok {
-		return cached.(map[string]*jsonFieldCandidate)
+		return cached.(*jsonFieldSet)
 	}
 	lookup := computeJSONStructFields(t)
 	actual, _ := jsonStructFieldsCache.LoadOrStore(t, lookup)
-	return actual.(map[string]*jsonFieldCandidate)
+	return actual.(*jsonFieldSet)
 }
 
 // jsonFieldCandidate is one possible exact member before dominance resolution.
@@ -486,7 +520,7 @@ func bindableTaggedStructField(field reflect.StructField, tag jsonTagInfo) bool 
 // computeJSONStructFields mirrors encoding/json breadth-first field
 // promotion, then applies exact bind names. Shallower members dominate deeper
 // ones; equal-depth members conflict unless one name came from a JSON tag.
-func computeJSONStructFields(t reflect.Type) map[string]*jsonFieldCandidate {
+func computeJSONStructFields(t reflect.Type) *jsonFieldSet {
 	// jsonEmbeddedType is one anonymous struct queued for the next breadth level.
 	type jsonEmbeddedType struct {
 		// typ is the embedded struct type to scan.
@@ -596,7 +630,12 @@ func computeJSONStructFields(t reflect.Type) map[string]*jsonFieldCandidate {
 			field.jsonKey, _ = json.Marshal(field.jsonName)
 		}
 	}
-	return lookup
+	set := &jsonFieldSet{exact: lookup, folded: make(map[string]struct{}, len(folded))}
+	for name := range folded {
+		set.folded[name] = struct{}{}
+		set.maxFoldedLen = max(set.maxFoldedLen, len(name))
+	}
+	return set
 }
 
 // selectJSONFields selects the shallowest dominant candidate by exact name.
