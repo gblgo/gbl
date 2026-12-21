@@ -12,9 +12,9 @@ import (
 
 // filterJSONExactForType returns the bytes to decode and whether to use the
 // identity decoder. A hidden field requires identity decoding of the original,
-// validated input. A case-mismatched field triggers a rewrite to replace the
-// request key with the canonical JSON name. Unknown fields are left in place
-// for encoding/json to ignore; they do not trigger a rewrite. Otherwise,
+// validated input. Rewrite exact keys that need a different canonical JSON
+// name and discard unknown keys that encoding/json would match by case folding.
+// Unrelated unknown keys alone do not trigger a rewrite. Otherwise,
 // encoding/json decodes the original or rewritten bytes. The scan can stop
 // early, so callers must still check for syntax errors.
 func filterJSONExactForType(t reflect.Type, data []byte) ([]byte, bool) {
@@ -199,12 +199,16 @@ func (p *jsonExactParser) discardRawValue() {
 // jsonFieldByKey uses the parser escape flag to avoid rescanning raw keys.
 func jsonFieldByKey(fields map[string]*jsonFieldCandidate, rawKey []byte,
 	escaped bool) (*jsonFieldCandidate, bool) {
+	field, exists := fields[jsonMemberName(rawKey, escaped)]
+	return field, exists
+}
+
+// jsonMemberName returns a transient lookup key. Never retain it past binding.
+func jsonMemberName(rawKey []byte, escaped bool) string {
 	if !escaped {
-		field, exists := fields[string(rawKey[1:len(rawKey)-1])]
-		return field, exists
+		return unsafeBytesString(rawKey[1 : len(rawKey)-1])
 	}
 	var name string
 	_ = json.Unmarshal(rawKey, &name)
-	field, exists := fields[name]
-	return field, exists
+	return name
 }

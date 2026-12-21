@@ -311,12 +311,12 @@ func (p *jsonExactParser) validValue(t reflect.Type) bool {
 		if p.data[p.index] != '{' {
 			return p.validRawValue()
 		}
-		return p.validObject(t, jsonStructFieldsOf(t), true, true)
+		return p.validObject(jsonFieldSetOf(t), nil)
 	case reflect.Map:
 		if p.data[p.index] != '{' {
 			return p.validRawValue()
 		}
-		return p.validObject(t, nil, false, true)
+		return p.validObject(nil, t.Elem())
 	case reflect.Array, reflect.Slice:
 		if t.Elem().Kind() == reflect.Uint8 || p.data[p.index] != '[' {
 			return p.validRawValue()
@@ -345,7 +345,7 @@ func (p *jsonExactParser) validRawValue() bool {
 		valid, _ := p.validString()
 		return valid
 	case '{':
-		return p.validObject(nil, nil, false, false)
+		return p.validObject(nil, nil)
 	case '[':
 		return p.validArray(nil)
 	case 't':
@@ -360,20 +360,18 @@ func (p *jsonExactParser) validRawValue() bool {
 }
 
 // validObject validates one object and balances its nesting-depth charge.
-func (p *jsonExactParser) validObject(t reflect.Type, fields map[string]*jsonFieldCandidate,
-	filterMembers, typedValues bool) bool {
+func (p *jsonExactParser) validObject(fields *jsonFieldSet, mapElem reflect.Type) bool {
 	if !p.enterContainer() {
 		return false
 	}
-	valid := p.scanValidObject(t, fields, filterMembers, typedValues)
+	valid := p.scanValidObject(fields, mapElem)
 	p.depth--
 	return valid
 }
 
-// scanValidObject scans object members after the opening brace, applying
-// optional filtering and value types.
-func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jsonFieldCandidate,
-	filterMembers, typedValues bool) bool {
+// scanValidObject checks exact struct fields or a common map element type.
+// With both arguments nil, only the JSON syntax is checked.
+func (p *jsonExactParser) scanValidObject(fields *jsonFieldSet, mapElem reflect.Type) bool {
 	p.index++
 	p.index = skipJSONSpace(p.data, p.index)
 	if p.index < len(p.data) && p.data[p.index] == '}' {
@@ -391,32 +389,33 @@ func (p *jsonExactParser) scanValidObject(t reflect.Type, fields map[string]*jso
 		}
 		p.index = skipJSONSpace(p.data, p.index+1)
 
-		var fieldType reflect.Type
-		if filterMembers {
-			field, found := jsonFieldByKey(fields, rawKey, escaped)
-			if found && field.rewrite {
+		fieldType := mapElem
+		if fields != nil {
+			name := jsonMemberName(rawKey, escaped)
+			field, found := fields.exact[name]
+			// A rewrite already drops all unknown members. Until then, guard
+			// against encoding/json binding a non-exact name to a real field.
+			if (found && field.rewrite) || (!found && !p.changed && fields.matchesFolded(name)) {
 				if !p.changed {
 					if !json.Valid(p.data) {
 						return false
 					}
 					p.changed = true
 				}
-				if len(p.data) <= jsonRewriteThreshold || field.direct {
-					p.direct = field.direct
+				if len(p.data) <= jsonRewriteThreshold || (found && field.direct) {
+					p.direct = found && field.direct
 					return false
 				}
 			}
 			if found {
 				fieldType = field.typ
 			}
-		} else if typedValues {
-			fieldType = t.Elem()
 		}
 		start := p.index
 		if !p.validValue(fieldType) {
 			return false
 		}
-		if filterMembers && fieldType == nil && p.changed {
+		if fields != nil && fieldType == nil && p.changed {
 			p.discardBytes += p.index - start
 		}
 		p.index = skipJSONSpace(p.data, p.index)

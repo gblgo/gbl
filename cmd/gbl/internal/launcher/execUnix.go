@@ -17,6 +17,8 @@ func startTool(path string, args []string) error {
 	return syscall.Exec(path, append([]string{path}, args...), os.Environ())
 }
 
+// cancelDebugGenerator isolates go run and its children in a process group
+// so cancellation can stop the entire generator without signaling the editor.
 func cancelDebugGenerator(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

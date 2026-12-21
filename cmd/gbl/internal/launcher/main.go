@@ -13,14 +13,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 )
 
-const framework = "github.com/gblgo/gbl"
-const cliPackage = framework + "/cmd/gbl"
-const missingCLIError = "no required module provides package " + cliPackage + "; to add it:\n\tgo get " + cliPackage
-const frameworkDependencyHint = "WARN GBL framework dependency is missing or does not include the CLI.\nTo add it: go get " + framework
+const isWindows = runtime.GOOS == "windows"
 
+// Resolve the CLI through the application's framework dependency. The Go
+// command's package-level installation hint would obscure that dependency.
+const (
+	framework               = cli.Framework
+	cliPackage              = cli.Package
+	missingCLIError         = "no required module provides package " + cliPackage + "; to add it:\n\tgo get " + cliPackage
+	frameworkDependencyHint = "WARN GBL framework dependency is missing or does not include the CLI.\nTo add it: go get " + framework
+)
+
+// missingCLIErrors covers both line endings without normalizing other output.
 var missingCLIErrors = []string{missingCLIError, strings.ReplaceAll(missingCLIError, "\n", "\r\n")}
 
 // main runs the selected launcher mode and preserves command failure exit codes.
@@ -38,13 +48,13 @@ func main() {
 // run selects a launcher mode by executable name or invokes the project's GBL command.
 func run() error {
 	switch strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") {
-	case "gbl-dlv":
+	case cli.DelveAdapter:
 		return runDelve(os.Args[1:])
-	case "gbl-go":
+	case cli.GoAdapter:
 		return runGo(os.Args[1:])
 	}
-	args := append([]string{"run", cliPackage}, os.Args[1:]...)
-	cmd := exec.Command("go", args...)
+	args := append([]string{cli.Run, cliPackage}, os.Args[1:]...)
+	cmd := exec.Command(cli.GoTool, args...)
 	cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
 	stderr := &frameworkStderr{output: os.Stderr}
 	cmd.Stderr = stderr
@@ -52,11 +62,21 @@ func run() error {
 	return errors.Join(err, stderr.flush())
 }
 
+// Keep generated source and flag output separate from framework diagnostics.
+func frameworkOutput(cmd *exec.Cmd) ([]byte, error) {
+	stderr := &frameworkStderr{output: os.Stderr}
+	cmd.Stderr = stderr
+	out, err := cmd.Output()
+	return out, errors.Join(err, stderr.flush())
+}
+
+// frameworkStderr rewrites the missing CLI diagnostic across arbitrary writes.
 type frameworkStderr struct {
 	output  io.Writer
 	pending string
 }
 
+// Write forwards complete text and retains only a possible diagnostic prefix.
 func (w *frameworkStderr) Write(data []byte) (int, error) {
 	w.pending += string(data)
 	for _, diagnostic := range missingCLIErrors {
@@ -77,6 +97,7 @@ func (w *frameworkStderr) Write(data []byte) (int, error) {
 	return len(data), err
 }
 
+// flush releases any unmatched suffix once the child has closed stderr.
 func (w *frameworkStderr) flush() error {
 	_, err := io.WriteString(w.output, w.pending)
 	w.pending = ""

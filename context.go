@@ -517,7 +517,9 @@ func (c *Context) AbortWithStatusJSON(status int, body any) {
 	c.terminateResponse(status)
 }
 
-// Use appends global middleware to the default engine.
+// Use appends middleware for matched routes in registration order, before Run.
+// A normal return continues the chain. Call Next to run code after the handler,
+// or AbortWithStatusString / AbortWithStatusJSON to terminate the request.
 func Use(middleware ...HandlerFunc) { defaultEngine.use(middleware...) }
 
 // appendMiddleware validates a complete batch before appending any of it.

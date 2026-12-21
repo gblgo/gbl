@@ -12,14 +12,14 @@
 ## Annotation-only quickstart
 
 Use **Go 1.27 or later**. In your application directory, create a module if
-needed and add GBL:
+needed and add GBL.
 
 ```sh
 go mod init example.com/hello
 go get github.com/gblgo/gbl
 ```
 
-Save this complete program as **`main.go`** before running any GBL command:
+Save this complete program as **`main.go`** before running any GBL command.
 
 ```go
 package main
@@ -36,7 +36,7 @@ func hello(name string) string {
 }
 ```
 
-Run from the directory containing that main package:
+Run the following command from the directory containing that main package.
 
 ```sh
 go run github.com/gblgo/gbl/cmd/gbl run
@@ -48,17 +48,27 @@ to get `Hello, Ada!`.
 The CLI generates `RegisterRoutes([]Route{...})` with each route's method,
 path, handler and parameter names, then passes it to Go through a build overlay.
 Generated source stays outside your checkout. `Run` requires that generated
-table, even for an application with no routes. There is no manual route
-registration workflow: plain `go run .` omits the table and fails at startup;
-plain Go builds and tests likewise do not discover annotations.
+table, even for an application with no routes. Registration is automatic.
+Plain `go run .` omits the table and fails at startup. Plain Go builds and
+tests also skip annotation discovery. Reserve `zz_gbl_routes.go` and
+`zz_gbl_routes_test.go` for the overlay.
 
-Place route annotations directly above ordinary, non-generic package functions,
-not methods, `main` or `init`. Handlers outside the main package must be exported.
+Use `//` line comments directly above ordinary, non-generic package functions.
+Methods, `main` and `init` cannot be handlers. Export handlers outside the main package.
 Use `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head` or `@Options`.
-Spelling is case-sensitive; known directives with the wrong case produce
+Spelling is case-sensitive. Known directives with the wrong case produce
 source-location diagnostics. Path parameters support both `/users/{id}` and
-`/users/:id`. Route paths and package prefixes must contain a nonempty segment;
-`/` alone is not supported.
+`/users/:id`. Route paths and package prefixes need a nonempty segment.
+`/` alone is unsupported. Each parameter must occupy a whole segment and
+have a distinct Go identifier other than `_`. The combined path allows up to
+1,024 nonempty segments. Changing parameter names or switching between
+`{id}` and `:id` cannot distinguish two routes with the same method.
+
+Literal matches take priority. HEAD tries explicit HEAD routes before falling
+back to GET. A known path without an explicit OPTIONS handler returns 204
+with `Allow` for ordinary OPTIONS. Another supported method on that path
+returns 405 if unmatched. An unknown path returns 404. Requests containing an
+encoded slash (`%2F`) are rejected with 400.
 
 ## Scan scope
 
@@ -120,29 +130,107 @@ all its active non-test files, even if the file declaring `@Group` is excluded
 from route selection. Build-excluded files do not contribute that metadata.
 Duplicate package declarations of `@Group` are errors, even with equal prefixes.
 
-## Middleware and exceptions
+## Handler signatures and binding
 
-Inject global middleware and the panic processor through ordinary code in
-`main`, before `Run`, not annotations. For example, replace the quickstart's
-`main` function with:
+Handlers must be non-variadic and may return at most one value. Name every
+business and file parameter. A single self-describing struct can also bind
+through its fields alone. GBL injects `*gbl.Context`, `http.ResponseWriter` and
+`gbl.SSEWriter` separately. Use `c.Context()` for cancellation and `c.Body()`
+for raw reads. A bare `*http.Request` parameter is unsupported.
+
+Add this handler to the quickstart to bind a JSON object and a path parameter.
+
+```go
+type UserInput struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// @Post("/users/{id}")
+func updateUser(input UserInput) UserInput {
+	return input
+}
+```
+
+With `Content-Type: application/json`, posting `{"id":2,"name":"Ada"}` to
+`/users/7` returns `{"id":7,"name":"Ada"}`. A string in the numeric `id`
+field fails with 400 before the path override.
+
+| Method and media type | Automatic inputs in addition to the path |
+| --- | --- |
+| GET, HEAD, DELETE, OPTIONS | URL query only |
+| POST, PUT, PATCH with nonempty `application/json` or `application/*+json` | JSON body. Missing JSON fields do not fall back to query values |
+| POST, PUT, PATCH with `application/x-www-form-urlencoded` or no Content-Type | Form values, then query values for absent keys |
+| POST, PUT, PATCH with `multipart/form-data` | Body fields and files, then query values for absent text keys |
+| POST, PUT, PATCH with another valid media type | URL query. The body stays available for manual reading |
+
+- A single business parameter receives the whole JSON value. For `func save(name string)`
+  the body is `"Ada"`. For `func save(name string, count int)` use
+  `{"name":"Ada","count":2}`. Injected parameters do not change that count.
+- JSON member names match exactly, including nested struct fields. Set an explicit
+  `json` tag or GBL lowercases only the first rune (`ID` becomes `iD`).
+  `json:"-"` skips a field. Unknown names are ignored. A type implementing
+  `json.Unmarshaler` controls its own decoding.
+- A bound value or its pointer can implement `Validate() error`. The first
+  non-nil error stops the handler and normally returns its message with 400.
+  Keep validation messages safe to display. Nil pointers skip validation.
+- Structs, maps, arrays and non-byte slices return JSON. Scalars, byte slices
+  and errors produce text. Returning an error alone does not choose an error
+  status. Use an explicit response or a context abort to set one.
+
+## Startup, middleware and shutdown
+
+Configure the single engine before `Run`. Each of `SetConfig`, `SetLogger`,
+`SetCorsConfig`, `SetCompress`, `SetMaxBodySize`, `SetMaxFileSize` and
+`SetMaxUploadFileSize` may be called once. `Run` blocks and can be claimed
+only once per process, even if startup fails.
+
+The default listener uses **all interfaces** on port `9801`. Read, header-read,
+write and idle timeouts default to 10s, 5s, 10s and 60s respectively.
+`SetConfig` replaces the entire snapshot. Supply a decimal `Port` string
+without a leading colon and either both TLS paths (`CertFile`, `KeyFile`) or
+neither. Zero read and write timeouts disable their server deadlines. Zero
+header-read and idle timeouts inherit the read timeout. SSE applies a separate
+per-frame deadline.
+
+Custom loggers must handle concurrent calls, return promptly and avoid
+calling the GBL logging functions recursively. At startup GBL probes
+`Warn` and `Error`. A logger panic triggers a best-effort diagnostic and
+exits the process with status 1, skipping pending defers.
+
+For middleware that checks a request before the handler, replace the
+quickstart's `main` with the following function.
 
 ```go
 func main() {
 	gbl.Use(func(c *gbl.Context) {
+		if c.Path() == "/hello" && c.Query("name") == "" {
+			c.AbortWithStatusString(400, "name is required")
+		}
 		c.Next()
-	})
-	gbl.RegisterPanicProcessor(func(_ any) (any, gbl.HTTPStatus) {
-		return "Internal Server Error", gbl.HTTPStatus(500)
 	})
 	gbl.Run()
 }
 ```
 
-`Use` appends middleware to the global route chain. A panic processor renders
-panics reaching the outer request boundary only while the response is
-uncommitted and unhijacked; it must not expose internal error details.
-`http.ErrAbortHandler` bypasses framework logging and panic rendering and
-propagates to `net/http` to abort the request, rather than becoming a 500 reply.
+`Use` appends middleware in registration order. `Next` runs the rest of the
+chain immediately, so code after it can inspect `c.Result()`. Returning
+without calling `Next` still lets the chain continue. `AbortWithStatusString`
+and `AbortWithStatusJSON` terminate it and skip ordinary code after `Next`.
+Deferred cleanup still runs. An already recorded status or response is preserved.
+Keep the pooled context, writer and body within the request lifetime.
+
+The default panic renderer preserves framework errors and sends a generic 500
+for unexpected panics. **`RegisterPanicProcessor` takes over the status and
+body even for binding, validation and body-limit failures** reaching the
+outer panic boundary. An unconditional 500 processor turns those 400 and 413
+responses into 500s. Avoid disclosing internal errors. Committed or hijacked
+responses cannot be replaced. `http.ErrAbortHandler` propagates to `net/http`.
+
+SIGINT or SIGTERM starts a five-second graceful shutdown. For explicit
+shutdown, call `gbl.Shutdown(ctx)` from another goroutine and wait for it
+to return before the process exits. Windows services should use their own
+stop hook because SIGTERM may never arrive.
 
 ## CLI and optional editor integration
 
@@ -151,7 +239,7 @@ or editor setup. Every run, test or build regenerates the route table.
 Use package targets such as `.` or `./...` for build and test, not named Go files:
 
 ```text
-named Go file "main.go" would omit generated routes; use a package target such as . or ./...
+named Go file "main.go" would omit generated routes, use a package target such as "." or "./..."
 ```
 
 `gbl run` always builds the current main package; use `gbl run . <arguments>`
@@ -160,32 +248,32 @@ There is no `setup` command.
 
 `run`, `build` and `test` forward Go build/test flags, with GBL supplying the
 route-registration overlay. Source-selection flags such as `-tags` also apply
-to route discovery.
+to route discovery. Change directory before invoking GBL. The CLI rejects
+`-C` and a custom `-overlay`, including an overlay inherited from `GOFLAGS`.
 
-If you want a per-user `gbl` shortcut, optionally run one of these commands
-from the application's main package:
+### Optional setup
 
-| Mode | Optional initialization | Afterwards |
+Run each command you need from the application's main package. The project
+needs a `go.mod` and a valid `func main()` in an active non-test file.
+
+| Goal | Command | What changes |
 | --- | --- | --- |
-| GoLand | `go run github.com/gblgo/gbl/cmd/gbl init` | **GBL** (Run/Debug) or **GBL Test** |
-| VS Code without an extension | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | **GBL**, **GBL Test**, **Run Test** or **Debug Test** |
-| Launcher only | `go run github.com/gblgo/gbl/cmd/gbl init --launcher-only` | Global `gbl` command; no IDE files or debug/test adapters |
+| Install or update the `gbl` shortcut | `go run github.com/gblgo/gbl/cmd/gbl init` | Per-user launcher and user PATH if needed. No editor files. |
+| Configure GoLand | `go run github.com/gblgo/gbl/cmd/gbl init --goland` | **GBL** and **GBL Test** in `.run/` only. No launcher installation or PATH changes. |
+| Configure VS Code without the GBL extension | `go run github.com/gblgo/gbl/cmd/gbl init --vscode` | Launcher, user PATH if needed, VS Code adapters and project settings for **Run Test**, **Debug Test** and **F5**. |
 
-`--vscode` and `--launcher-only` are mutually exclusive. Launcher-only mode is
-for command-line use or extensions that manage their own IDE integration; it
-creates neither `.vscode/` nor `.run/` configurations.
+**Upgrading from an earlier CLI?** Plain `init` now handles the launcher only.
+If your script used it to configure GoLand, add `init --goland` as a separate
+step. GoLand runs the project CLI through `go run` and works without the shortcut.
+With the GBL VS Code extension, use its **Initialize or Update Launcher** command
+or let it prepare the launcher on first use. You can skip `init --vscode`.
 
-Before `init`, have an existing `go.mod` and a buildable main package with its
-`func main()` entry point. `init` is not a project scaffolder and creates no Go
-source. It installs shared launchers, may update the user PATH and, unless
-`--launcher-only` is selected, writes local editor configurations. Restart the
-terminal/IDE if PATH changed. Debugging requires Delve.
-
-The global launcher delegates to `go run github.com/gblgo/gbl/cmd/gbl` in the
-calling project, using that project's selected dependency and local replacements.
-It does not pin every project to one global framework version. After installation,
-another project can use `gbl init`, `gbl init --vscode` or `gbl init --launcher-only`.
-Route changes require no repeated initialization.
+Restart the terminal or IDE after a PATH change. The launcher resolves the
+current project's GBL module and local replacements on each invocation.
+Once installed, use `gbl init --goland` or `gbl init --vscode` in another project.
+Choose one editor flag per invocation. Route changes need no repeated setup.
+Debugging requires Delve. Initialization creates no Go source and checks the
+entry point only. Use `gbl build .` for full compilation.
 
 `check-launcher` compares the launcher's embedded Go module version with the
 project's selected GBL version and prints `up-to-date` or `outdated`, not a version
@@ -195,11 +283,11 @@ manually maintained version constant is needed. Versioned replacements use their
 actual release; local replacements use `(devel)`. Same-version source edits do not
 trigger a rebuild. Unrelated executables and symbolic links are never overwritten.
 Updates build before replacing the old executable. A running Windows launcher may
-leave a `.gbl-previous-*` backup until it exits; a later successful `init` removes
+leave a `.gbl-previous-*` backup until it exits; a later launcher update removes
 unlocked compatible backups.
 
 GoLand configurations live in `.run/`. For fresh generated configurations,
-`init` also creates `.run/.gitignore` when no local ignore file already exists,
+`init --goland` also creates `.run/.gitignore` when no local ignore file already exists,
 ignoring only its generated configuration files and that ignore file. This is
 an intentional local Git ignore, not a build exclusion: **GBL Run/Debug still
 works**. Existing ignore rules are not overwritten, and customized editor
@@ -235,16 +323,25 @@ go run github.com/gblgo/gbl/cmd/gbl build -trimpath -ldflags="-s -w" -o hello .
 ```
 
 Run the binary itself with `./hello`. On Windows, build with `-o hello.exe` and
-run `hello.exe`. It needs neither application source nor the GBL CLI or DWARF
-metadata at runtime; parameter names
-and route metadata are compiled into the generated table. `-trimpath` and
+run `.\hello.exe` in PowerShell. Quote flags with dotted filenames in PowerShell,
+for example `gbl test '-coverprofile=coverage.out' ./...` and
+`go tool cover '-func=coverage.out'`. The binary needs neither application
+source nor the GBL CLI or DWARF metadata at runtime. Parameter names and
+route metadata are compiled into the generated table. `-trimpath` and
 symbol/DWARF stripping are supported.
 
-## Request semantics
+## Request limits and streaming
 
 - `Context.Query` and `QueryValues` are tolerant accessors. Strict query/form
   syntax checks run only on binding paths that parse those inputs; JSON binding
-  does not parse an unused malformed query.
+  does not parse an unused malformed query. The 10,000-parameter query cap is
+  checked before routing even for JSON. URL-encoded bodies have a separate
+  10,000-parameter cap. Empty pairs between ampersands count.
+- A handler with only injected parameters does not trigger automatic binding.
+  `FormValue` and `PostFormValue` do not initiate parsing. Before binding,
+  `FormValue` can only read the query. After binding, the body may be exhausted.
+  A known oversized POST, PUT or PATCH body fails with 413 before the handler.
+  For unknown lengths, a raw reader must handle `*http.MaxBytesError` itself.
 - For JSON struct arguments, successful JSON decoding and field-type checks
   precede path-field overrides. A path value does not hide an invalid JSON field
   type. Scalar parameters retain their separate path-first rule; JSON syntax
@@ -256,11 +353,21 @@ symbol/DWARF stripping are supported.
   or body-forbidden responses.
 - Multipart uses `SetMaxBodySize` for the total body cap (5 MiB by default) and
   `SetMaxUploadFileSize` for each file (1 MiB by default). `SetMaxFileSize` controls
-  aggregate in-memory file content, not upload size or total request memory; its
-  effective budget is capped by the per-file limit. Known bodies of at least
+  aggregate in-memory file content (2 MiB by default). Its effective budget is
+  capped by the per-file limit. Known bodies of at least
   64 KiB stream only when the total cap fits both that limit and the file memory
   budget. Other bodies remain buffered and may require a file-size scan before
-  parsing can spill to disk.
+  parsing can spill to disk. Use named `multipart.FileHeader` parameters,
+  pointers to them or slices of either. Close opened files and copy any data
+  you need before request cleanup removes temporary files.
+- `SetCorsConfig` handles preflights before routing. A preflight needs a
+  single valid method token. List `Authorization` explicitly in `AllowedHeaders`.
+  With credentials enabled, origins, methods and request headers must all be
+  explicit. Actual requests can still reach handlers when CORS permission
+  is denied. Enforce access control in your application.
+- To stream server-sent events, declare `gbl.SSEWriter` on a GET handler
+  with no return value or other response writer. Check errors from `Send`
+  and select on `Done()` to stop a long-running stream. Returning ends it.
 
 ## Generated-source cache
 
@@ -273,10 +380,20 @@ Old persistent sources are not automatically garbage-collected: native Go/IDE
 build readers do not register their lifetime, so even an older manifest's source
 may still be in use. **Stop all related Go builds, IDE launches and debug sessions
 first**, then, if needed, manually remove only this checkout's cache directory
-under the user home. The
-next `prepare`/`prepare-test` (including IDE pre-launch preparation), debug
-preparation or initialized editor launch recreates the needed inputs. `init`
-can restore generated editor integration but does not itself populate the route
-cache. The manifest path appears in GoLand's generated run configurations or
+under the user home. The next `prepare`/`prepare-test` (including IDE pre-launch preparation), debug
+preparation or initialized editor launch recreates the needed inputs. Use
+`init --goland` or `init --vscode` to restore generated editor settings.
+Neither command populates the route cache. The manifest path appears in GoLand's generated run configurations or
 `gbl debug-flags` output. Do not remove another checkout's cache or clear it during
 active builds or debugging.
+
+## Testing the framework
+
+The framework's `*_test.go` files are local and excluded from Git. With those
+files present, run `go test -count=1 ./...` and `go vet ./...` from the repository root.
+These tests exercise the framework and its CLI directly. The CLI tests use
+temporary application modules with a local replacement. The debug adapter
+test starts a child process and uses the local loopback interface. Run
+`go test -race -count=1 ./...` on a supported platform with cgo and a C
+compiler available. In an annotated application, continue to use `gbl test`
+so the application receives its generated route table.

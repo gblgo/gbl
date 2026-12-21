@@ -32,12 +32,12 @@ func (r *scanPlan) setScan(tail string, pos token.Position) error {
 	if r.scanAt.IsValid() {
 		return fmt.Errorf("%s: duplicate @Scan (first declared at %s)", pos, r.scanAt)
 	}
-	expr, err := parser.ParseExpr("Scan" + tail)
+	expr, err := parser.ParseExpr(scanDirective + tail)
 	call, ok := expr.(*ast.CallExpr)
 	if err != nil || !ok || len(call.Args) == 0 || call.Ellipsis.IsValid() {
 		return fmt.Errorf(`%s: expected @Scan("directory", "*Handler.go") with at least one rule`, pos)
 	}
-	if fn, ok := call.Fun.(*ast.Ident); !ok || fn.Name != "Scan" {
+	if fn, ok := call.Fun.(*ast.Ident); !ok || fn.Name != scanDirective {
 		return fmt.Errorf("%s: invalid @Scan arguments", pos)
 	}
 	checked := make(map[string]bool)
@@ -77,7 +77,7 @@ func scanTarget(dirs []string) string {
 			strings.HasPrefix(dir, ".") || strings.HasPrefix(dir, "_") ||
 			dir == "testdata" || dir == "vendor" {
 			if i == 0 {
-				return "./..."
+				return allPackages
 			}
 			return "./" + strings.Join(dirs[:i], "/") + "/..."
 		}
@@ -97,7 +97,7 @@ func scanPattern(rule string, checked map[string]bool) (*scanRule, error) {
 	if strings.TrimSpace(rule) == "" || strings.ContainsAny(rule, "\x00\r\n\\:") {
 		return nil, fmt.Errorf("use a relative path with / separators")
 	}
-	if !strings.HasSuffix(rule, ".go") {
+	if !strings.HasSuffix(rule, goFileSuffix) {
 		rule += "/**/*.go"
 	} else if !strings.Contains(rule, "/") {
 		rule = "**/" + rule
@@ -162,12 +162,12 @@ func checkScanDir(parent, name string) error {
 // matching still runs on active files, including for a bare filename rule.
 func (r *scanPlan) targets() []string {
 	if len(r.rules) == 0 {
-		return []string{"./..."}
+		return []string{allPackages}
 	}
 	seen := make(map[string]bool)
 	for _, rule := range r.rules {
-		if rule.target == "./..." {
-			return []string{"./..."}
+		if rule.target == allPackages {
+			return []string{allPackages}
 		}
 		seen[rule.target] = true
 	}

@@ -17,8 +17,10 @@ import (
 type HTTPStatus int
 
 // PanicProcessor renders panics reaching the outer request boundary only while
-// the response is uncommitted and unhijacked, excluding HTTP aborts and local SSE
-// serialization recovery.
+// the response is uncommitted and unhijacked. This includes framework-generated
+// failures such as binding, validation and body-size errors. A custom processor
+// takes over their status and body. It never receives http.ErrAbortHandler,
+// already committed Context aborts or locally recovered SSE serialization panics.
 // The body is any supported payload (string, error, struct, map, ...).
 // Within this scope it owns rendering even genuine crashes and must avoid
 // leaking internal error details to the client.

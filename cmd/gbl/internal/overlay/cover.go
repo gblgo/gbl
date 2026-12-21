@@ -13,6 +13,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
+)
+
+const (
+	fullVersionFlag = "-V=full"
+	outputListFlag  = "outfilelist"
 )
 
 // Coverage retains an existing -toolexec command and the index immediately
@@ -32,7 +39,7 @@ func (c *Coverage) flag(manifest string) (string, error) {
 		return "", err
 	}
 	// Go's -toolexec accepts whole quoted words, without backslash escapes.
-	words := append([]string{exe, "cover-tool", manifest, strconv.Itoa(len(c.Wrapper))}, c.Wrapper...)
+	words := append([]string{exe, cli.CoverTool, manifest, strconv.Itoa(len(c.Wrapper))}, c.Wrapper...)
 	for i, word := range words {
 		switch {
 		case !strings.Contains(word, `"`):
@@ -45,7 +52,7 @@ func (c *Coverage) flag(manifest string) (string, error) {
 			return "", fmt.Errorf("cannot quote coverage tool argument %q", word)
 		}
 	}
-	return "-toolexec=" + strings.Join(words, " "), nil
+	return "-" + cli.ToolExecFlag + "=" + strings.Join(words, " "), nil
 }
 
 // CoverTool forwards tools through the existing wrapper and supplies generated
@@ -60,27 +67,27 @@ func CoverTool(args []string) error {
 	}
 	manifest, command := args[0], args[2:]
 	tool, params := command[n], command[n+1:]
-	if strings.TrimSuffix(filepath.Base(tool), ".exe") == "cover" {
+	isCover := strings.TrimSuffix(filepath.Base(tool), ".exe") == "cover"
+	if isCover {
 		filtered, list, err := coverInputs(manifest, params)
 		if err != nil {
 			return err
 		}
 		if list != "" {
-			defer os.Remove(list)
+			defer func() { _ = os.Remove(list) }()
 		}
 		command = append(command[:n+1:n+1], filtered...)
 	}
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if strings.TrimSuffix(filepath.Base(tool), ".exe") == "cover" &&
-		len(params) == 1 && params[0] == "-V=full" {
+	if isCover && len(params) == 1 && params[0] == fullVersionFlag {
 		// Extend the wrapper's tool identity so cached instrumentation cannot
 		// retain generated coverage. The suffix also preserves devel build IDs.
 		var version strings.Builder
 		cmd.Stdout = &version
 		if err := cmd.Run(); err != nil {
-			fmt.Fprint(os.Stdout, version.String())
-			return err
+			_, outputErr := fmt.Fprint(os.Stdout, version.String())
+			return errors.Join(err, outputErr)
 		}
 		_, err := fmt.Fprintln(os.Stdout,
 			strings.TrimRight(version.String(), "\r\n")+"-gbl-uncovered-routes-v1")
@@ -92,7 +99,7 @@ func CoverTool(args []string) error {
 // coverInputs pairs package inputs with their compiler outputs and removes
 // generated registration from both lists, retaining the covervars output.
 func coverInputs(manifest string, params []string) ([]string, string, error) {
-	if len(params) == 1 && (params[0] == "-V" || params[0] == "-V=full") {
+	if len(params) == 1 && (params[0] == "-V" || params[0] == fullVersionFlag) {
 		return params, "", nil
 	}
 	data, err := os.ReadFile(manifest)
@@ -132,7 +139,7 @@ func coverInputs(manifest string, params []string) ([]string, string, error) {
 		switch name {
 		case "pkgcfg":
 			pkgcfg = value
-		case "outfilelist":
+		case outputListFlag:
 			list, listArg, listAssigned = value, first-1, assigned
 		}
 	}
@@ -143,7 +150,9 @@ func coverInputs(manifest string, params []string) ([]string, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	outputs := strings.Split(strings.TrimSpace(string(data)), "\n")
+	// Preserve spaces in filenames and accept lists written with CRLF.
+	lines := strings.ReplaceAll(string(data), "\r\n", "\n")
+	outputs := strings.Split(strings.TrimSuffix(lines, "\n"), "\n")
 	if len(outputs) != len(params)-first+1 {
 		return nil, "", errors.New("cover output list does not match source inputs")
 	}
@@ -173,13 +182,12 @@ func coverInputs(manifest string, params []string) ([]string, string, error) {
 	}
 	_, err = f.WriteString(strings.Join(kept, "\n") + "\n")
 	if err := errors.Join(err, f.Close()); err != nil {
-		os.Remove(f.Name())
-		return nil, "", err
+		return nil, "", errors.Join(err, os.Remove(f.Name()))
 	}
 	filtered := append([]string{}, params[:first]...)
 	filtered[listArg] = f.Name()
 	if listAssigned {
-		filtered[listArg] = "-outfilelist=" + f.Name()
+		filtered[listArg] = "-" + outputListFlag + "=" + f.Name()
 	}
 	filtered = append(filtered, inputs...)
 	return filtered, f.Name(), nil

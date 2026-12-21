@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
@@ -29,56 +31,6 @@ type goArgs struct {
 	toolExecEnd int
 }
 
-// flagSpec describes option value consumption and source-selection forwarding.
-type flagSpec struct {
-	// known distinguishes Go options, including booleans, from custom test flags.
-	known bool
-	// takesValue marks options that consume a following argument when '=' is absent.
-	takesValue bool
-	// forList forwards this option to active-package discovery.
-	forList bool
-}
-
-// goFlagSpec classifies supported build options and, when enabled, test options.
-func goFlagSpec(name string, test bool) flagSpec {
-	switch name {
-	case "race", "msan", "asan":
-		return flagSpec{known: true, forList: true}
-	case "a", "n", "v", "x", "buildvcs", "cover", "json", "linkshared",
-		"modcacherw", "trimpath", "work":
-		return flagSpec{known: true}
-	case "tags", "mod", "modfile", "compiler":
-		return flagSpec{known: true, takesValue: true, forList: true}
-	case "asmflags", "buildmode", "covermode", "coverpkg", "exec",
-		"gccgoflags", "gcflags", "installsuffix", "ldflags", "o", "p", "pgo",
-		"pkgdir", "toolexec", "debug-actiongraph", "debug-runtime-trace", "debug-trace":
-		return flagSpec{known: true, takesValue: true}
-	}
-	if test {
-		if name == "c" {
-			return flagSpec{known: true}
-		}
-		if name == "vet" {
-			return flagSpec{known: true, takesValue: true}
-		}
-		switch strings.TrimPrefix(name, "test.") {
-		case "artifacts", "benchmem", "failfast", "fullpath", "short", "v":
-			return flagSpec{known: true}
-		case "bench", "benchtime", "blockprofile", "blockprofilerate", "count",
-			"coverprofile", "cpu", "cpuprofile", "fuzz", "fuzztime", "fuzzminimizetime",
-			"list", "memprofile", "memprofilerate", "mutexprofile", "mutexprofilefraction",
-			"outputdir", "parallel", "run", "shuffle", "skip", "timeout", "trace":
-			return flagSpec{known: true, takesValue: true}
-		}
-	}
-	return flagSpec{}
-}
-
-// splitFlag extracts a flag name and optional '=' value after one or two dashes.
-func splitFlag(arg string) (name, value string, assigned bool) {
-	return strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
-}
-
 // buildOption records coverage and wrapper options with their argument positions.
 func (g *goArgs) buildOption(name, value string, assigned bool, end int) {
 	switch name {
@@ -87,7 +39,7 @@ func (g *goArgs) buildOption(name, value string, assigned bool, end int) {
 		g.cover = !assigned || on
 	case "covermode", "coverpkg":
 		g.cover = true
-	case "toolexec":
+	case cli.ToolExecFlag:
 		g.toolExec, g.toolExecEnd = value, end
 	}
 }
@@ -123,8 +75,8 @@ func (g *goArgs) defaults(s string) error {
 		return fmt.Errorf("GOFLAGS: %w", err)
 	}
 	for _, word := range words {
-		name, value, assigned := splitFlag(word)
-		if name == "overlay" && value != "" {
+		name, value, assigned := cli.SplitFlag(word)
+		if name == cli.OverlayFlag && value != "" {
 			return errors.New("cannot combine a GOFLAGS overlay with generated routes")
 		}
 		g.buildOption(name, value, assigned, 0)
@@ -136,14 +88,14 @@ func (g *goArgs) defaults(s string) error {
 // look like a flag, a package target or a separator.
 func (g *goArgs) consumeFlag(start int, test bool) (int, error) {
 	arg := g.args[start]
-	name, value, assigned := splitFlag(arg)
-	if name == "overlay" || name == "C" {
+	name, value, assigned := cli.SplitFlag(arg)
+	if name == cli.OverlayFlag || name == cli.ChangeDirFlag {
 		return start, fmt.Errorf("unsupported %s, run gbl from the application directory "+
 			"without a custom overlay", arg)
 	}
-	spec := goFlagSpec(name, test)
+	spec := cli.GoFlag(name, test)
 	end := start + 1
-	if spec.takesValue && !assigned {
+	if spec.TakesValue && !assigned {
 		if end == len(g.args) {
 			return start, fmt.Errorf("missing value for %s", arg)
 		}
@@ -151,7 +103,7 @@ func (g *goArgs) consumeFlag(start int, test bool) (int, error) {
 		end++
 	}
 	g.buildOption(name, value, assigned, end)
-	if spec.forList {
+	if spec.ForList {
 		g.list = append(g.list, g.args[start:end]...)
 	}
 	return end, nil
@@ -159,9 +111,9 @@ func (g *goArgs) consumeFlag(start int, test bool) (int, error) {
 
 // checkTarget rejects existing named Go files that would omit overlay-generated routes.
 func checkTarget(arg string) error {
-	if strings.HasSuffix(arg, ".go") {
+	if strings.HasSuffix(arg, goFileSuffix) {
 		if info, err := os.Stat(arg); err == nil && !info.IsDir() {
-			return fmt.Errorf("named Go file %q would omit generated routes; use a package target such as . or ./... ", arg)
+			return fmt.Errorf("named Go file %q would omit generated routes, use a package target such as %q or %q", arg, ".", allPackages)
 		}
 	}
 	return nil
@@ -173,7 +125,7 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 	if err := g.defaults(defaults); err != nil {
 		return g, err
 	}
-	test := action == "test" || action == "test-source"
+	test := action == cli.Test || action == cli.TestSource
 	inPkgList, seenPkgList, afterFlagWithoutValue := false, false, false
 	i := 0
 	for i < len(args) {
@@ -181,7 +133,7 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 		wasAfterFlagWithoutValue := afterFlagWithoutValue
 		afterFlagWithoutValue = false
 		positional := arg == "--" || !strings.HasPrefix(arg, "-") || (test && arg == "-")
-		if action == "run" && positional {
+		if action == cli.Run && positional {
 			break
 		}
 		if test && (arg == "-args" || arg == "--args" || arg == "--") {
@@ -204,8 +156,8 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 		}
 		if test {
 			inPkgList = false
-			name, _, assigned := splitFlag(arg)
-			if !goFlagSpec(name, true).known {
+			name, _, assigned := cli.SplitFlag(arg)
+			if !cli.GoFlag(name, true).Known {
 				// Unknown flags end the package list even with an '=' value.
 				seenPkgList = true
 				afterFlagWithoutValue = !assigned
@@ -217,20 +169,20 @@ func parseGoArgs(action string, args []string, defaults string) (goArgs, error) 
 		}
 		i = next
 	}
-	if action == "run" {
+	if action == cli.Run {
 		// PowerShell can consume "--", so accept "." and bare arguments too.
-		g.args = append(args[:i:i], ".")
+		build := args[:i]
 		if i < len(args) && (args[i] == "." || args[i] == "--") {
 			i++
 		}
-		g.args = append(g.args, args[i:]...)
+		g.args = slices.Concat(build, []string{"."}, args[i:])
 	}
 	return g, nil
 }
 
 // coverage selects the wrapper needed to exclude generated registration from covered builds.
 func (g *goArgs) coverage(action string, src []byte) (*overlay.Coverage, error) {
-	if !g.cover || action == "test" || len(src) == 0 {
+	if !g.cover || action == cli.Test || len(src) == 0 {
 		return nil, nil
 	}
 	wrapper, err := goWords(g.toolExec)

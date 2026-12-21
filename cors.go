@@ -250,7 +250,8 @@ func warnExposedWildcardWithCredentials(logger Logger, cc *CorsConfig) {
 
 // isPreflightRequest reports whether r is a CORS preflight request.
 func isPreflightRequest(r *http.Request) bool {
-	return r.Method == http.MethodOptions && r.Header.Get(accessControlRequestMethod) != empty
+	// Even a blank first line must pass through method validation.
+	return r.Method == http.MethodOptions && len(r.Header.Values(accessControlRequestMethod)) != 0
 }
 
 // corsHandler is the http.Handler inserted outside the engine when a CorsConfig
@@ -425,9 +426,10 @@ func (ch *corsHandler) allowsMethod(method string) bool {
 // the request-method and request-header Vary fields before any rejection branch.
 func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
-	requestMethod := r.Header.Get(accessControlRequestMethod)
-
-	if !ch.allowsMethod(requestMethod) {
+	// A wildcard still requires a single valid method token. Header.Get
+	// alone would silently ignore a second, conflicting method line.
+	methods := r.Header.Values(accessControlRequestMethod)
+	if len(methods) != 1 || !validHTTPToken(methods[0]) || !ch.allowsMethod(methods[0]) {
 		http.Error(w, corsMethodNotAllowed, http.StatusForbidden)
 		return
 	}
@@ -445,7 +447,13 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 			if h == empty {
 				continue
 			}
-			if ch.headersWildcard && !strings.EqualFold(h, "Authorization") && validHTTPToken(h) {
+			// Validate before case-insensitive matching so non-ASCII letters
+			// cannot match configured ASCII tokens through Unicode folding.
+			if !validHTTPToken(h) {
+				http.Error(w, corsHeaderNotAllowed, http.StatusForbidden)
+				return
+			}
+			if ch.headersWildcard && !strings.EqualFold(h, "Authorization") {
 				continue
 			}
 			var headerAllowed bool
