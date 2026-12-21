@@ -14,14 +14,14 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
 )
 
-// framework is the module import path used to locate GBL commands and generated imports.
-const framework = "github.com/gblgo/gbl"
+const framework = cli.Framework
 
 // usage describes CLI commands, route annotations and optional editor setup.
-const usage = `Usage: gbl init [--vscode|--launcher-only]
+const usage = `Usage: ` + initUsage + `
        gbl run [build flags] [. program arguments]
        gbl build [go build flags] [.]
        gbl test [go test flags] [./...]
@@ -40,15 +40,13 @@ Register global middleware and exception handlers in code before gbl.Run().
 Use package targets for build and test. Named .go files omit generated routes.
 Use "gbl run . -port 8080" to pass flags to the application.
 
-Optional one-time setup per application and editor:
-  go run github.com/gblgo/gbl/cmd/gbl init
-  go run github.com/gblgo/gbl/cmd/gbl init --vscode
-  go run github.com/gblgo/gbl/cmd/gbl init --launcher-only
-Installs a per-user gbl launcher and updates the user PATH if needed.
-Default init adds GoLand configurations in .run. Use init --vscode for VS Code,
-including the Go extension's Run Test and Debug Test actions. Use init --launcher-only
-for just the global command, without IDE files or debug/test adapters.
-The two options are mutually exclusive. Debugging requires Delve.
+Optional setup from the application's main package:
+  gbl init           Install or update only the per-user launcher and PATH if needed.
+  gbl init --goland  Create GoLand run and test configurations in .run only.
+  gbl init --vscode  Install the launcher, VS Code adapters and project settings.
+Without a launcher, replace gbl with go run ` + cli.Package + `.
+GoLand uses go run directly and needs no launcher or PATH change.
+Choose one setup mode per invocation. Debugging requires Delve.
 Each project selects its own GBL version through Go modules and local replaces.
 check-launcher compares embedded launcher build information with the project's
 selected framework version, reporting "up-to-date" or "outdated" without a version number.
@@ -81,11 +79,11 @@ func main() {
 // Keep diagnostics on stderr so they stay out of the generated flags and source.
 func execute(action string, args []string) error {
 	var debugDir string
-	if action == "debug-flags" {
+	if action == cli.DebugFlags {
 		for i, arg := range args {
 			if arg == "--" {
 				if len(args[i+1:]) != 1 {
-					return errors.New("debug-flags expects one directory after -- ")
+					return errors.New("debug-flags expects one directory after --")
 				}
 				debugDir, args = args[i+1], args[:i]
 				break
@@ -93,49 +91,28 @@ func execute(action string, args []string) error {
 		}
 	}
 	switch action {
-	case "cover-tool":
+	case cli.CoverTool:
 		// Go invokes this helper via -toolexec during coverage builds.
 		// Forward the tool's streams without running route discovery again.
 		return overlay.CoverTool(args)
-	case "init":
+	case cli.Init:
 		return initializeProject(args, addUserPath)
-	case "check-launcher":
+	case cli.CheckLauncher:
 		if len(args) != 0 {
 			return errors.New("check-launcher takes no arguments")
 		}
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		path, _, err := launcherPath(home)
-		if err != nil {
-			return err
-		}
-		version, err := projectLauncherVersion()
-		if err != nil {
-			return err
-		}
-		current, err := checkLauncherVersion(path, version)
-		if err != nil {
-			return err
-		}
-		if current {
-			fmt.Println("up-to-date")
-		} else {
-			fmt.Println("outdated")
-		}
-		return nil
-	case "prepare", "prepare-test":
+		return reportLauncherVersion()
+	case cli.Prepare, cli.PrepareTest:
 		if len(args) != 0 {
 			return fmt.Errorf("%s takes no arguments", action)
 		}
-	case "run", "test", "build", "test-source", "debug-flags":
+	case cli.Run, cli.Test, cli.Build, cli.TestSource, cli.DebugFlags:
 	default:
 		return fmt.Errorf("unknown command %q (use gbl help)", action)
 	}
-	defaults, err := exec.Command("go", "env", "GOFLAGS").Output()
+	defaults, err := exec.Command(cli.GoTool, "env", cli.GoFlagsEnv).Output()
 	if err != nil {
-		return fmt.Errorf("reading GOFLAGS: %s", err)
+		return fmt.Errorf("reading GOFLAGS: %w", err)
 	}
 	flags, err := parseGoArgs(action, args, string(defaults))
 	if err != nil {
@@ -147,18 +124,18 @@ func execute(action string, args []string) error {
 			return err
 		}
 	}
-	test := action == "test" || action == "test-source" || action == "prepare-test"
+	test := action == cli.Test || action == cli.TestSource || action == cli.PrepareTest
 	// Debug builds reserve test identifiers without registering test-only handlers.
-	data, err := discover(flags.list, test || action == "debug-flags")
+	data, err := discover(flags.list, test || action == cli.DebugFlags)
 	if err != nil {
 		return err
 	}
 	switch action {
-	case "prepare", "prepare-test":
+	case cli.Prepare, cli.PrepareTest:
 		return prepareIDE(data, test)
-	case "debug-flags":
+	case cli.DebugFlags:
 		return printDebugFlags(data, strings.TrimSpace(string(defaults)))
-	case "test-source":
+	case cli.TestSource:
 		// The VS Code launcher runs go test directly to preserve its exit status.
 		_, err := os.Stdout.Write(data)
 		return err
@@ -167,5 +144,5 @@ func execute(action string, args []string) error {
 	if err != nil {
 		return err
 	}
-	return overlay.Run("go", action, flags.args, data, cover)
+	return overlay.Run(cli.GoTool, action, flags.args, data, cover)
 }

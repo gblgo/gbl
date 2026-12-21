@@ -2,6 +2,8 @@
 // Use of this source code is governed by a MIT style
 // license that can be found in the LICENSE file.
 
+//go:build !windows
+
 package main
 
 import (
@@ -16,8 +18,8 @@ import (
 // instead of embedding a user-controlled directory in executable shell text.
 func configureShell(home, shell string) error {
 	entry := `case ":$PATH:" in
-  *":$HOME/.gbl/bin:"*) ;;
-  *) export PATH="$PATH:$HOME/.gbl/bin" ;;
+  *":$HOME/` + launcherBinDir + `:"*) ;;
+  *) export PATH="$PATH:$HOME/` + launcherBinDir + `" ;;
 esac`
 	var profiles []string
 	switch shell {
@@ -47,7 +49,7 @@ esac`
 			dir = filepath.Join(home, ".config")
 		}
 		profiles = []string{filepath.Join(dir, "fish", "conf.d", "gbl.fish")}
-		entry = `contains -- "$HOME/.gbl/bin" $PATH; or set -gx PATH $PATH "$HOME/.gbl/bin"`
+		entry = `contains -- "$HOME/` + launcherBinDir + `" $PATH; or set -gx PATH $PATH "$HOME/` + launcherBinDir + `"`
 	case "sh", "dash", "ksh", ".":
 		profiles = []string{filepath.Join(home, ".profile")}
 	default:

@@ -15,13 +15,44 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 )
 
 // The launcher delegates to each project's module; its build records the framework release.
-const launcherPackage = framework + "/cmd/gbl/internal/launcher"
+const (
+	launcherPackage      = cli.Package + "/internal/launcher"
+	launcherBackupPrefix = ".gbl-previous-"
+)
 
+func reportLauncherVersion() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	path, _, err := launcherPath(home)
+	if err != nil {
+		return err
+	}
+	version, err := projectLauncherVersion()
+	if err != nil {
+		return err
+	}
+	current, err := checkLauncherVersion(path, version)
+	if err != nil {
+		return err
+	}
+	if current {
+		fmt.Println("up-to-date")
+	} else {
+		fmt.Println("outdated")
+	}
+	return nil
+}
+
+// projectLauncherVersion resolves the framework selected by the calling module.
 func projectLauncherVersion() (string, error) {
-	cmd := exec.Command("go", "list", "-m", "-json", framework)
+	cmd := exec.Command(cli.GoTool, "list", "-m", "-json", framework)
 	cmd.Stderr = os.Stderr
 	data, err := cmd.Output()
 	if err != nil {
@@ -34,6 +65,8 @@ func projectLauncherVersion() (string, error) {
 	return launcherModuleVersion(module), nil
 }
 
+// launcherFrameworkVersion finds GBL as the main module or a dependency.
+// An empty result means the binary lacks the required module metadata.
 func launcherFrameworkVersion(info *debug.BuildInfo) string {
 	if info != nil {
 		if info.Main.Path == framework {
@@ -48,6 +81,8 @@ func launcherFrameworkVersion(info *debug.BuildInfo) string {
 	return ""
 }
 
+// launcherModuleVersion uses the replacement release when available. Local
+// replacements share (devel), so editing their source alone cannot trigger init.
 func launcherModuleVersion(module debug.Module) string {
 	if module.Replace != nil {
 		module = *module.Replace
@@ -58,6 +93,8 @@ func launcherModuleVersion(module debug.Module) string {
 	return "(devel)"
 }
 
+// readLauncher checks the package and returns the inspected file's identity
+// so an update can detect a concurrent replacement before publication.
 func readLauncher(path string) (*debug.BuildInfo, os.FileInfo, error) {
 	entry, err := os.Lstat(path)
 	if err != nil {
@@ -74,7 +111,7 @@ func readLauncher(path string) (*debug.BuildInfo, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	identity, err := file.Stat()
 	if err != nil {
 		return nil, nil, err
@@ -101,6 +138,8 @@ func checkLauncher(path string) error {
 	return err
 }
 
+// checkLauncherVersion treats a missing binary as installable. An unrelated
+// or unreadable binary stops installation.
 func checkLauncherVersion(path, expectedVersion string) (bool, error) {
 	info, _, err := readLauncher(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -126,11 +165,12 @@ func checkLauncherPackage(pkg string) error {
 // buildLauncher compiles the shared launcher package to the requested output path.
 func buildLauncher(output string) error {
 	// Local checkout VCS pseudo-versions must not masquerade as a selected module release.
-	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", output, launcherPackage)
+	cmd := exec.Command(cli.GoTool, cli.Build, "-buildvcs=false", "-o", output, launcherPackage)
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
 
+// launchersToInstall checks every destination before any tools are built.
 func launchersToInstall(paths []string, version string) ([]string, error) {
 	var pending []string
 	for _, path := range paths {
@@ -168,7 +208,7 @@ func installLaunchers(paths []string, build func(string) error) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	defer func() { _ = os.RemoveAll(stage) }()
 	built := filepath.Join(stage, filepath.Base(pending[0]))
 	if err := build(built); err != nil {
 		return err
@@ -182,6 +222,8 @@ func installLaunchers(paths []string, build func(string) error) error {
 	return nil
 }
 
+// cleanupPreviousLaunchers retries removal of compatible backups left by
+// earlier updates. Running executables may remain locked on Windows.
 func cleanupPreviousLaunchers(paths []string) {
 	visited := make(map[string]bool)
 	for _, path := range paths {
@@ -192,16 +234,18 @@ func cleanupPreviousLaunchers(paths []string) {
 		visited[dir] = true
 		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".gbl-previous-") {
+			if strings.HasPrefix(entry.Name(), launcherBackupPrefix) {
 				previous := filepath.Join(dir, entry.Name())
 				if checkLauncher(previous) == nil {
-					os.Remove(previous)
+					_ = os.Remove(previous)
 				}
 			}
 		}
 	}
 }
 
+// updateLauncher publishes one staged binary. Rollback is per destination,
+// so a later adapter failure leaves earlier successful updates in place.
 func updateLauncher(built, path, version string) error {
 	info, identity, err := readLauncher(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -221,41 +265,36 @@ func updateLauncher(built, path, version string) error {
 		return fmt.Errorf("launcher changed during update: %s", path)
 	}
 
-	backup, err := os.CreateTemp(filepath.Dir(path), ".gbl-previous-*")
+	backup, err := os.CreateTemp(filepath.Dir(path), launcherBackupPrefix+"*")
 	if err != nil {
 		return err
 	}
 	backupPath := backup.Name()
 	if err := backup.Close(); err != nil {
-		os.Remove(backupPath)
-		return err
+		return errors.Join(err, os.Remove(backupPath))
 	}
 	// Windows allows renaming a running executable, but not overwriting it.
 	if err := os.Rename(path, backupPath); err != nil {
-		os.Remove(backupPath)
-		return err
+		return errors.Join(err, os.Remove(backupPath))
+	}
+	// Restore without replacing a file created concurrently. Keep a failed
+	// restore's backup available for recovery.
+	restore := func(cause error) error {
+		if err := publishLauncher(backupPath, path); err != nil {
+			return errors.Join(cause, fmt.Errorf("restoring launcher from %s: %w", backupPath, err))
+		}
+		_ = os.Remove(backupPath)
+		return cause
 	}
 	moved, err := os.Lstat(backupPath)
 	if err != nil || !moved.Mode().IsRegular() || !os.SameFile(identity, moved) {
-		restoreErr := publishLauncher(backupPath, path)
-		if restoreErr == nil {
-			os.Remove(backupPath)
-		} else {
-			restoreErr = fmt.Errorf("restoring launcher from %s: %w", backupPath, restoreErr)
-		}
-		return errors.Join(fmt.Errorf("launcher changed during update: %s", path), err, restoreErr)
+		return restore(errors.Join(fmt.Errorf("launcher changed during update: %s", path), err))
 	}
 	if err := publishLauncher(built, path); err != nil {
-		restoreErr := publishLauncher(backupPath, path)
-		if restoreErr == nil {
-			os.Remove(backupPath)
-		} else {
-			restoreErr = fmt.Errorf("restoring launcher from %s: %w", backupPath, restoreErr)
-		}
-		return errors.Join(err, restoreErr)
+		return restore(err)
 	}
 	// A running Windows caller may retain the old file until it exits.
-	os.Remove(backupPath)
+	_ = os.Remove(backupPath)
 	return nil
 }
 
@@ -268,7 +307,7 @@ func publishLauncher(built, path string) error {
 	if err != nil {
 		return err
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -283,8 +322,7 @@ func publishLauncher(built, path string) error {
 	}
 	_, err = io.Copy(dst, src)
 	if err := errors.Join(err, dst.Close()); err != nil {
-		os.Remove(path)
-		return err
+		return errors.Join(err, os.Remove(path))
 	}
 	return nil
 }

@@ -19,8 +19,13 @@ import (
 // annotation recognizes one line-comment directive.
 var annotation = regexp.MustCompile(`^//\s*@([A-Za-z]+)\b(.*)$`)
 
+const (
+	scanDirective  = "Scan"
+	groupDirective = "Group"
+)
+
 // directiveNames lists the supported case-sensitive annotations.
-var directiveNames = [...]string{"Scan", "Group", "Get", "Post", "Put", "Delete", "Patch", "Head", "Options"}
+var directiveNames = [...]string{scanDirective, groupDirective, "Get", "Post", "Put", "Delete", "Patch", "Head", "Options"}
 
 // directive retains an annotation and its source location.
 type directive struct {
@@ -67,7 +72,7 @@ func (a directive) routePath() (string, error) {
 func parseSourceDirective(fs *token.FileSet, comment *ast.Comment, selected bool) (directive, error) {
 	if !selected {
 		parts := annotation.FindStringSubmatch(comment.Text)
-		if parts == nil || !strings.EqualFold(parts[1], "Group") {
+		if parts == nil || !strings.EqualFold(parts[1], groupDirective) {
 			return directive{}, nil
 		}
 	}
@@ -81,7 +86,7 @@ func (d *discovery) parseSource(file, pkg string, data []byte) error {
 
 // parseSourceSelection reads package prefixes even when Scan excludes a file's routes.
 func (d *discovery) parseSourceSelection(file, pkg string, data []byte, selected bool) error {
-	test := strings.HasSuffix(file, "_test.go")
+	test := strings.HasSuffix(file, testFileSuffix)
 	reserve := selected && pkg == "" &&
 		(bytes.Contains(data, []byte(frameworkAlias)) || bytes.Contains(data, []byte(handlerAlias)))
 	if !reserve && (test || !bytes.Contains(data, []byte("@"))) {
@@ -105,7 +110,7 @@ func (d *discovery) parseSourceSelection(file, pkg string, data []byte, selected
 			if err != nil {
 				return err
 			}
-			if a.name != "Group" {
+			if a.name != groupDirective {
 				continue
 			}
 			if err := d.setGroup(pkg, a); err != nil {
@@ -144,7 +149,7 @@ func (d *discovery) parseSourceSelection(file, pkg string, data []byte, selected
 			if err != nil {
 				return err
 			}
-			if a.name == "Group" {
+			if a.name == groupDirective {
 				return fmt.Errorf("%s: @Group must be above the package declaration", a.pos)
 			}
 			if selected && a.name != "" {

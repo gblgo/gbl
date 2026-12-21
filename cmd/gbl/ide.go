@@ -12,10 +12,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 	"github.com/gblgo/gbl/cmd/gbl/internal/overlay"
+)
+
+const (
+	goLandDir      = ".run"
+	ignoreFile     = ".gitignore"
+	testOverlayDir = "test"
 )
 
 // The GoLand pre-launch task runs the project's Go command directly. The
@@ -24,11 +30,11 @@ const runConfig = `<component name="ProjectRunConfigurationManager">
   <configuration default="false" name="%s" type="%s" factoryName="%s">
     <module name="%s" />
     <working_directory value="$PROJECT_DIR$" />
-    <go_parameters value="-overlay &quot;$USER_HOME$/%s/overlay.json&quot;" />
+    <go_parameters value="-overlay &quot;$USER_HOME$/%s/` + overlay.ManifestName + `&quot;" />
     <kind value="DIRECTORY" />
     <directory value="$PROJECT_DIR$" />
     <method v="2">
-      <option name="GoBeforeRunTask" enabled="true" command="run ` + framework + `/cmd/gbl %s" />
+      <option name="GoBeforeRunTask" enabled="true" command="run ` + cli.Package + ` %s" />
     </method>
   </configuration>
 </component>
@@ -38,11 +44,11 @@ const runConfig = `<component name="ProjectRunConfigurationManager">
 // home-relative path in the IDE configuration, even if the home has spaces.
 func cachePath(project string) string {
 	project = filepath.Clean(project)
-	if runtime.GOOS == "windows" {
+	if isWindows {
 		project = strings.ToLower(project)
 	}
 	hash := sha256.Sum256([]byte(project))
-	return fmt.Sprintf(".gbl/overlays/%x", hash[:12])
+	return fmt.Sprintf(launcherHome+"/overlays/%x", hash[:12])
 }
 
 // moduleName uses an existing single-module project name where available.
@@ -79,6 +85,19 @@ type ideFile struct {
 	previous string
 }
 
+// GoLand's before-launch tasks call go run directly, so no global tools are needed.
+func initializeGoLand() error {
+	files, err := planIDE()
+	if err != nil {
+		return err
+	}
+	if err := installIDE(files); err != nil {
+		return err
+	}
+	fmt.Println("GoLand: GBL (Run/Debug) and GBL Test in", goLandDir)
+	return nil
+}
+
 // planIDE checks all conflicts before creating files. GoLand or the developer
 // may have customized a configuration since init last ran.
 func planIDE() ([]ideFile, error) {
@@ -105,14 +124,14 @@ func planIDE() ([]ideFile, error) {
 		return ideFile{
 			name:     file,
 			content:  strings.Replace(render(dir+suffix, action), "<configuration ", `<configuration singleton="true" `, 1),
-			previous: render(dir, "prepare"),
+			previous: render(dir, cli.Prepare),
 		}
 	}
 	files := []ideFile{
-		config("GBL.run.xml", "GBL", "GoApplicationRunConfiguration", "Go Application", "", "prepare"),
-		config("GBL_Test.run.xml", "GBL Test", "GoTestRunConfiguration", "Go Test", "/test", "prepare-test"),
+		config("GBL.run.xml", "GBL", "GoApplicationRunConfiguration", "Go Application", "", cli.Prepare),
+		config("GBL_Test.run.xml", "GBL Test", "GoTestRunConfiguration", "Go Test", "/"+testOverlayDir, cli.PrepareTest),
 	}
-	return planIDEFiles(".run", files)
+	return planIDEFiles(goLandDir, files)
 }
 
 // A conflicting file is never overwritten. VS Code can put its settings
@@ -162,15 +181,15 @@ func planIDEFiles(dir string, files []ideFile) ([]ideFile, error) {
 	// Scope ignore rules to new configuration files. Never alter an existing
 	// .gitignore or hide configurations that predate this initialization.
 	if !upgrade && len(missing) == len(files) {
-		if _, err := os.Lstat(filepath.Join(dir, ".gitignore")); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(dir, ignoreFile)); errors.Is(err, os.ErrNotExist) {
 			var ignore strings.Builder
-			ignore.WriteString("/.gitignore\n")
+			ignore.WriteString("/" + ignoreFile + "\n")
 			for _, file := range files {
 				ignore.WriteString("/")
 				ignore.WriteString(file.name)
 				ignore.WriteString("\n")
 			}
-			missing = append([]ideFile{{name: ".gitignore", content: ignore.String()}}, missing...)
+			missing = append([]ideFile{{name: ignoreFile, content: ignore.String()}}, missing...)
 		} else if err != nil {
 			return nil, err
 		}
@@ -180,7 +199,7 @@ func planIDEFiles(dir string, files []ideFile) ([]ideFile, error) {
 
 // installIDE writes the planned GoLand configurations to the project's run directory.
 func installIDE(files []ideFile) error {
-	return writeIDEFiles(".run", files)
+	return writeIDEFiles(goLandDir, files)
 }
 
 // writeIDEFiles creates planned configurations or replaces only unchanged prior generated versions.
@@ -221,7 +240,7 @@ func writeIDEFiles(dir string, files []ideFile) error {
 func prepareIDE(src []byte, test bool) error {
 	subdivide := ""
 	if test {
-		subdivide = "test"
+		subdivide = testOverlayDir
 	}
 	_, err := refreshOverlay(src, subdivide, test)
 	return err

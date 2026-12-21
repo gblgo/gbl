@@ -41,7 +41,7 @@ func addUserPath(_ string, bin string) error {
 	if err := syscall.RegOpenKeyEx(syscall.HKEY_CURRENT_USER, env, 0, syscall.KEY_QUERY_VALUE|syscall.KEY_SET_VALUE, &key); err != nil {
 		return err
 	}
-	defer syscall.RegCloseKey(key)
+	defer func() { _ = syscall.RegCloseKey(key) }()
 
 	var buf [32768]uint16
 	size := uint32(len(buf) * 2)
@@ -77,6 +77,7 @@ func addUserPath(_ string, bin string) error {
 
 	const hwndBroadcast, wmSettingChange, abortIfHung = 0xffff, 0x001a, 0x0002
 	send := syscall.NewLazyDLL(filepath.Join(system, "user32.dll")).NewProc("SendMessageTimeoutW")
-	send.Call(hwndBroadcast, wmSettingChange, 0, uintptr(unsafe.Pointer(env)), abortIfHung, 1000, 0)
+	// PATH is already persisted. A timed-out notification is the best effort.
+	_, _, _ = send.Call(hwndBroadcast, wmSettingChange, 0, uintptr(unsafe.Pointer(env)), abortIfHung, 1000, 0)
 	return nil
 }

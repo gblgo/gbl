@@ -9,11 +9,24 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
+)
+
+const (
+	mainName       = "main"
+	allPackages    = "./..."
+	goFileSuffix   = ".go"
+	testFileSuffix = "_test" + goFileSuffix
 )
 
 // sourcePackage carries active-file and package metadata returned by the Go tool.
@@ -42,17 +55,30 @@ type sourcePackage struct {
 	}
 }
 
+// activeFiles keeps the order reported by go list without extending its slices.
+func (pkg sourcePackage) activeFiles(test bool) []string {
+	var tests []string
+	if test {
+		tests = pkg.TestGoFiles
+	}
+	if len(pkg.CgoFiles) == 0 && len(tests) == 0 {
+		return pkg.GoFiles
+	}
+	return slices.Concat(pkg.GoFiles, pkg.CgoFiles, tests)
+}
+
 // listPackages streams one record at a time. Close the pipe before waiting
 // on early returns, including when an annotation error stops discovery.
 func listPackages(flags, targets []string, visit func(sourcePackage) error) error {
 	args := append([]string{"list", "-find", "-e", "-json=Dir,ImportPath,Name,GoFiles,CgoFiles,TestGoFiles,Module,Error"}, flags...)
-	cmd := exec.Command("go", append(args, targets...)...)
+	cmd := exec.Command(cli.GoTool, append(args, targets...)...)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
 	if err := cmd.Start(); err != nil {
+		_ = out.Close()
 		return err
 	}
 	dec := json.NewDecoder(out)
@@ -66,41 +92,88 @@ func listPackages(flags, targets []string, visit func(sourcePackage) error) erro
 			err = visit(pkg)
 		}
 		if err != nil {
-			out.Close()
-			cmd.Wait()
+			// Closing the pipe may cause a secondary broken-pipe error.
+			// Preserve the original decoding or annotation diagnostic.
+			_ = out.Close()
+			_ = cmd.Wait()
 			return err
 		}
 	}
 }
 
+// checkMainPackage validates the active entry point before init installs
+// launchers or changes editor settings. A package may have zero routes.
+func checkMainPackage(pkg sourcePackage) error {
+	if pkg.Error != nil {
+		return errors.New(pkg.Error.Err)
+	}
+	if pkg.Name != mainName {
+		return errors.New("run init in the application's main package")
+	}
+	found := false
+	for _, name := range pkg.activeFiles(false) {
+		file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(pkg.Dir, name), nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name.Name != mainName {
+				continue
+			}
+			if found || !isMainFunction(fn) {
+				return errors.New("init requires exactly one func main() with no parameters or results")
+			}
+			found = true
+		}
+	}
+	if !found {
+		return errors.New("init requires func main() in an active non-test file")
+	}
+	return nil
+}
+
+// isMainFunction checks the entry signature shared by init and @Scan.
+func isMainFunction(fn *ast.FuncDecl) bool {
+	return fn.Name.Name == mainName && fn.Recv == nil && fn.Body != nil &&
+		fn.Type.TypeParams == nil && fn.Type.Params.NumFields() == 0 && fn.Type.Results.NumFields() == 0
+}
+
 // mayHaveScan probes for a Scan directive to choose the initial package-listing scope.
 func mayHaveScan() bool {
-	entries, _ := os.ReadDir(".")
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		return true
+	}
 	buf := make([]byte, 4096)
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") ||
+		if !entry.Type().IsRegular() || !strings.HasSuffix(name, goFileSuffix) || strings.HasSuffix(name, testFileSuffix) ||
 			name[0] == '.' || name[0] == '_' {
 			continue
 		}
-		file, err := os.Open(name)
-		if err != nil {
-			continue
-		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(buf, cap(buf))
-		for scanner.Scan() {
-			if bytes.Contains(scanner.Bytes(), []byte("@Scan")) {
-				file.Close()
-				return true
-			}
-		}
-		file.Close()
-		if scanner.Err() != nil {
+		if fileMayHaveScan(name, buf) {
 			return true
 		}
 	}
 	return false
+}
+
+// A read error or an oversized line requires the full parser to decide.
+func fileMayHaveScan(name string, buf []byte) bool {
+	file, err := os.Open(name)
+	if err != nil {
+		return true
+	}
+	defer func() { _ = file.Close() }()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(buf, cap(buf))
+	for scanner.Scan() {
+		if bytes.Contains(scanner.Bytes(), []byte("@"+scanDirective)) {
+			return true
+		}
+	}
+	return scanner.Err() != nil
 }
 
 // discovery holds the scan rules and declarations for one invocation.
@@ -123,7 +196,7 @@ func discover(flags []string, test bool) ([]byte, error) {
 	targets := []string{"."}
 	scoped := mayHaveScan()
 	if !scoped {
-		targets = append(targets, "./...")
+		targets = append(targets, allPackages)
 	}
 	var d discovery
 	if err := listPackages(flags, targets, func(pkg sourcePackage) error {
@@ -134,12 +207,12 @@ func discover(flags []string, test bool) ([]byte, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if scoped && d.root.Name == "main" {
+	if scoped && d.root.Name == mainName {
 		if err := listPackages(flags, d.plan.targets(), d.scanPackage); err != nil {
 			return nil, err
 		}
 	}
-	if d.root.Name != "main" {
+	if d.root.Name != mainName {
 		return nil, nil
 	}
 	if err := d.routes.applyGroups(d.groups); err != nil {
@@ -154,14 +227,10 @@ func (d *discovery) scanMain(pkg sourcePackage, test bool) error {
 		return errors.New(pkg.Error.Err)
 	}
 	d.root = pkg
-	if pkg.Name != "main" {
+	if pkg.Name != mainName {
 		return nil
 	}
-	files := append(pkg.GoFiles, pkg.CgoFiles...)
-	if test {
-		files = append(files, pkg.TestGoFiles...)
-	}
-	for _, file := range files {
+	for _, file := range pkg.activeFiles(test) {
 		if err := d.scanFile(filepath.Join(pkg.Dir, file), ""); err != nil {
 			return err
 		}
@@ -171,7 +240,7 @@ func (d *discovery) scanMain(pkg sourcePackage, test bool) error {
 
 // scanPackage scans eligible same-module subpackages selected by the scan plan.
 func (d *discovery) scanPackage(pkg sourcePackage) error {
-	if d.root.Name != "main" || pkg.Name == "main" || pkg.Dir == "" || pkg.Module.Path != d.root.Module.Path {
+	if d.root.Name != mainName || pkg.Name == mainName || pkg.Dir == "" || pkg.Module.Path != d.root.Module.Path {
 		return nil
 	}
 	dir, err := filepath.Rel(d.root.Dir, pkg.Dir)
@@ -182,15 +251,8 @@ func (d *discovery) scanPackage(pkg sourcePackage) error {
 		return nil
 	}
 	dir = filepath.ToSlash(dir)
-	files := append(pkg.GoFiles, pkg.CgoFiles...)
-	selected := false
-	for _, file := range files {
-		if d.plan.matches(dir, file) {
-			selected = true
-			break
-		}
-	}
-	if !selected {
+	files := pkg.activeFiles(false)
+	if !slices.ContainsFunc(files, func(file string) bool { return d.plan.matches(dir, file) }) {
 		return nil
 	}
 	if pkg.Error != nil {

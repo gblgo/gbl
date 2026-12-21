@@ -11,50 +11,77 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 )
+
+const (
+	vsCodeDir       = ".vscode"
+	workspaceFolder = "${workspaceFolder}"
+	alternateTools  = "go.alternateTools"
+	testEnvVars     = "go.testEnvVars"
+)
+
+// Check for configuration conflicts before installing any tools.
+func initializeVSCode(home string, persistPath func(home, bin string) error) error {
+	adapter := adapterPath(home)
+	files, message, err := planVSCode(adapter)
+	if err != nil {
+		return err
+	}
+	if err := initializeLauncher(home, []string{adapter, goAdapterPath(adapter)}, persistPath); err != nil {
+		return err
+	}
+	if err := writeIDEFiles(vsCodeDir, files); err != nil {
+		return err
+	}
+	fmt.Println(message)
+	return nil
+}
 
 // adapterPath is outside PATH. Only a workspace that opts in via
 // go.alternateTools runs the launcher in its Delve forwarding mode.
 func adapterPath(home string) string {
-	name := "gbl-dlv"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(home, ".gbl", "vscode", "bin", name)
+	return filepath.Join(home, launcherHome, "vscode", "bin", executableName(cli.DelveAdapter))
 }
 
 // goAdapterPath selects the test adapter without shadowing the original Go executable.
 func goAdapterPath(adapter string) string {
-	return filepath.Join(filepath.Dir(adapter), "gbl-go"+filepath.Ext(adapter))
+	return filepath.Join(filepath.Dir(adapter), cli.GoAdapter+filepath.Ext(adapter))
 }
 
 // planVSCode enables the Go extension's test actions without rewriting
 // test selectors or appending a static overlay to shared test flags.
 // Existing JSONC may contain comments and trailing commas. Keep it intact.
 func planVSCode(adapter string) ([]ideFile, string, error) {
-	enable := map[string]string{"GBL_DEBUG_ROUTES": "1"}
+	enable := map[string]string{cli.DebugRoutesEnv: cli.DebugRoutesEnabled}
 	previous := map[string]any{
-		"go.alternateTools": map[string]string{"dlv": filepath.ToSlash(adapter)},
-		"go.testEnvVars":    enable,
+		alternateTools: map[string]string{cli.Delve: filepath.ToSlash(adapter)},
+		testEnvVars:    enable,
 	}
 	settings := map[string]any{
-		"go.alternateTools": map[string]string{
-			"dlv": filepath.ToSlash(adapter),
-			"go":  filepath.ToSlash(goAdapterPath(adapter)),
+		alternateTools: map[string]string{
+			cli.Delve:  filepath.ToSlash(adapter),
+			cli.GoTool: filepath.ToSlash(goAdapterPath(adapter)),
 		},
-		"go.testEnvVars": map[string]string{
-			"GBL_DEBUG_ROUTES": "1",
-			"GBL_TEST_ROOT":    "${workspaceFolder}",
+		testEnvVars: map[string]string{
+			cli.DebugRoutesEnv: cli.DebugRoutesEnabled,
+			cli.TestRootEnv:    workspaceFolder,
 		},
 	}
 	launch := func(folder string) map[string]any {
+		configuration := func(name, mode string) map[string]any {
+			return map[string]any{
+				"name": name, "type": "go", "request": "launch",
+				"mode": mode, "program": folder, "env": enable,
+			}
+		}
 		return map[string]any{
 			"version": "0.2.0",
 			"configurations": []map[string]any{
-				{"name": "GBL", "type": "go", "request": "launch", "mode": "debug", "program": folder, "env": enable},
-				{"name": "GBL Test", "type": "go", "request": "launch", "mode": "test", "program": folder, "env": enable},
+				configuration("GBL", "debug"),
+				configuration("GBL Test", "test"),
 			},
 		}
 	}
@@ -63,9 +90,9 @@ func planVSCode(adapter string) ([]ideFile, string, error) {
 		data, _ := json.MarshalIndent(obj, "", "  ")
 		return string(data) + "\n"
 	}
-	files, err := planIDEFiles(".vscode", []ideFile{
+	files, err := planIDEFiles(vsCodeDir, []ideFile{
 		{name: "settings.json", content: config(settings), previous: config(previous)},
-		{name: "launch.json", content: config(launch("${workspaceFolder}"))},
+		{name: "launch.json", content: config(launch(workspaceFolder))},
 	})
 	if !errors.Is(err, errIDEConflict) {
 		return files, "VS Code: open this folder and use Run Test, Debug Test or F5 (GBL).", err
@@ -77,7 +104,7 @@ func planVSCode(adapter string) ([]ideFile, string, error) {
 			"launch":   launch("${workspaceFolder:GBL App}"),
 		})
 	}
-	files, err = planIDEFiles(".vscode", []ideFile{
+	files, err = planIDEFiles(vsCodeDir, []ideFile{
 		{name: "GBL.code-workspace", content: workspace(settings), previous: workspace(previous)},
 	})
 	return files, "VS Code: existing files preserved. Open .vscode/GBL.code-workspace to enable Run Test and Debug Test.", err
@@ -109,13 +136,15 @@ func printDebugFlags(src []byte, defaults string) error {
 
 // debugFlags appends an overlay option to GOFLAGS and quotes paths containing whitespace.
 func debugFlags(defaults, overlay string) (string, error) {
-	flag, err := quoteGoFlag("-overlay=" + filepath.ToSlash(overlay))
+	flag, err := quoteGoFlag("-" + cli.OverlayFlag + "=" + filepath.ToSlash(overlay))
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(defaults + " " + flag), nil
 }
 
+// quoteGoFlag keeps one option together in GOFLAGS. Go accepts either
+// quote delimiter but cannot escape a matching quote within the word.
 func quoteGoFlag(flag string) (string, error) {
 	if strings.ContainsAny(flag, "\r\n") {
 		return "", errors.New("line break in GOFLAGS option")
@@ -133,6 +162,8 @@ func quoteGoFlag(flag string) (string, error) {
 	return flag, nil
 }
 
+// prepareDebugDirectory resolves relative -modfile paths before changing
+// the CLI process's working directory. It also updates flags and GOFLAGS.
 func prepareDebugDirectory(dir string, flags []string, defaults []byte) ([]byte, error) {
 	words, err := goWords(string(defaults))
 	if err != nil {
@@ -140,8 +171,8 @@ func prepareDebugDirectory(dir string, flags []string, defaults []byte) ([]byte,
 	}
 	for _, args := range [][]string{flags, words} {
 		for i := 0; i < len(args); i++ {
-			name, value, assigned := splitFlag(args[i])
-			if name != "modfile" {
+			name, value, assigned := cli.SplitFlag(args[i])
+			if name != cli.ModFileFlag {
 				continue
 			}
 			if !assigned {
@@ -159,7 +190,7 @@ func prepareDebugDirectory(dir string, flags []string, defaults []byte) ([]byte,
 				return nil, err
 			}
 			if assigned {
-				args[i] = "-modfile=" + path
+				args[i] = "-" + cli.ModFileFlag + "=" + path
 			} else {
 				args[i] = path
 			}
@@ -172,7 +203,7 @@ func prepareDebugDirectory(dir string, flags []string, defaults []byte) ([]byte,
 		}
 	}
 	normalized := strings.Join(words, " ")
-	if err := os.Setenv("GOFLAGS", normalized); err != nil {
+	if err := os.Setenv(cli.GoFlagsEnv, normalized); err != nil {
 		return nil, err
 	}
 	if err := os.Chdir(dir); err != nil {

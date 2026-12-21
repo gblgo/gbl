@@ -27,16 +27,16 @@ func canImport(root, pkg string) bool {
 func (d *discovery) register(fn *ast.FuncDecl, pkg string, a directive) error {
 	id := fn.Name.Name
 	ordinary := fn.Recv == nil && fn.Body != nil && fn.Type.TypeParams == nil
-	if a.name == "Scan" {
-		if pkg != "" || id != "main" || !ordinary {
+	if a.name == scanDirective {
+		if pkg != "" || !isMainFunction(fn) {
 			return fmt.Errorf("%s: @Scan must be above func main() in the application package", a.pos)
 		}
 		return d.plan.setScan(a.args, a.pos)
 	}
-	if a.name == "Group" {
+	if a.name == groupDirective {
 		return fmt.Errorf("%s: @Group must be above the package declaration", a.pos)
 	}
-	if !ordinary || id == "_" || id == "init" || (pkg == "" && id == "main") {
+	if !ordinary || id == "_" || id == "init" || (pkg == "" && id == mainName) {
 		return fmt.Errorf("%s: route %s must be an ordinary package function", a.pos, id)
 	}
 	if pkg != "" && !canImport(d.root.ImportPath, pkg) {
