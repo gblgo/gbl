@@ -16,7 +16,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/gblgo/gbl/cmd/gbl/internal/cli"
 )
+
+// ManifestName is also referenced by GoLand's before-launch configuration.
+const ManifestName = "overlay.json"
 
 // Run keeps generated inputs private to one invocation. In particular, two
 // tests running with different build tags cannot overwrite each other's routes.
@@ -28,12 +33,12 @@ func Run(goTool, action string, args []string, src []byte, cover *Coverage) erro
 		if err != nil {
 			return err
 		}
-		defer os.RemoveAll(dir)
-		manifest, err := Write(dir, src, action == "test")
+		defer func() { _ = os.RemoveAll(dir) }()
+		manifest, err := Write(dir, src, action == cli.Test)
 		if err != nil {
 			return err
 		}
-		params = append(params, "-overlay="+manifest)
+		params = append(params, "-"+cli.OverlayFlag+"="+manifest)
 		if cover != nil {
 			flag, err := cover.flag(manifest)
 			if err != nil {
@@ -86,7 +91,7 @@ func Write(dir string, src []byte, test bool) (string, error) {
 
 // publishOverlay writes the replacement mapping as a complete manifest and returns its path.
 func publishOverlay(dir string, files map[string]string) (string, error) {
-	overlay := filepath.Join(dir, "overlay.json")
+	overlay := filepath.Join(dir, ManifestName)
 	data, err := json.Marshal(map[string]map[string]string{"Replace": files})
 	if err != nil {
 		return "", err
@@ -104,7 +109,7 @@ func ReplaceFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	_, err = f.Write(data)
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
