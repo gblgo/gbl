@@ -39,7 +39,7 @@ func main() {
 }
 
 // @Get("/hello")
-func hello(name string) string {
+func Hello(name string) string {
 	return "Hello, " + name + "!"
 }
 ```
@@ -50,8 +50,8 @@ Run the following command from the directory containing that main package.
 gbl run
 ```
 
-Open [http://localhost:9801/hello?name=Ada](http://localhost:9801/hello?name=Ada)
-to get `Hello, Ada!`.
+Open [http://localhost:9801/hello?name=gbl](http://localhost:9801/hello?name=gbl)
+to get `Hello, gbl!`.
 
 The CLI generates `RegisterRoutes([]Route{...})` with each route's method,
 path, handler and parameter names, then passes it to Go through a build overlay.
@@ -150,8 +150,8 @@ Add this handler to the quickstart to bind a JSON object and a path parameter.
 
 ```go
 type UserInput struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	Id   int
+	Name string
 }
 
 // @Post("/users/{id}")
@@ -160,9 +160,10 @@ func updateUser(input UserInput) UserInput {
 }
 ```
 
-With `Content-Type: application/json`, posting `{"id":2,"name":"Ada"}` to
-`/users/7` returns `{"id":7,"name":"Ada"}`. A string in the numeric `id`
-field fails with 400 before the path override.
+POST `{"id":2,"name":"gbl"}` to `/users/7` with `Content-Type: application/json`.
+GBL decodes the body first, then sets `Id` to `7` from the path. The response
+uses the Go field names and returns `{"Id":7,"Name":"gbl"}`. If `id` is a
+string, decoding fails with 400 before GBL applies the path value.
 
 | Method and media type | Automatic inputs in addition to the path |
 | --- | --- |
@@ -173,12 +174,12 @@ field fails with 400 before the path override.
 | POST, PUT, PATCH with another valid media type | URL query. The body stays available for manual reading |
 
 - A single business parameter receives the whole JSON value. For `func save(name string)`
-  the body is `"Ada"`. For `func save(name string, count int)` use
-  `{"name":"Ada","count":2}`. Injected parameters do not change that count.
-- JSON member names match exactly, including nested struct fields. Set an explicit
-  `json` tag or GBL lowercases only the first rune (`ID` becomes `iD`).
-  `json:"-"` skips a field. Unknown names are ignored. A type implementing
-  `json.Unmarshaler` controls its own decoding.
+  the body is `"gbl"`. For `func save(name string, count int)` use
+  `{"name":"gbl","count":2}`. Injected parameters do not change that count.
+- Exported fields bind without tags. GBL lowercases only the first rune of
+  each field name, so `Id` binds to `id` and `UserId` to `userId`. JSON member
+  names must match exactly, even in nested structs. GBL ignores unknown names.
+  A type implementing `json.Unmarshaler` controls its own decoding.
 - A bound value or its pointer can implement `Validate() error`. The first
   non-nil error stops the handler and normally returns its message with 400.
   Keep validation messages safe to display. Nil pointers skip validation.
