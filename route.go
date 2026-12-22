@@ -10,8 +10,6 @@ import (
 	"reflect"
 	"strings"
 	"time"
-
-	"github.com/gblgo/gbl/internal/routepath"
 )
 
 // httpMethod is the internal enum of supported HTTP verbs, indexed against
@@ -143,13 +141,13 @@ type routeHandler struct {
 // startup; the reason is logged through the engine before the panic, so a bad
 // registration stays explainable after deploy.
 func (e *engine) dealPath(path string) ([]segmentMeta, string) {
-	parts, err := routepath.Parse(path)
+	parts, err := parseRoutePath(path)
 	if err != nil {
 		e.failStartup("when registering a route, " + err.Error())
 	}
 	segmentMetas := make([]segmentMeta, 0, len(parts))
 	for _, part := range parts {
-		name := routepath.Param(part)
+		name := routeParam(part)
 		segmentMetas = append(segmentMetas, segmentMeta{segment: part, paramName: name, isVar: name != ""})
 	}
 	return segmentMetas, slash + strings.Join(parts, slash)

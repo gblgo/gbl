@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-
-	"github.com/gblgo/gbl/internal/routepath"
 )
 
 var (
@@ -181,9 +179,6 @@ var segmentPool = sync.Pool{
 // maxPooledPathSegments is the largest segment slice retained by the pool.
 const maxPooledPathSegments = 64
 
-// maxRoutePathSegments bounds recursive dynamic-route matching.
-const maxRoutePathSegments = routepath.MaxSegments
-
 // releaseSegments clears path references and pools a reasonably sized slice.
 func releaseSegments(bufPool *[]string, segments []string) {
 	clear(segments)
@@ -242,7 +237,7 @@ func appendNormalizedPath(dst []byte, path string) []byte {
 	// Share the request normalization pools to avoid allocations from full
 	// segmentation and string concatenation.
 	bufPool := segmentPool.Get().(*[]string)
-	segments, _ := routepath.Split((*bufPool)[:0], path)
+	segments, _ := splitRoutePath((*bufPool)[:0], path)
 	dst = normalizePathBytes(dst, segments)
 	if len(dst) == 0 {
 		// A path made only of separators normalizes to the root path. Registration

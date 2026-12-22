@@ -34,12 +34,9 @@ go.work.sum
 # Editor/IDE
 # Goland
 .idea/.gitignore
-.idea/gbl.iml
-.idea/go.imports.xml
-.idea/modules.xml
-.idea/vcs.xml
-.idea/workspace.xml
-.idea/golinter.xml
+.idea/*.iml
+.idea/*.xml
+
 
 # vscode
 .vscode/

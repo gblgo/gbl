@@ -2,8 +2,7 @@
 // Use of this source code is governed by a MIT style
 // license that can be found in the LICENSE file.
 
-// Package routepath shares the route grammar between registration and the CLI.
-package routepath
+package gbl
 
 import (
 	"errors"
@@ -12,12 +11,12 @@ import (
 	"strings"
 )
 
-// MaxSegments bounds recursive matching and registration.
-const MaxSegments = 1024
+// maxRoutePathSegments bounds recursive matching and registration.
+const maxRoutePathSegments = 1024
 
-// Split stops before allocating a segment beyond the router
+// splitRoutePath stops before allocating a segment beyond the router
 // maximum depth. The boolean reports whether the whole path fit.
-func Split(dst []string, path string) ([]string, bool) {
+func splitRoutePath(dst []string, path string) ([]string, bool) {
 	for {
 		for len(path) > 0 && path[0] == '/' {
 			path = path[1:]
@@ -25,7 +24,7 @@ func Split(dst []string, path string) ([]string, bool) {
 		if len(path) == 0 {
 			return dst, true
 		}
-		if len(dst) >= MaxSegments {
+		if len(dst) >= maxRoutePathSegments {
 			return dst, false
 		}
 		var segment string
@@ -34,16 +33,16 @@ func Split(dst []string, path string) ([]string, bool) {
 	}
 }
 
-// Parse returns validated segments with empty slash-separated parts removed.
+// parseRoutePath returns validated segments with empty slash-separated parts removed.
 // Keep the original spelling for route diagnostics and parameter binding.
-func Parse(path string) ([]string, error) {
+func parseRoutePath(path string) ([]string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("the path cannot be empty")
 	}
-	parts, ok := Split(nil, path)
+	parts, ok := splitRoutePath(nil, path)
 	if !ok {
-		return nil, fmt.Errorf("the path cannot exceed %d segments", MaxSegments)
+		return nil, fmt.Errorf("the path cannot exceed %d segments", maxRoutePathSegments)
 	}
 	if len(parts) == 0 {
 		return nil, errors.New("the path cannot be empty or '/'")
@@ -62,7 +61,7 @@ func Parse(path string) ([]string, error) {
 		default:
 			continue
 		}
-		name := Param(part)
+		name := routeParam(part)
 		if !token.IsIdentifier(name) {
 			return nil, fmt.Errorf("the parameter name in '/%s' must be a valid Go identifier, like ':id' or '{id}'; Go keywords are not allowed", part)
 		}
@@ -80,8 +79,8 @@ func Parse(path string) ([]string, error) {
 	return parts, nil
 }
 
-// Param returns the parameter name of a segment from Parse, or "" for a literal.
-func Param(part string) string {
+// routeParam returns the parameter name of a segment from parseRoutePath, or "" for a literal.
+func routeParam(part string) string {
 	switch part[0] {
 	case ':':
 		return part[1:]
@@ -89,19 +88,4 @@ func Param(part string) string {
 		return part[1 : len(part)-1]
 	}
 	return ""
-}
-
-// Key identifies the same terminal as the router's static map or dynamic tree.
-// A lone colon cannot be a valid literal segment.
-func Key(path string) (string, error) {
-	parts, err := Parse(path)
-	if err != nil {
-		return "", err
-	}
-	for i, part := range parts {
-		if Param(part) != "" {
-			parts[i] = ":"
-		}
-	}
-	return "/" + strings.Join(parts, "/"), nil
 }
