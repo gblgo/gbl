@@ -252,7 +252,7 @@ otherwise use the first `GOPATH` entry followed by `bin`.
   to your shell profile (e.g. `~/.bashrc` or `~/.zshrc`) and start a new shell.
   Substitute the actual directory for a custom Go installation.
 
-The CLI never edits PATH or shell profiles. To run without changing PATH, use
+Manual `go install` and the CLI itself leave PATH unchanged. To run without installing, use
 `go run github.com/gblgo/cli/cmd/gbl@latest run` from the main package directory.
 
 The CLI checks annotation syntax and placement, handler visibility, the leading
@@ -279,8 +279,11 @@ to route discovery. Change directory before invoking GBL. The CLI rejects
 
 ### Optional setup
 
-The GBL VS Code extension finds the standalone CLI or installs it in trusted
-GBL workspaces. It uses the executable's absolute path and needs no `init`.
+In trusted GBL projects, the VS Code and GoLand plugins reuse an existing CLI
+or install it if missing. On first verification they automatically add the
+Go bin directory to your user PATH if needed. After a PATH update, restart
+your terminal or IDE and run `gbl -v`. Both plugins work without `gbl init`.
+
 Without a plugin, run one command from the main package that contains `func main()`.
 
 | Editor | Command | Result |
