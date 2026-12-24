@@ -189,12 +189,12 @@ func cleanupMultipart(r *http.Request) {
 // unknown path from a known path with an unsupported method.
 func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, path string) {
 	allowed := e.allowFor(path, method)
-	if len(allowed) == 0 {
+	if allowed == empty {
 		e.writeAbortBytes(rw, http.StatusNotFound, notFoundBody)
 		return
 	}
 
-	rw.Header().Set(allow, strings.Join(allowed, headerComma))
+	rw.Header().Set(allow, allowed)
 
 	if method == methodOptions {
 		// OPTIONS succeeded, and a 204 must not carry a body, so the recorded

@@ -88,6 +88,8 @@ type engine struct {
 	shutdownDone atomic.Bool
 	// life is nil for standalone HTTP applications.
 	life *lifecycleRun
+	// methodsByDepth holds one method mask per registered path depth for Allow probes.
+	methodsByDepth []uint8
 }
 
 // shutdownGracePeriod bounds signal-triggered graceful shutdown.

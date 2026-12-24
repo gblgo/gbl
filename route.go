@@ -165,6 +165,11 @@ func (e *engine) generateRoute() {
 		handler.bindingOnly = method.isBodyMethod() && len(chain) == 1 &&
 			handler.plan.needsParse && len(handler.plan.businessIndexes) == handler.t.NumIn()
 		e.insertCompiledRoute(method, methodName, path, segmentMetas, handler)
+		depth := len(segmentMetas)
+		if depth >= len(e.methodsByDepth) {
+			e.methodsByDepth = append(e.methodsByDepth, make([]uint8, depth+1-len(e.methodsByDepth))...)
+		}
+		e.methodsByDepth[depth] |= 1 << method
 	}
 	e.routeMetaSlice = nil
 }

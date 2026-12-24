@@ -7,6 +7,7 @@ package gbl
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/http"
 	"strings"
 	"sync"
@@ -189,26 +190,6 @@ func releaseSegments(bufPool *[]string, segments []string) {
 	segmentPool.Put(bufPool)
 }
 
-// maxPooledPathBytes bounds temporary normalized-path storage.
-const maxPooledPathBytes = 4 << 10
-
-// pathBufPool reuses byte storage for request-path normalization.
-var pathBufPool = sync.Pool{
-	New: func() any {
-		buffer := make([]byte, 0, 64)
-		return &buffer
-	},
-}
-
-// normalizePathBytes joins path segments without allocating a string.
-func normalizePathBytes(dst []byte, segments []string) []byte {
-	for _, segment := range segments {
-		dst = append(dst, '/')
-		dst = append(dst, segment...)
-	}
-	return dst
-}
-
 // pathNeedsNormalization reports whether path needs normalization and applies
 // the shared segment limit. Request matching (matchRequestNode) uses it so
 // handwritten paths, the root path, and segment limits follow the same rules:
@@ -227,26 +208,48 @@ func pathNeedsNormalization(path string) (bool, error) {
 	return true, nil
 }
 
-// appendNormalizedPath writes a path that has passed pathNeedsNormalization
-// into dst and returns the resulting slice. The caller must check the segment
-// limit first, so this function does not repeat that check: oversized paths
-// return before this call, and splitPathIntoLimited never sees a truncated
-// result.
-func appendNormalizedPath(dst []byte, path string) []byte {
-	dst = dst[:0]
-	// Share the request normalization pools to avoid allocations from full
-	// segmentation and string concatenation.
-	bufPool := segmentPool.Get().(*[]string)
-	segments, _ := splitRoutePath((*bufPool)[:0], path)
-	dst = normalizePathBytes(dst, segments)
-	if len(dst) == 0 {
-		// A path made only of separators normalizes to the root path. Registration
-		// rejects such paths, but requests may still contain repeated separators and
-		// need a deterministic result.
-		dst = append(dst, '/')
+// normalizedPath runs after the segment limit check. A short path needs at
+// most one extra byte for a missing leading slash. Collapse runs of slashes
+// while copying, emitting a slash only at the start of a nonempty segment.
+func normalizedPath(path string) string {
+	var short [128]byte
+	if len(path) < len(short) {
+		n := 0
+		for i := 0; i < len(path); i++ {
+			if path[i] == '/' {
+				continue
+			}
+			if i == 0 || path[i-1] == '/' {
+				short[n] = '/'
+				n++
+			}
+			short[n] = path[i]
+			n++
+		}
+		if n == 0 {
+			return slash
+		}
+		return string(short[:n])
 	}
-	releaseSegments(bufPool, segments)
-	return dst
+
+	// Reserve only the result size, even for long runs of separators.
+	pool := segmentPool.Get().(*[]string)
+	segments, _ := splitRoutePath((*pool)[:0], path)
+	defer releaseSegments(pool, segments)
+	if len(segments) == 0 {
+		return slash
+	}
+	n := len(segments)
+	for _, segment := range segments {
+		n += len(segment)
+	}
+	var result strings.Builder
+	result.Grow(n)
+	for _, segment := range segments {
+		result.WriteByte('/')
+		result.WriteString(segment)
+	}
+	return result.String()
 }
 
 // normalizeRequestPath gives routing and middleware the same path view while
@@ -264,10 +267,7 @@ func normalizeRequestPath(r *http.Request) (bool, error) {
 		return true, nil
 	}
 
-	pathBuf := pathBufPool.Get().(*[]byte)
-	normalized := appendNormalizedPath((*pathBuf)[:0], r.URL.Path)
-	r.URL.Path = string(normalized)
-	releasePathBytes(pathBuf, normalized)
+	r.URL.Path = normalizedPath(r.URL.Path)
 	r.URL.RawPath = empty
 	return false, nil
 }
@@ -302,15 +302,6 @@ func hasEncodedPathSlash(rawPath string) bool {
 	return false
 }
 
-// releasePathBytes pools bounded normalization storage.
-func releasePathBytes(bufPool *[]byte, buffer []byte) {
-	if cap(buffer) > maxPooledPathBytes {
-		return
-	}
-	*bufPool = buffer[:0]
-	pathBufPool.Put(bufPool)
-}
-
 // matchRequestNode preserves the exact-static fast path while ensuring every
 // path that reaches middleware has already been normalized. HEAD first matches
 // its own static and dynamic routes; only a complete HEAD miss falls back to GET.
@@ -322,7 +313,7 @@ func (e *engine) matchRequestNode(
 		return nil, nil, errRequestPathEncodedSlash
 	}
 	path := r.URL.Path
-	if handler, ok := e.staticRoutes[method][path]; ok {
+	if handler := e.staticRoutes[method][path]; handler != nil {
 		return handler, nil, nil
 	}
 	wasNormalized, err := normalizeRequestPath(r)
@@ -331,16 +322,17 @@ func (e *engine) matchRequestNode(
 	}
 	path = r.URL.Path
 	if !wasNormalized {
-		if handler, ok := e.staticRoutes[method][path]; ok {
+		if handler := e.staticRoutes[method][path]; handler != nil {
 			return handler, nil, nil
 		}
 	}
-	handler, source := searchNode(e.roots[method], path, 0, 0, true)
+	segments := strings.TrimPrefix(path, slash)
+	handler, source := searchNode(e.roots[method], segments, 0, true)
 	if handler == nil && method == methodHead {
-		if fallback, ok := e.staticRoutes[methodGet][path]; ok {
+		if fallback := e.staticRoutes[methodGet][path]; fallback != nil {
 			handler = fallback
 		} else {
-			handler, source = searchNode(e.roots[methodGet], path, 0, 0, true)
+			handler, source = searchNode(e.roots[methodGet], segments, 0, true)
 		}
 	}
 	return handler, source, nil
@@ -352,10 +344,10 @@ func (e *engine) matchRequestNode(
 // already normalized, so both the static map and the segment trie are queried with
 // a canonical path.
 func (e *engine) matchNode(method httpMethod, path string) *routeHandler {
-	if handler, ok := e.staticRoutes[method][path]; ok {
+	if handler := e.staticRoutes[method][path]; handler != nil {
 		return handler
 	}
-	handler, _ := searchNode(e.roots[method], path, 0, 0, false)
+	handler, _ := searchNode(e.roots[method], strings.TrimPrefix(path, slash), 0, false)
 	return handler
 }
 
@@ -367,90 +359,84 @@ func isNormalized(path string) bool {
 	return !strings.Contains(path, "//")
 }
 
-// allowFor lists methods that reach path after the initial method missed.
-//
-// Every supported method owns a separate tree, so a miss only proves the path is
-// unreachable for that one verb. Probing the rest tells an unknown path apart
-// from a path with the wrong verb, which is what the 405 Allow header needs.
-// A HEAD miss already tested GET. A GET miss still needs an explicit HEAD probe.
-func (e *engine) allowFor(path string, missed httpMethod) []string {
-	var reachable [methodCount]bool
-
-	for m := range methodCount {
-		if m == missed || (missed == methodHead && m == methodGet) ||
-			(e.roots[m] == nil && len(e.staticRoutes[m]) == 0) {
-			continue
-		}
+// Each literal and each variable consumes exactly one segment. On a miss,
+// probe only methods registered at this depth. A HEAD miss already tested GET.
+func (e *engine) allowFor(path string, missed httpMethod) string {
+	depth := 1 + strings.Count(strings.TrimPrefix(path, slash), slash)
+	if depth >= len(e.methodsByDepth) {
+		return empty
+	}
+	remaining := e.methodsByDepth[depth] &^ (1 << missed)
+	if missed == methodHead {
+		remaining &^= 1 << methodGet
+	}
+	var reachable uint8
+	for remaining != 0 {
+		m := httpMethod(bits.TrailingZeros8(remaining))
+		remaining &^= 1 << m
 		if e.matchNode(m, path) != nil {
-			reachable[m] = true
+			reachable |= 1 << m
 		}
 	}
-
-	// HEAD is served by the GET route even when it was never registered, and
-	// OPTIONS is answered automatically for every reachable path. The advertised
-	// list therefore includes both implicit verbs, without duplicating an
-	// explicitly registered OPTIONS handler.
-	if reachable[methodGet] {
-		reachable[methodHead] = true
+	if reachable == 0 {
+		return empty
 	}
-	for _, ok := range reachable {
-		if ok {
-			reachable[methodOptions] = true
-			break
+
+	// GET supplies implicit HEAD. Every reachable path also supports OPTIONS.
+	if reachable&(1<<methodGet) != 0 {
+		reachable |= 1 << methodHead
+	}
+	reachable |= 1 << methodOptions
+	var names [methodCount]string
+	n := 0
+	for m, name := range methodNames {
+		if reachable&(1<<m) != 0 {
+			names[n] = name
+			n++
 		}
 	}
-
-	var allowed []string
-	for m, ok := range reachable {
-		if ok {
-			allowed = append(allowed, methodNames[m])
-		}
-	}
-
-	return allowed
+	return strings.Join(names[:n], headerComma)
 }
 
-// searchNode tries static children first. Each wildcard fills its own slot
-// only as a successful branch unwinds, so a failed branch needs no rollback.
-// Registration bounds the tree depth. Allow probes skip capture entirely.
-func searchNode(root *routeNode, path string, offset, slot int, capture bool) (*routeHandler, *pathValueSource) {
-	if root == nil {
+// searchNode receives the remaining normalized segments without a leading
+// slash. Static branches take priority. Only capture values when a branch
+// succeeds, so fallbacks and Allow probes need no rollback or scratch space.
+func searchNode(root *routeNode, path string, slot int, capture bool) (*routeHandler, *pathValueSource) {
+	if root == nil || path == empty {
 		return nil, nil
 	}
-	segment, next, ok := nextPathSegment(path, offset)
-	if !ok {
-		if capture && root.handler != nil {
-			return root.handler, acquirePathSource(root.handler.pathParams)
+	end := strings.IndexByte(path, '/')
+	if end < 0 {
+		// Resolve the last segment here. A literal prefix without a handler
+		// must still fall back to a terminal wildcard at this depth.
+		child := root.staticNode[path]
+		if child == nil || child.handler == nil {
+			child = root.varNode
 		}
-		return root.handler, nil
+		if child == nil || child.handler == nil {
+			return nil, nil
+		}
+		if !capture {
+			return child.handler, nil
+		}
+		values := acquirePathSource(child.handler.pathParams)
+		if child == root.varNode {
+			values.values[slot] = path
+		}
+		return child.handler, values
 	}
+	segment, rest := path[:end], path[end+1:]
 	if child := root.staticNode[segment]; child != nil {
-		if handler, values := searchNode(child, path, next, slot, capture); handler != nil {
+		if handler, values := searchNode(child, rest, slot, capture); handler != nil {
 			return handler, values
 		}
 	}
 	if root.varNode == nil {
 		return nil, nil
 	}
-	handler, values := searchNode(root.varNode, path, next, slot+1, capture)
+	handler, values := searchNode(root.varNode, rest, slot+1, capture)
 	if values != nil {
 		values.values[slot] = segment
 	}
 	return handler, values
-}
-
-// nextPathSegment returns the next non-empty segment without allocating a slice.
-func nextPathSegment(path string, offset int) (string, int, bool) {
-	for offset < len(path) && path[offset] == '/' {
-		offset++
-	}
-	if offset >= len(path) {
-		return empty, len(path), false
-	}
-	end := strings.IndexByte(path[offset:], '/')
-	if end < 0 {
-		return path[offset:], len(path), true
-	}
-	end += offset
-	return path[offset:end], end + 1, true
 }
