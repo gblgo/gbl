@@ -227,68 +227,48 @@ func (it *queryIterator) nextDecodedTolerant() (string, string, bool) {
 	}
 }
 
-// nextDecodedStrict decodes the next query pair and rejects malformed syntax.
-// It shares splitStrictQueryPair with the urlencoded body parsers, so a
-// semicolon or invalid percent escape yields the same error on both sides.
-func (it *queryIterator) nextDecodedStrict() (string, string, bool, error) {
+// nextStrictKey validates the entire pair and decodes only the key.
+// Callers decode the value only if they need it.
+func (it *queryIterator) nextStrictKey() (key, rawValue string, plain, ok bool, err error) {
 	for {
-		part, ok := it.next()
-		if !ok {
-			return empty, empty, false, nil
+		part, more := it.next()
+		if !more {
+			return empty, empty, false, false, nil
 		}
 		if part == empty {
 			continue
 		}
-		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
-		if err != nil {
-			return empty, empty, false, err
+		key, rawValue, plain, err = splitStrictQueryPair(part)
+		if err == nil && !plain {
+			key, err = url.QueryUnescape(key)
 		}
-		key, value := rawKey, rawValue
-		if !plain {
-			if key, err = url.QueryUnescape(rawKey); err != nil {
-				return empty, empty, false, err
-			}
-			if value, err = url.QueryUnescape(rawValue); err != nil {
-				return empty, empty, false, err
-			}
-		}
-		return key, value, true, nil
+		return key, rawValue, plain, err == nil, err
 	}
 }
 
-// nextSelected returns only decoded pairs present in keys and rejects malformed
-// syntax anywhere in the query. A key must be decoded before it can be matched
-// against keys, so an escaped unselected key still costs one unescape; only the
-// unselected value is skipped without being decoded.
+// nextDecodedStrict returns the next fully decoded query pair.
+func (it *queryIterator) nextDecodedStrict() (string, string, bool, error) {
+	key, value, plain, ok, err := it.nextStrictKey()
+	if ok && !plain {
+		value, err = url.QueryUnescape(value)
+	}
+	return key, value, ok && err == nil, err
+}
+
+// nextSelected decodes values only for keys consumed by the binding plan.
 func (it *queryIterator) nextSelected(keys requestKeySet) (string, string, bool, error) {
 	for {
-		part, ok := it.next()
+		key, value, plain, ok, err := it.nextStrictKey()
 		if !ok {
-			return empty, empty, false, nil
-		}
-		if part == empty {
-			continue
-		}
-		rawKey, rawValue, plain, err := splitStrictQueryPair(part)
-		if err != nil {
 			return empty, empty, false, err
-		}
-		key := rawKey
-		if !plain {
-			if key, err = url.QueryUnescape(rawKey); err != nil {
-				return empty, empty, false, err
-			}
 		}
 		if _, wanted := keys[key]; !wanted {
 			continue
 		}
-		value := rawValue
 		if !plain {
-			if value, err = url.QueryUnescape(rawValue); err != nil {
-				return empty, empty, false, err
-			}
+			value, err = url.QueryUnescape(value)
 		}
-		return key, value, true, nil
+		return key, value, err == nil, err
 	}
 }
 
