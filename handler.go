@@ -56,7 +56,9 @@ func releasePathParams(params map[string]string) {
 // distinguishes panic(nil) under GODEBUG=panicnil=1.
 func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rw := responseWriterPool.Get().(*pooledResponseWriter)
-	*rw = pooledResponseWriter{w: w, hijacks: e.hijacks}
+	// Both New and recycle leave an empty writer. Only install this request's owners.
+	rw.w = w
+	rw.hijacks = e.hijacks
 
 	// Registered first so it runs last: panic rendering still needs rw.w.
 	defer rw.recycle()
@@ -189,12 +191,12 @@ func cleanupMultipart(r *http.Request) {
 // unknown path from a known path with an unsupported method.
 func (e *engine) abortUnmatched(rw *pooledResponseWriter, method httpMethod, path string) {
 	allowed := e.allowFor(path, method)
-	if len(allowed) == 0 {
+	if allowed == empty {
 		e.writeAbortBytes(rw, http.StatusNotFound, notFoundBody)
 		return
 	}
 
-	rw.Header().Set(allow, strings.Join(allowed, headerComma))
+	rw.Header().Set(allow, allowed)
 
 	if method == methodOptions {
 		// OPTIONS succeeded, and a 204 must not carry a body, so the recorded

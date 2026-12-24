@@ -6,6 +6,7 @@ package gbl
 
 import (
 	"fmt"
+	"net/url"
 	"reflect"
 )
 
@@ -62,8 +63,10 @@ func (c *Context) bindQueryStruct() (reflect.Value, error) {
 	var values [maxDirectQueryFields]string
 	var seen uint8
 	it := queryIterator{raw: c.request.URL.RawQuery}
-	for {
-		key, value, ok, err := it.nextSelected(plan.queryKeys)
+	// The bounded field scan selects the destination directly. A separate
+	// queryKeys lookup would repeat the same selection for every pair.
+	for it.offset < len(it.raw) {
+		key, value, plain, ok, err := it.nextStrictKey()
 		if err != nil {
 			writeRequestError(&requestClientError{err: err}, c.logger)
 		}
@@ -71,13 +74,21 @@ func (c *Context) bindQueryStruct() (reflect.Value, error) {
 			break
 		}
 		for i, f := range fields {
-			if f.name == key {
-				if seen&(1<<i) == 0 {
-					values[i] = value
-					seen |= 1 << i
-				}
+			if f.name != key {
+				continue
+			}
+			if f.slot >= 0 || seen&(1<<i) != 0 {
 				break
 			}
+			if !plain {
+				value, err = url.QueryUnescape(value)
+				if err != nil {
+					writeRequestError(&requestClientError{err: err}, c.logger)
+				}
+			}
+			values[i] = value
+			seen |= 1 << i
+			break
 		}
 	}
 	dst := reflect.New(plan.types[0]).Elem()

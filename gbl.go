@@ -10,12 +10,11 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/gblgo/gbl/internal/lifecycle"
 )
 
 // engine owns generated routes, global middleware, lifecycle and runtime configuration.
@@ -52,7 +51,7 @@ type engine struct {
 
 	// O(1) lookup for static routes (no path params)
 	staticRoutes [methodCount]map[string]*routeHandler
-	// runtime configuration; defaults until SetConfig installs a full replacement
+	// runtime configuration; an explicit SetConfig snapshot wins over Boot
 	cfg *Config
 	// nil disables the CORS layer
 	cors *CorsConfig
@@ -60,7 +59,7 @@ type engine struct {
 	// startupListener keeps the bound listener visible to the Shutdown method
 	// until Run exits.
 	server *http.Server
-	// startupListener exposes the bound listener to Shutdown until Run exits.
+	// startupListener lets Shutdown close the bound listener before Serve starts.
 	startupListener net.Listener
 	// owns connections removed from net/http by Hijack
 	hijacks *hijackRegistry
@@ -87,6 +86,10 @@ type engine struct {
 	shutdownStarted atomic.Bool
 	// the server has been drained successfully; later Shutdown calls are no-ops
 	shutdownDone atomic.Bool
+	// life is nil for standalone HTTP applications.
+	life *lifecycleRun
+	// methodsByDepth holds one method mask per registered path depth for Allow probes.
+	methodsByDepth []uint8
 }
 
 // shutdownGracePeriod bounds signal-triggered graceful shutdown.
@@ -147,19 +150,27 @@ func Run() { defaultEngine.run() }
 // previously hijacked by handlers. It is safe to call more than once and from
 // another goroutine than Run; a failed attempt can be retried for the remaining
 // active connections. Calling it before Run starts returns http.ErrServerClosed.
-// A call during startup waits for the server and listener to be published, then
-// drains that server. A listener that has not reached Serve is closed directly.
+// A call during component preparation cancels it and waits for rollback.
+// Otherwise, Shutdown waits for server publication and drains the server.
+// A listener that has not reached Serve is closed directly.
 // It is also the portable stop path: on platforms where SIGTERM is not
 // delivered, notably Windows, call it from the process's own shutdown hook.
 func Shutdown(ctx context.Context) error { return defaultEngine.shutdown(ctx) }
 
 // run is the instance-level counterpart of the package-level Run.
-func (e *engine) run() {
+func (e *engine) run() { e.runWithLifecycle(lifecycle.Freeze()) }
+
+func (e *engine) runWithLifecycle(hooks lifecycle.Lifecycle) {
 	// Claim the engine before any startup work so concurrent callers cannot race
 	// into route generation or net.Listen and produce a port error instead of the
 	// single-use diagnostic.
 	e.assemblyMu.Lock()
+	e.startMu.Lock()
 	claimed := e.runState.CompareAndSwap(runStateIdle, runStateStarting)
+	if claimed && hooks != nil {
+		e.life = newLifecycleRun(hooks)
+	}
+	e.startMu.Unlock()
 	e.assemblyMu.Unlock()
 	if !claimed {
 		e.failStartup("gbl: Run called twice; the engine serves only once")
@@ -170,16 +181,13 @@ func (e *engine) run() {
 	// The successful path closes the channel at publication instead of at Run exit.
 	// The same deferred cleanup stops the signal watcher on every exit path.
 	startDoneClosed := false
-	var stop chan os.Signal
-	var done, watcherDone chan struct{}
+	var stopWatcher func()
 	defer func() {
 		if !startDoneClosed {
 			close(e.startDone)
 		}
-		if stop != nil {
-			signal.Stop(stop)
-			close(done)
-			<-watcherDone
+		if stopWatcher != nil {
+			stopWatcher()
 		}
 	}()
 
@@ -187,10 +195,20 @@ func (e *engine) run() {
 		e.failStartup("gbl: generated routes are missing; use the GBL CLI to run, test or build")
 	}
 
-	// The configuration is whatever SetConfig left on the engine, defaults
-	// included. The kernel reads no file; an integration layer resolves its
-	// own sources and calls SetConfig before Run. Load TLS material once and let
-	// ServeTLS reuse it rather than reading the same files a second time.
+	if e.life != nil {
+		stopWatcher = e.watchSignals()
+		defer func() {
+			if !startDoneClosed {
+				e.rollbackPreparation()
+			}
+		}()
+		e.prepareLifecycle()
+		if e.life.startup.Err() != nil {
+			return
+		}
+	}
+
+	// Configuration is final before TLS loading, route compilation and bind.
 	cfg := e.cfg
 	var certificate tls.Certificate
 	if cfg.useTLS {
@@ -233,34 +251,18 @@ func (e *engine) run() {
 		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{certificate}}
 	}
 
-	// A signal-triggered graceful shutdown makes Serve return ErrServerClosed;
-	// without this watcher the signal would never initiate the drain. The done
-	// channel lets the goroutine exit when Serve returns on its own (e.g. a manual
-	// Shutdown), while watcherDone lets Run wait for any signal drain already in
-	// progress before it returns.
-	stop = make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	done = make(chan struct{})
-	watcherDone = make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		select {
-		case <-stop:
-			ctx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
-			defer cancel()
-			if err := e.shutdown(ctx); err != nil {
-				e.logger.Warn("graceful shutdown failed; forcing connections closed", "error", err)
-				_ = server.Close()
-				e.hijacks.closeAll()
-			}
-		case <-done:
-		}
-	}()
+	if stopWatcher == nil {
+		stopWatcher = e.watchSignals()
+	}
 
 	// Publish ownership before invoking application logging. A custom Logger may
 	// block indefinitely; Shutdown must still be able to close the bound listener
 	// and prevent Run from later entering Serve on a server already being drained.
 	e.startMu.Lock()
+	if e.life != nil && e.life.startup.Err() != nil {
+		e.startMu.Unlock()
+		return
+	}
 	e.server = server
 	e.startupListener = ln
 	e.runState.Store(runStateRunning)
@@ -277,7 +279,7 @@ func (e *engine) run() {
 	if !e.shutdownStarted.Load() {
 		e.probeLogger()
 	}
-	if !e.shutdownStarted.Load() {
+	if e.life == nil && !e.shutdownStarted.Load() {
 		e.logStartupSuccess()
 	}
 
@@ -288,16 +290,21 @@ func (e *engine) run() {
 	var serveErr error
 	if e.shutdownStarted.Load() {
 		serveErr = http.ErrServerClosed
-	} else if cfg.useTLS {
-		serveErr = server.ServeTLS(ln, empty, empty)
+	} else if e.life != nil {
+		serveErr = e.serveWithLifecycle(server, ln)
 	} else {
-		serveErr = server.Serve(ln)
+		serveErr = e.serve(server, ln)
 	}
 
 	// A manual Shutdown owns its own context, so Run waits for that attempt to
 	// release shutdownMu before returning as well. Signal-watcher cleanup itself
 	// is deferred above so startup panics cannot leave a registered watcher behind.
 	if errors.Is(serveErr, http.ErrServerClosed) {
+		// A caller with http.ServerContextKey can also stop net/http directly.
+		// In that case no engine shutdown owns the components yet.
+		if e.life != nil && !e.shutdownStarted.Load() {
+			e.shutdownWithTimeout()
+		}
 		e.shutdownMu <- struct{}{}
 		<-e.shutdownMu
 	}
@@ -306,11 +313,22 @@ func (e *engine) run() {
 	// crash: only genuine failures propagate as a panic. An abnormal Serve exit
 	// owns cleanup because there is no successful Shutdown path to drain it.
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		_ = server.Close()
-		e.cancelStreams()
-		e.hijacks.closeAll()
+		if e.life != nil {
+			e.shutdownWithTimeout()
+		} else {
+			_ = server.Close()
+			e.cancelStreams()
+			e.hijacks.closeAll()
+		}
 		e.failStartup(serveErr)
 	}
+}
+
+func (e *engine) serve(server *http.Server, ln net.Listener) error {
+	if e.cfg.useTLS {
+		return server.ServeTLS(ln, empty, empty)
+	}
+	return server.Serve(ln)
 }
 
 // shutdown is the instance-level counterpart of the package-level Shutdown.
@@ -324,6 +342,10 @@ func (e *engine) shutdown(ctx context.Context) error {
 	e.startMu.Lock()
 	state := e.runState.Load()
 	server := e.server
+	if state == runStateStarting && e.life != nil && e.life.startup.Err() == nil {
+		e.life.earlyStop = ctx
+		e.life.cancel()
+	}
 	e.startMu.Unlock()
 
 	if state == runStateIdle && server == nil {
@@ -332,6 +354,9 @@ func (e *engine) shutdown(ctx context.Context) error {
 	if state == runStateStarting {
 		select {
 		case <-e.startDone:
+			if e.life != nil && e.shutdownDone.Load() {
+				return e.life.earlyErr // Run rolled back the canceled preparation
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -367,7 +392,19 @@ func (e *engine) shutdown(ctx context.Context) error {
 func (e *engine) drainServer(ctx context.Context, server *http.Server, listener net.Listener) error {
 	// Publish shutdown before touching the server so a Run blocked in startup
 	// logging can observe the request and skip Serve after the Logger returns.
-	e.shutdownStarted.Store(true)
+	var stopErr error
+	if e.life != nil {
+		e.cancelStartup()
+		stopErr = e.life.stopRegistration(ctx, false)
+		if stopErr != nil {
+			if !e.life.stopping {
+				return stopErr // Ready is still running; a retry can finish stopping.
+			}
+			e.logger.Warn("lifecycle shutdown failed", "error", stopErr)
+		}
+	} else {
+		e.shutdownStarted.Store(true)
+	}
 	e.cancelStreams()
 	shutdownErr := server.Shutdown(ctx)
 	if listener != nil {
@@ -383,6 +420,9 @@ func (e *engine) drainServer(ctx context.Context, server *http.Server, listener 
 		return shutdownErr
 	}
 	e.hijacks.closeAll()
+	if e.life != nil {
+		return errors.Join(stopErr, e.closeComponents(ctx))
+	}
 	e.shutdownDone.Store(true)
 	return nil
 }

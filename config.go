@@ -4,14 +4,18 @@
 
 package gbl
 
-import "time"
+import (
+	"time"
 
-// Config is the engine runtime configuration, set entirely in code. Applications
+	"github.com/gblgo/gbl/internal/lifecycle"
+)
+
+// Config is the engine runtime configuration. Applications
 // construct their own Config and pass it to SetConfig, which replaces the whole
 // snapshot rather than overlaying selected fields. The kernel reads no
 // configuration file: file-based configuration (YAML, environment, profiles,
-// config centers) belongs to an integration layer that resolves its sources and
-// calls SetConfig like any other caller.
+// config centers) belongs to an integration layer that resolves its sources.
+// Explicit SetConfig takes precedence over integration-provided server settings.
 //
 // useTLS is derived, not set directly: CertFile and KeyFile must both be set
 // or both be empty.
@@ -72,38 +76,73 @@ func (e *engine) setConfig(cfg *Config) {
 		e.rejectConfigStartup(unlock, "gbl: SetConfig requires a non-nil Config")
 		return
 	}
-	next := *cfg
-	if next.Port == empty {
-		e.rejectConfigStartup(unlock, "gbl: SetConfig requires a non-empty Port")
+	if reason := e.applyConfig(*cfg); reason != "" {
+		e.rejectConfigStartup(unlock, reason)
 		return
+	}
+	unlock()
+}
+
+// applyConfig is shared by SetConfig (under assemblyMu) and the startup
+// owner after assembly freezes. Only publish a validated private copy.
+func (e *engine) applyConfig(next Config) string {
+	if next.Port == empty {
+		return "gbl: SetConfig requires a non-empty Port"
 	}
 	if !validListenPort(next.Port) {
-		e.rejectConfigStartup(unlock, "gbl: SetConfig Port must be a decimal number between 0 and 65535")
-		return
+		return "gbl: SetConfig Port must be a decimal number between 0 and 65535"
 	}
 	if next.ReadTimeout < 0 {
-		e.rejectConfigStartup(unlock, "gbl: SetConfig ReadTimeout must not be negative")
-		return
+		return "gbl: SetConfig ReadTimeout must not be negative"
 	}
 	if next.ReadHeaderTimeout < 0 {
-		e.rejectConfigStartup(unlock, "gbl: SetConfig ReadHeaderTimeout must not be negative")
-		return
+		return "gbl: SetConfig ReadHeaderTimeout must not be negative"
 	}
 	if next.WriteTimeout < 0 {
-		e.rejectConfigStartup(unlock, "gbl: SetConfig WriteTimeout must not be negative")
-		return
+		return "gbl: SetConfig WriteTimeout must not be negative"
 	}
 	if next.IdleTimeout < 0 {
-		e.rejectConfigStartup(unlock, "gbl: SetConfig IdleTimeout must not be negative")
-		return
+		return "gbl: SetConfig IdleTimeout must not be negative"
 	}
 	if (next.CertFile == empty) != (next.KeyFile == empty) {
-		e.rejectConfigStartup(unlock, "gbl: CertFile and KeyFile must both be set or both be empty")
-		return
+		return "gbl: CertFile and KeyFile must both be set or both be empty"
 	}
 	next.useTLS = next.CertFile != empty && next.KeyFile != empty
 	e.cfg = &next
-	unlock()
+	return ""
+}
+
+// prepareConfig leaves an explicit SetConfig snapshot intact. A zero timeout
+// supplied in code must not inherit a nonzero value from a config file.
+func (e *engine) prepareConfig(s *lifecycle.Settings) {
+	if s == nil || e.configSet.Load() {
+		return
+	}
+	cfg := *e.cfg
+	if s.Port != nil {
+		cfg.Port = *s.Port
+	}
+	if s.CertFile != nil {
+		cfg.CertFile = *s.CertFile
+	}
+	if s.KeyFile != nil {
+		cfg.KeyFile = *s.KeyFile
+	}
+	if s.ReadTimeout != nil {
+		cfg.ReadTimeout = *s.ReadTimeout
+	}
+	if s.ReadHeaderTimeout != nil {
+		cfg.ReadHeaderTimeout = *s.ReadHeaderTimeout
+	}
+	if s.WriteTimeout != nil {
+		cfg.WriteTimeout = *s.WriteTimeout
+	}
+	if s.IdleTimeout != nil {
+		cfg.IdleTimeout = *s.IdleTimeout
+	}
+	if reason := e.applyConfig(cfg); reason != "" {
+		e.failStartup(reason)
+	}
 }
 
 // rejectConfigStartup releases the assembling lock before failing, so a custom

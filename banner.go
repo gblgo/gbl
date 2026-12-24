@@ -22,10 +22,8 @@ const (
   ┃╺┓  ┣┻┓  ┃
   ┗━┛  ┗━┛  ┗━╸`
 
-	// startupSuccessMessage is the one-line Info confirmation emitted after
-	// listener publication, the banner block and logger probes, but before Serve.
-	// Unlike the art it is an ordinary Info record; the installed Logger controls
-	// its formatting.
+	// Standalone servers log success before Serve. Integrated servers wait
+	// for Ready to confirm registration. The Logger formats this Info record.
 	startupSuccessMessage = "started successfully, ready to accept requests"
 
 	// module path of the framework itself, matching go.mod: the key for
