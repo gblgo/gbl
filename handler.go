@@ -56,7 +56,9 @@ func releasePathParams(params map[string]string) {
 // distinguishes panic(nil) under GODEBUG=panicnil=1.
 func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rw := responseWriterPool.Get().(*pooledResponseWriter)
-	*rw = pooledResponseWriter{w: w, hijacks: e.hijacks}
+	// Both New and recycle leave an empty writer. Only install this request's owners.
+	rw.w = w
+	rw.hijacks = e.hijacks
 
 	// Registered first so it runs last: panic rendering still needs rw.w.
 	defer rw.recycle()

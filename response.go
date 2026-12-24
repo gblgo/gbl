@@ -48,6 +48,12 @@ var responseErrorType = reflect.TypeFor[error]()
 // scalars are plain text, errors use their message, composites are JSON, and nil
 // pointers or interfaces become an empty plain-text body.
 func convertToBuffer(buf *bytes.Buffer, val reflect.Value) (string, error) {
+	// The built-in string cannot implement error. Named strings still need
+	// the full type checks below for a possible Error method.
+	if val.IsValid() && val.Type() == reflect.TypeFor[string]() {
+		buf.WriteString(val.String())
+		return textPlainCharset, nil
+	}
 	return convertToBufferDepth(buf, val, 0)
 }
 

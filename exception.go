@@ -198,13 +198,13 @@ func safeErrorMessage(err error) (message string) {
 
 // writeResponseAbort renders a framework-controlled halt during request-level
 // panic recovery. Middleware that recovers the halt itself owns the response.
-func (e *engine) writeResponseAbort(rw responseWriter, halt responseAbort) {
+func (e *engine) writeResponseAbort(rw *pooledResponseWriter, halt responseAbort) {
 	e.writeAbortBytes(rw, halt.status, []byte(halt.body))
 }
 
 // writeAbortBytes preserves committed responses and removes stale metadata
 // before rendering either a controlled abort or a fixed routing error.
-func (e *engine) writeAbortBytes(rw responseWriter, status int, body []byte) {
+func (e *engine) writeAbortBytes(rw *pooledResponseWriter, status int, body []byte) {
 	if rw.hijacked() || rw.flushed() || rw.written() {
 		return
 	}
@@ -234,7 +234,7 @@ func (e *engine) writeGeneric500(rw responseWriter) {
 
 // renderPanic owns all user-visible panic rendering. Its caller provides one
 // recovery boundary so a failing hook or payload cannot escape request handling.
-func (e *engine) renderPanic(rw responseWriter, err any) {
+func (e *engine) renderPanic(rw *pooledResponseWriter, err any) {
 	// Once a panic processor is registered it owns rendering entirely, for
 	// displayable aborts and genuine crashes alike.
 	if e.panicProcessor != nil {
@@ -280,7 +280,7 @@ func (e *engine) renderPanic(rw responseWriter, err any) {
 // responses, only framework aborts or registered PanicProcessor payloads are
 // rendered; other values are logged server-side and answered with a generic 500
 // so internal details never leak.
-func (e *engine) catchRuntimePanic(rw responseWriter, err any) {
+func (e *engine) catchRuntimePanic(rw *pooledResponseWriter, err any) {
 	if err == http.ErrAbortHandler {
 		panic(err)
 	}
