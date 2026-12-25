@@ -104,6 +104,8 @@ const (
 	classContext
 	// gbl.SSEWriter, injected as the request event stream
 	classSSE
+	// Detached request headers for a CLI-generated handler.
+	classRequestHeaders
 )
 
 var (
@@ -392,7 +394,7 @@ func requiredWriterCapabilities(t reflect.Type) writerCapability {
 // each parameter type and class, collects the business-parameter indexes,
 // rejects ambiguous struct fields in every reachable business type, caches the
 // struct field lookups, and flags whether request parsing is needed.
-func buildBindPlan(rt reflect.Type) (bindPlan, error) {
+func buildBindPlan(rt reflect.Type, names ...string) (bindPlan, error) {
 	n := rt.NumIn()
 	plan := bindPlan{
 		types:        make([]reflect.Type, n),
@@ -414,6 +416,11 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 		}
 
 		class := classifyParam(t)
+		// The CLI reserves a non-identifier for the hidden first argument.
+		// An ordinary http.Header parameter keeps its normal body binding.
+		if i == 0 && len(names) > 0 && names[0] == "@gbl.headers" && t == reflect.TypeFor[http.Header]() {
+			class = classRequestHeaders
+		}
 		plan.classes[i] = class
 		switch class {
 		case classBind:
@@ -461,7 +468,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			plan.writerNeeds[i] = requiredWriterCapabilities(t)
 		case classSSE:
 			plan.hasSSE = true
-		case classContext:
+		case classContext, classRequestHeaders:
 			// Injected directly, so the plan records nothing for it.
 		}
 	}
@@ -485,7 +492,7 @@ func (p *bindPlan) missingParamName(names []string) (int, bool) {
 				(name == empty || name == blankIdentifier) {
 				return i, true
 			}
-		case classWriter, classContext, classSSE:
+		case classWriter, classContext, classSSE, classRequestHeaders:
 			// Injected collaborators do not consume request-data names.
 		}
 	}
