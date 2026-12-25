@@ -272,7 +272,7 @@ func (e *engine) compileRouteBinding(
 	if t.NumIn() == 0 {
 		return
 	}
-	plan, err := buildBindPlan(t)
+	plan, err := buildBindPlan(t, handler.paramNames...)
 	if err != nil {
 		e.failStartup(fmt.Sprintf("invalid handler parameter type for %s %s: %v", methodName, path, err))
 	}

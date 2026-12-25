@@ -82,6 +82,9 @@ func injectedParameters(c *Context, form url.Values, files filesMap,
 		case classContext:
 			params[i] = reflect.ValueOf(c)
 			continue
+		case classRequestHeaders:
+			params[i] = reflect.ValueOf(c.request.Header.Clone())
+			continue
 		case classWriter:
 			params[i] = reflect.ValueOf(c.publicWriter(plan.writerNeeds[i]))
 			continue
