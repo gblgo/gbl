@@ -16,7 +16,14 @@ import (
 
 const activeProfile = "profiles.active"
 
-func load(files fs.FS, env, args []string, entries map[string]definition) (section, error) {
+type inputs struct {
+	local   section
+	env     []string
+	flags   map[string]string
+	entries map[string]definition
+}
+
+func load(files fs.FS, env, args []string, entries map[string]definition) (*inputs, error) {
 	base, err := readFile(files, "application.yaml")
 	if err != nil {
 		return nil, err
@@ -61,12 +68,31 @@ func load(files fs.FS, env, args []string, entries map[string]definition) (secti
 		}
 		base.merge(overlay)
 	}
-	if err := base.apply(environment(base, entries, env)); err != nil {
+	return &inputs{base, env, flags, entries}, nil
+}
+
+// Rebuild from the unchanged local files each time. A deleted remote key
+// falls back to the local value instead of leaking from a previous version.
+func (s section) clone() section {
+	out := maps.Clone(s)
+	for k, v := range out {
+		if child, ok := v.(section); ok {
+			out[k] = child.clone()
+		}
+	}
+	return out
+}
+
+func (in *inputs) resolve(remote section) (section, error) {
+	base := in.local.clone()
+	base.merge(remote)
+	if err := base.apply(environment(base, in.entries, in.env)); err != nil {
 		return nil, err
 	}
-	if err := base.apply(flags); err != nil {
+	if err := base.apply(in.flags); err != nil {
 		return nil, err
 	}
+	var profiles struct{ Active string }
 	if err := decode("profiles", base["profiles"], &profiles); err != nil {
 		return nil, err
 	}
