@@ -61,6 +61,10 @@ func (e *engine) prepareLifecycle() {
 		}
 		l.grace.Store(int64(*settings.ShutdownTimeout))
 	}
+	if settings != nil {
+		e.httpHooks = settings.HTTP
+		e.clientScope = settings.ClientScope
+	}
 	e.prepareConfig(settings)
 }
 

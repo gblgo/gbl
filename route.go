@@ -95,6 +95,7 @@ func (m httpMethod) isBodyMethod() bool {
 
 // routeHandler retains the compiled handler, generated names and immutable request chain.
 type routeHandler struct {
+	pattern string
 	// v is the reflected handler function.
 	v reflect.Value
 	// direct invokes common signatures without constructing reflection arguments.
@@ -161,6 +162,7 @@ func (e *engine) generateRoute() {
 		method := meta.method
 		methodName := methodNames[method]
 		handler := e.compileRouteHandler(meta, method, methodName, segmentMetas)
+		handler.pattern = path
 		handler.handlers = chain
 		handler.bindingOnly = method.isBodyMethod() && len(chain) == 1 &&
 			handler.plan.needsParse && len(handler.plan.businessIndexes) == handler.t.NumIn()
@@ -272,7 +274,7 @@ func (e *engine) compileRouteBinding(
 	if t.NumIn() == 0 {
 		return
 	}
-	plan, err := buildBindPlan(t, handler.paramNames...)
+	plan, err := buildBindPlan(t)
 	if err != nil {
 		e.failStartup(fmt.Sprintf("invalid handler parameter type for %s %s: %v", methodName, path, err))
 	}

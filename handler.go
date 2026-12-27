@@ -9,6 +9,10 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/gblgo/gbl/internal/lifecycle"
+	"github.com/gblgo/gbl/requestscope"
 )
 
 // This file is the core request dispatch: match a route, run its frozen
@@ -62,20 +66,46 @@ func (e *engine) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Registered first so it runs last: panic rendering still needs rw.w.
 	defer rw.recycle()
+	var x *lifecycle.HTTP
+	if len(e.httpHooks) != 0 {
+		x = serverExchange(r)
+		defer e.endExchange(x, rw)
+	}
 	panicked := true
 	defer func() {
 		if panicked {
-			e.catchRuntimePanic(rw, recover())
+			value := recover()
+			if x != nil {
+				_, aborted := value.(responseAbort)
+				x.Panicked = !aborted
+			}
+			e.catchRuntimePanic(rw, value)
 		}
 	}()
 
-	e.serveHTTPPipeline(rw, r)
+	e.serveHTTPPipeline(rw, r, x)
 	panicked = false
+}
+
+func serverExchange(r *http.Request) *lifecycle.HTTP {
+	method := r.Method
+	if _, known := methodOf(method); !known {
+		method = "_OTHER"
+	}
+	return &lifecycle.HTTP{Method: method, Started: time.Now(), Context: r.Context(), Header: r.Header}
+}
+
+// Run after recovery and automatic response writeback, before recycling rw.
+func (e *engine) endExchange(x *lifecycle.HTTP, rw *pooledResponseWriter) {
+	x.Begin(e.httpHooks)
+	x.Status = rw.status()
+	x.Bytes = rw.size()
+	x.End()
 }
 
 // serveHTTPPipeline performs method checks, routing, body limiting, middleware
 // execution and final response writeback.
-func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
+func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request, x *lifecycle.HTTP) {
 	method, known := methodOf(r.Method)
 	if !known {
 		// TRACE, CONNECT and custom verbs are not implemented at all, so this is
@@ -114,6 +144,16 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		return
 	}
 
+	if x != nil {
+		x.Route = rh.pattern
+		x.Begin(e.httpHooks)
+		if x.Blocked {
+			http.Error(rw, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+			return
+		}
+		r = r.WithContext(x.Context)
+	}
+
 	logger := e.logger
 	// Apply the body boundary before middleware or raw handlers can read.
 	// When only the automatic parser sees the body, it applies the limit once.
@@ -144,9 +184,20 @@ func (e *engine) serveHTTPPipeline(rw *pooledResponseWriter, r *http.Request) {
 		rw.Header()[contentType] = []string{rh.contentType}
 	}
 
-	// Multipart temp files are removed by Context.recycle.
-
-	c.Next()
+	// Snapshot before middleware can mutate the inbound headers. Async tasks
+	// can outlive this request, including Context.recycle and multipart cleanup.
+	if e.clientHeaders || e.clientScope {
+		var snapshot requestscope.Snapshot
+		if e.clientHeaders {
+			snapshot.Headers = r.Header.Clone()
+		}
+		if x != nil {
+			snapshot.Trace = x.Trace
+		}
+		snapshot.RunRequest(c.Context, c.Next)
+	} else {
+		c.Next()
+	}
 
 	// The chain has fully unwound. If the handler produced a result and nothing
 	// wrote a response — the handler directly or a post-handler middleware —

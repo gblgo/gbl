@@ -35,6 +35,14 @@ func RegisterRoutes(routes []Route) {
 	defaultEngine.registerRoutes(routes)
 }
 
+// EnableClientHeaders is emitted by the CLI for applications with @BeforeRequest.
+// The binding starts before the first middleware, regardless of init order.
+func EnableClientHeaders() {
+	unlock := defaultEngine.assertAssembling("EnableClientHeaders")
+	defaultEngine.clientHeaders = true
+	unlock()
+}
+
 // registerRoutes claims and copies the complete generated route table.
 func (e *engine) registerRoutes(routes []Route) {
 	unlock := e.assertAssembling("RegisterRoutes")
