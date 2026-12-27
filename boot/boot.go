@@ -11,13 +11,34 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"slices"
+	"sync/atomic"
+	"time"
 
+	"github.com/gblgo/gbl/boot/internal/snapshot"
 	"github.com/gblgo/gbl/internal/lifecycle"
 )
 
 var defaultBoot coordinator
+
+var clientHooks atomic.Pointer[[]lifecycle.Hook]
+
+// BeginClient starts the installed observers for one logical HTTP call.
+// A nil return leaves the caller's normal fast path untouched.
+func BeginClient(ctx context.Context, service, method, route string, parent func() context.Context) *HTTP {
+	hooks := clientHooks.Load()
+	if hooks == nil {
+		return nil
+	}
+	x := &HTTP{Client: true, Context: ctx, Service: service, Method: method, Route: route, Started: time.Now(), Header: make(http.Header)}
+	if parent != nil {
+		x.Trace = parent()
+	}
+	x.Begin(*hooks)
+	return x
+}
 
 func init() {
 	lifecycle.Register(&defaultBoot)
@@ -28,6 +49,7 @@ type coordinator struct {
 	health    health
 	started   []instance
 	published int
+	remote    *remoteConfig
 }
 
 type instance struct {
@@ -40,7 +62,11 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg, err := load(os.DirFS("."), os.Environ(), os.Args[1:], entries)
+	in, err := load(os.DirFS("."), os.Environ(), os.Args[1:], entries)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := b.configuration(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -56,8 +82,14 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := snapshot.Default.Publish(Config{root: cfg}.Bind); err != nil {
+		return nil, err
+	}
 	components := make([]instance, 0, len(names))
 	for _, name := range names {
+		if entries[name].open != nil {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -71,6 +103,10 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 			return nil, err
 		}
 		components = append(components, c)
+		settings.ClientScope = settings.ClientScope || c.RequestContext
+		if c.HTTP != nil {
+			settings.HTTP = append(settings.HTTP, c.HTTP)
+		}
 	}
 
 	// GBL calls Close on every failure, including a partially completed Start.
@@ -87,6 +123,12 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if len(settings.HTTP) > 0 {
+		clientHooks.Store(&settings.HTTP)
+	}
+	if b.remote != nil {
+		b.remote.watch(in, &snapshot.Default, components...)
 	}
 	b.health.start()
 	return settings, nil
@@ -127,6 +169,10 @@ func (b *coordinator) Stopping(ctx context.Context) error {
 
 func (b *coordinator) Close(ctx context.Context) error {
 	b.health.close()
+	clientHooks.Store(nil)
+	if b.remote != nil {
+		b.remote.stop()
+	}
 	components := b.started
 	b.started = nil
 	var result error
@@ -136,6 +182,11 @@ func (b *coordinator) Close(ctx context.Context) error {
 			result = errors.Join(result, err)
 		}
 	}
+	if b.remote != nil {
+		result = errors.Join(result, b.remote.close())
+		b.remote = nil
+	}
+	snapshot.Default.Clear()
 	return result
 }
 

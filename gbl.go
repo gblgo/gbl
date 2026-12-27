@@ -25,6 +25,10 @@ type engine struct {
 	routeMetaSlice []*routeMeta
 	// routesLoaded records whether the CLI-generated route table was installed.
 	routesLoaded bool
+	// clientHeaders enables inbound snapshots only for generated request hooks.
+	clientHeaders bool
+	clientScope   bool
+	httpHooks     []lifecycle.Hook
 	// global middleware shared by every compiled route
 	middlewares []HandlerFunc
 

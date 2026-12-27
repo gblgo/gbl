@@ -495,6 +495,17 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	preflight := isPreflightRequest(r)
 	if preflight {
 		varyFields = ch.preflightVary
+		if len(ch.engine.httpHooks) != 0 && origin != empty {
+			x := serverExchange(r)
+			x.Route = "<preflight>"
+			x.Begin(ch.engine.httpHooks)
+			rw := responseWriterPool.Get().(*pooledResponseWriter)
+			rw.w = w
+			w = rw
+			defer rw.recycle()
+			defer ch.engine.endExchange(x, rw)
+			defer rw.writeHeader()
+		}
 	}
 	// Both vary sets are non-empty, so every request borrows a policy writer that
 	// restores or clears the policy headers at the commit boundary.

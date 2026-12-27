@@ -108,7 +108,8 @@ func configure(cfg boot.Config) (boot.Component, error) {
 ## Configuration
 
 Boot reads optional `application.yaml` and `application-{profile}.yaml` files,
-then applies environment variables and finally `--gbl.path=value` arguments.
+merges an optional remote document, then applies environment variables and
+finally `--gbl.path=value` arguments.
 Mappings merge recursively. Scalars and lists replace earlier values.
 Use a single YAML document with nested mappings under `gbl`. Component
 selection is fixed for the lifetime of the process.
@@ -126,19 +127,73 @@ selection is fixed for the lifetime of the process.
   server configuration. `gbl.shutdown.timeout` controls the core's signal
   and rollback budget. Manual shutdown uses the caller's context.
 
-## Local development
+## Typed application settings
 
-The core lifecycle protocol is currently unreleased. This module uses a
-temporary sibling replacement. A separate application needs its own
-replacements for both modules while developing against the checkout.
+Declare readers at package scope with `github.com/gblgo/gbl/boot/config`.
+Importing this package enables Boot even for local-only applications.
+Keep application values under `gbl.business` so that a nested `enabled`
+flag is treated as a business setting. Read after startup.
 
-```sh
-go mod edit "-replace=github.com/gblgo/gbl=/path/to/gbl"
-go mod edit "-replace=github.com/gblgo/gbl/boot=/path/to/gbl/boot"
-go mod tidy
+```go
+var quantity = config.Bind("business.quantity", func(n int) error {
+    if n < 0 {
+        return errors.New("quantity cannot be negative")
+    }
+    return nil
+})
 ```
 
-Run `go test ./...` and `go vet ./...` in both module directories with
-`GOWORK=off`. Before publishing Boot, require a released core version,
-remove the local replacement and verify an independent consumer without
-replacements. Boot tags in the shared repository use the `boot/vX.Y.Z` prefix.
+`quantity()` returns the current validated value. Missing fields use Go
+zero values. Use a validator to require nonzero fields. Bind related fields
+as one struct when a read must see one version. Readers return independent
+values. Types with references such as slices or maps are decoded again
+on read. Validators must be pure and their errors safe to log.
+
+Adapters use `boot.RegisterSource` to declare an optional document source.
+The enabled provider opens before component configuration and closes after
+component cleanup. Configure at most one source. Its parent section,
+`application.name` and `profiles` are local bootstrap settings. Publish
+one YAML document with a nonempty `gbl` mapping. Initial load or validation
+failure aborts startup. Each notification rebuilds from the original local
+files, so removed keys fall back to local values. Readers change together
+after all bindings validate. On failure the previous snapshot remains in
+use. Transient read errors trigger backoff. Runtime changes do not restart
+components or rebind listeners.
+
+Enabled adapters can use `Component.Reload` to validate rule changes.
+Boot checks all component candidates and typed bindings before running
+the returned commits. A failing commit must restore its own previous state.
+Sentinel uses this mechanism to reload route limits and service breakers.
+
+## HTTP observations
+
+Adapters can opt into `Component.RequestContext` to let synchronous calls
+on the handler goroutine inherit the current deadline and cancellation.
+Cloud Client, RocketMQ publishers and Redis use this setting. Cloning
+inbound headers remains independent and requires a generated header hook.
+
+`Component.HTTP` runs for an inbound exchange or a logical Cloud Client
+call. Its returned completion function runs in reverse startup order
+after the final response or error. The exchange includes a route template,
+context, status, duration, response bytes and attempts. The server reports
+automatic writeback and recovered panics. Retain only detached values.
+The request, exchange and pooled GBL context expire at completion.
+
+## Local development
+
+Boot requires an explicit core version. For the shared source checkout, verify
+that `go env GOWORK` points to the workspace file and run `go test ./...` and
+`go vet ./...` in both modules. For a checkout of only the GBL repository,
+create a development workspace in its root if one does not already exist.
+
+```sh
+go work init . ./boot
+go work edit -replace=github.com/gblgo/gbl@v0.1.0-rc.1=.
+go test ./... ./boot/...
+```
+
+The version-specific mapping stays in the development workspace. It allows
+Go to load the module graph while the core candidate is unpublished. Release
+the core before Boot. Use `boot/vX.Y.Z` tags for this module. Before release,
+test an independent consumer with `GOWORK=off`, a clean cache and a module
+proxy containing the intended versions. Verify the build with `go version -m`.

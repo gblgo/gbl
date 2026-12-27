@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/gblgo/gbl/internal/lifecycle"
 )
 
 // Component describes one enabled adapter. All callbacks are optional.
@@ -20,6 +22,15 @@ import (
 // Both cleanup callbacks must tolerate partial success of their counterpart.
 // Check may run concurrently with other checks and must honor cancellation.
 type Component struct {
+	// RequestContext lets synchronous library calls on the serving goroutine
+	// inherit request cancellation. It never enables header cloning.
+	RequestContext bool
+	// HTTP runs before an inbound handler or outbound client call. The
+	// returned callback observes the final result, including panic handling.
+	HTTP func(*HTTP) func()
+	// Reload validates dynamic settings without mutating live state. The
+	// returned commit runs only after all validators accept this version.
+	Reload   func(Config) (func() error, error)
 	Start    func(context.Context) error
 	Ready    func(context.Context, net.Addr) error
 	Stopping func(context.Context) error
@@ -27,17 +38,21 @@ type Component struct {
 	Check    func(context.Context) error
 }
 
+// HTTP is valid until the component's completion callback returns.
+type HTTP = lifecycle.HTTP
+
 // Register declares a component in an adapter's init function. The name is
 // its path under gbl, such as "cache.redis". Dependencies use the same names.
 // Boot calls configure only for enabled components. It must validate options
 // without acquiring resources. All configuration finishes before Start runs.
 func Register(name string, configure func(Config) (Component, error), dependencies ...string) {
-	defaultBoot.registry.add(name, definition{configure, slices.Clone(dependencies)})
+	defaultBoot.registry.add(name, definition{configure: configure, dependencies: slices.Clone(dependencies)})
 }
 
 type definition struct {
 	configure    func(Config) (Component, error)
 	dependencies []string
+	open         func(context.Context, Config) (Source, error)
 }
 
 type registry struct {
@@ -52,7 +67,7 @@ func (r *registry) add(name string, d definition) {
 	if r.frozen {
 		panic("boot: component registration after startup")
 	}
-	if !validPath(name) || d.configure == nil {
+	if !validPath(name) || (d.configure == nil && d.open == nil) {
 		panic(fmt.Sprintf("boot: invalid component %q", name))
 	}
 	for _, dep := range d.dependencies {
@@ -140,10 +155,22 @@ func order(entries map[string]definition, enabled map[string]bool) ([]string, er
 // conventions, leaving custom components free to use any module path.
 func importHint(name string) string {
 	switch name {
+	case "cloud.rocketmq":
+		return " (github.com/gblgo/cloud-alibaba/rocketmq)"
+	case "cloud.seata":
+		return " (github.com/gblgo/cloud-alibaba/seata)"
+	case "cloud.sentinel":
+		return " (github.com/gblgo/cloud-alibaba/sentinel)"
+	case "observability.otel", "observability.prometheus":
+		return " (github.com/gblgo/contrib/" + strings.ReplaceAll(name, ".", "/") + ")"
 	case "cloud.nacos.config", "cloud.nacos.discovery":
 		return " (github.com/gblgo/cloud-alibaba/nacos)"
 	case "cache.redis":
 		return " (github.com/gblgo/contrib/cache/redis)"
+	case "datasource":
+		return " (github.com/gblgo/contrib/database)"
+	case "orm.gorm":
+		return " (github.com/gblgo/contrib/orm/gorm)"
 	}
 	return ""
 }

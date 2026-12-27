@@ -10,6 +10,15 @@
 
 # Local audit tests
 *_test.go
+!/requestscope/scope_test.go
+!/clientHeaders_test.go
+!/observation_test.go
+!/boot/source_test.go
+!/lifecycle_registration_test.go
+!/request_benchmark_test.go
+!/lifecycle_edges_test.go
+!/lifecycle_signal_test.go
+!/boot/coordinator_test.go
 
 # Test binary, built with `go test -c`
 *.test

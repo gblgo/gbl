@@ -12,9 +12,11 @@ import (
 	"time"
 )
 
-// Settings contains server overrides only. A nil field preserves the engine
-// default, including when an explicit zero would disable a timeout.
+// Settings contains request hooks and server overrides. Nil server overrides
+// preserve engine defaults, including when a zero would disable a timeout.
 type Settings struct {
+	HTTP              []Hook
+	ClientScope       bool
 	Port              *string
 	CertFile          *string
 	KeyFile           *string

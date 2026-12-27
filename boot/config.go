@@ -84,6 +84,10 @@ func readFile(files fs.FS, name string) (cfg section, err error) {
 			err = errors.Join(err, fmt.Errorf("boot: close %s: %w", name, closeErr))
 		}
 	}()
+	return parse(file, name)
+}
+
+func parse(file io.Reader, name string) (section, error) {
 	decoder := yaml.NewDecoder(file)
 	var doc map[string]yaml.Node
 	if err := decoder.Decode(&doc); err == io.EOF {
@@ -203,6 +207,9 @@ func (s section) switches(entries map[string]definition) (map[string]bool, error
 	enabled := make(map[string]bool)
 	var walk func(section, string, bool) error
 	walk = func(m section, name string, inside bool) error {
+		if name == "business" {
+			inside = true
+		}
 		_, registered := entries[name]
 		if value, exists := m["enabled"]; exists && (registered || !inside) {
 			node, ok := value.(*yaml.Node)

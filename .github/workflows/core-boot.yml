@@ -1,0 +1,45 @@
+name: Core and Boot
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check dependency-free core
+        run: test "$(go list -m all)" = github.com/gblgo/gbl
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: go test -race -count=1 ./...
+      - run: go test -run '^$' -bench 'WebRequest|RunCurrent' -benchmem ./...
+
+  boot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: boot/go.mod
+          cache-dependency-path: boot/go.sum
+      - name: Test the two modules at the same revision
+        run: |
+          go work init . ./boot
+          version=$(awk '$1 == "github.com/gblgo/gbl" {print $2}' boot/go.mod)
+          test -n "$version"
+          go work edit -replace=github.com/gblgo/gbl@"$version"=.
+      - run: go vet ./boot/...
+      - run: go test -count=1 ./boot/...
+      - run: go test -race -count=1 ./boot/...
+      - run: go test -run '^$' -bench LocalConfiguration -benchmem ./boot

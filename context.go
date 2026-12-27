@@ -288,6 +288,9 @@ func (c *Context) Method() string { return methodNames[c.method] }
 // Path returns the normalized request path.
 func (c *Context) Path() string { return c.request.URL.Path }
 
+// RoutePattern returns the compiled route template without parameter values.
+func (c *Context) RoutePattern() string { return c.rh.pattern }
+
 // RequestURI returns the original request target.
 func (c *Context) RequestURI() string { return c.request.RequestURI }
 
@@ -387,6 +390,10 @@ func (c *Context) Body() io.ReadCloser {
 
 // Context returns the request cancellation and deadline context.
 func (c *Context) Context() context.Context { return c.request.Context() }
+
+// WithContext replaces the request context for downstream middleware and
+// handlers. Derive ctx from c.Context() to retain cancellation and tracing.
+func (c *Context) WithContext(ctx context.Context) { c.request = c.request.WithContext(ctx) }
 
 // keysPool recycles map[string]any instances used by Context.Set/Get.
 var keysPool = sync.Pool{
