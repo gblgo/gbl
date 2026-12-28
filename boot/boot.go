@@ -207,6 +207,34 @@ func prepareLogger(ctx context.Context, cfg section, entries map[string]definiti
 	return c, nil
 }
 
+// AssembleWeb orders guards by responsibility, independently of package init
+// order. Only endpoint providers need a snapshot of the CLI route metadata.
+func (b *coordinator) AssembleWeb(snapshot func() []gbl.Route) ([]gbl.HandlerFunc, []gbl.Route, error) {
+	var guards []gbl.HandlerFunc
+	var routes []gbl.Route
+	for _, c := range b.started {
+		if c.Authenticate != nil {
+			guards = append(guards, c.Authenticate)
+		}
+	}
+	for _, c := range b.started {
+		if c.Authorize != nil {
+			guards = append(guards, c.Authorize)
+		}
+		if c.Routes != nil {
+			err := invoke(c.name, "routes", func() error {
+				extra, err := c.Routes(snapshot())
+				routes = append(routes, extra...)
+				return err
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return guards, routes, nil
+}
+
 func (b *coordinator) Ready(ctx context.Context, addr net.Addr) error {
 	for i, c := range b.started {
 		if err := ctx.Err(); err != nil {

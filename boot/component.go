@@ -23,6 +23,12 @@ import (
 // Both cleanup callbacks must tolerate partial success of their counterpart.
 // Check may run concurrently with other checks and must honor cancellation.
 type Component struct {
+	// Authenticate establishes identity before authorization and application handlers.
+	Authenticate gbl.HandlerFunc
+	// Authorize evaluates the matched route after all authentication callbacks.
+	Authorize gbl.HandlerFunc
+	// Routes builds optional endpoints from a private copy of the CLI route table.
+	Routes func([]gbl.Route) ([]gbl.Route, error)
 	// RequestContext lets synchronous library calls on the serving goroutine
 	// inherit request cancellation. It never enables header cloning.
 	RequestContext bool
@@ -165,6 +171,8 @@ func order(entries map[string]definition, enabled map[string]bool) ([]string, er
 // conventions, leaving custom components free to use any module path.
 func importHint(name string) string {
 	switch name {
+	case "security.jwt", "security.casbin", "storage.oss", "storage.minio", "swagger":
+		return " (github.com/gblgo/contrib/" + strings.ReplaceAll(name, ".", "/") + ")"
 	case "logging":
 		return " (github.com/gblgo/contrib/logging/zap)"
 	case "cloud.rocketmq":
