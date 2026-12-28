@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -66,6 +68,43 @@ func (e *engine) prepareLifecycle() {
 		e.clientScope = settings.ClientScope
 	}
 	e.prepareConfig(settings)
+	e.prepareWeb(l.hooks)
+}
+
+// prepareWeb runs before route compilation. The optional interface keeps
+// existing lifecycle implementations and the public registration freeze intact.
+func (e *engine) prepareWeb(hooks lifecycle.Lifecycle) {
+	web, ok := hooks.(interface {
+		AssembleWeb(func() []Route) ([]HandlerFunc, []Route, error)
+	})
+	if !ok {
+		return
+	}
+	guards, extra, err := web.AssembleWeb(func() []Route {
+		routes := make([]Route, 0, len(e.routeMetaSlice))
+		for _, m := range e.routeMetaSlice {
+			routes = append(routes, Route{
+				Method:     methodNames[m.method],
+				Path:       normalizedPath(strings.TrimSpace(m.path)),
+				Handler:    m.fn,
+				ParamNames: slices.Clone(m.paramNames),
+			})
+		}
+		return routes
+	})
+	if err != nil {
+		e.failStartup(err)
+	}
+	if len(guards) > 0 {
+		e.middlewares = slices.Concat(guards, e.middlewares)
+	}
+	for _, route := range extra {
+		method, ok := methodOf(route.Method)
+		if !ok {
+			e.failStartup("gbl: unsupported component route method " + route.Method)
+		}
+		e.registerRoute(method, route.Path, route.Handler, route.ParamNames)
+	}
 }
 
 // A cleanup panic must not skip later phases or mask an earlier startup failure.

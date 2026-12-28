@@ -9,12 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/gblgo/gbl"
 	"github.com/gblgo/gbl/boot/internal/snapshot"
 )
 
@@ -187,7 +187,7 @@ func (r *remoteConfig) watch(in *inputs, bindings *snapshot.Registry, components
 				return
 			}
 			if err != nil {
-				slog.Warn("boot: keeping previous configuration", "error", err)
+				gbl.Warn("boot: keeping previous configuration", "error", err)
 			}
 			if _, ok := errors.AsType[loadFailure](err); ok {
 				// A provider may acknowledge this notification even though the

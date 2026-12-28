@@ -10,13 +10,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"time"
 
+	"github.com/gblgo/gbl"
 	"github.com/gblgo/gbl/boot/internal/snapshot"
 	"github.com/gblgo/gbl/internal/lifecycle"
 )
@@ -59,6 +62,10 @@ type instance struct {
 
 func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) {
 	entries := b.registry.freeze()
+	// Even failed source reads must release buffered diagnostics.
+	if b == &defaultBoot {
+		defer lifecycle.Logging.Publish(nil, nil)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -67,6 +74,10 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 		return nil, err
 	}
 	cfg, err := b.configuration(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	logger, err := prepareLogger(ctx, cfg, entries)
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +97,15 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 		return nil, err
 	}
 	components := make([]instance, 0, len(names))
+	if logger != nil {
+		components = append(components, *logger)
+		settings.ClientScope = logger.RequestContext
+		if logger.HTTP != nil {
+			settings.HTTP = append(settings.HTTP, logger.HTTP)
+		}
+	}
 	for _, name := range names {
-		if entries[name].open != nil {
+		if entries[name].open != nil || entries[name].logger != nil {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -132,6 +150,89 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 	}
 	b.health.start()
 	return settings, nil
+}
+
+// prepareLogger selects a sink independently of import order and dependency sorting.
+// The sink is already live when other components validate their options.
+func prepareLogger(ctx context.Context, cfg section, entries map[string]definition) (*instance, error) {
+	if lifecycle.Logging.Custom() {
+		return nil, nil
+	}
+	var name string
+	for _, key := range slices.Sorted(maps.Keys(entries)) {
+		if entries[key].logger == nil {
+			continue
+		}
+		var enabled bool
+		if err := decode(key+".enabled", cfg.lookup(key+".enabled"), &enabled); err != nil {
+			return nil, err
+		}
+		if enabled {
+			if name != "" {
+				return nil, fmt.Errorf("boot: conflicting loggers %s and %s", name, key)
+			}
+			name = key
+		}
+	}
+	if name == "" {
+		lifecycle.Logging.Publish(nil, nil)
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var sink gbl.Logger
+	c := &instance{name: name}
+	err := invoke(name, "configure", func() error {
+		var err error
+		sink, c.Component, err = entries[name].logger(Config{cfg, name})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sink == nil || (reflect.ValueOf(sink).Kind() == reflect.Pointer && reflect.ValueOf(sink).IsNil()) {
+		return nil, fmt.Errorf("boot: %s supplied a nil logger", name)
+	}
+	if c.Start != nil {
+		if err := invoke(name, "start", func() error { return c.Start(ctx) }); err != nil {
+			if c.Close != nil {
+				err = errors.Join(err, invoke(name, "close", func() error { return c.Close(ctx) }))
+			}
+			return nil, err
+		}
+	}
+	lifecycle.Logging.Publish(sink, c.Close)
+	c.Start, c.Close = nil, nil
+	return c, nil
+}
+
+// AssembleWeb orders guards by responsibility, independently of package init
+// order. Only endpoint providers need a snapshot of the CLI route metadata.
+func (b *coordinator) AssembleWeb(snapshot func() []gbl.Route) ([]gbl.HandlerFunc, []gbl.Route, error) {
+	var guards []gbl.HandlerFunc
+	var routes []gbl.Route
+	for _, c := range b.started {
+		if c.Authenticate != nil {
+			guards = append(guards, c.Authenticate)
+		}
+	}
+	for _, c := range b.started {
+		if c.Authorize != nil {
+			guards = append(guards, c.Authorize)
+		}
+		if c.Routes != nil {
+			err := invoke(c.name, "routes", func() error {
+				extra, err := c.Routes(snapshot())
+				routes = append(routes, extra...)
+				return err
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return guards, routes, nil
 }
 
 func (b *coordinator) Ready(ctx context.Context, addr net.Addr) error {

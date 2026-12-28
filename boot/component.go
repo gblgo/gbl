@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gblgo/gbl"
 	"github.com/gblgo/gbl/internal/lifecycle"
 )
 
@@ -22,6 +23,12 @@ import (
 // Both cleanup callbacks must tolerate partial success of their counterpart.
 // Check may run concurrently with other checks and must honor cancellation.
 type Component struct {
+	// Authenticate establishes identity before authorization and application handlers.
+	Authenticate gbl.HandlerFunc
+	// Authorize evaluates the matched route after all authentication callbacks.
+	Authorize gbl.HandlerFunc
+	// Routes builds optional endpoints from a private copy of the CLI route table.
+	Routes func([]gbl.Route) ([]gbl.Route, error)
 	// RequestContext lets synchronous library calls on the serving goroutine
 	// inherit request cancellation. It never enables header cloning.
 	RequestContext bool
@@ -49,7 +56,16 @@ func Register(name string, configure func(Config) (Component, error), dependenci
 	defaultBoot.registry.add(name, definition{configure: configure, dependencies: slices.Clone(dependencies)})
 }
 
+// RegisterLogger reserves a component for the single application logger.
+// Configure returns the sink and its lifecycle. Start runs after configuration
+// sources load, before ordinary components. The engine owns Close thereafter.
+func RegisterLogger(name string, configure func(Config) (gbl.Logger, Component, error)) {
+	defaultBoot.registry.add(name, definition{logger: configure})
+	lifecycle.Logging.Buffer()
+}
+
 type definition struct {
+	logger       func(Config) (gbl.Logger, Component, error)
 	configure    func(Config) (Component, error)
 	dependencies []string
 	open         func(context.Context, Config) (Source, error)
@@ -67,7 +83,7 @@ func (r *registry) add(name string, d definition) {
 	if r.frozen {
 		panic("boot: component registration after startup")
 	}
-	if !validPath(name) || (d.configure == nil && d.open == nil) {
+	if !validPath(name) || (d.configure == nil && d.open == nil && d.logger == nil) {
 		panic(fmt.Sprintf("boot: invalid component %q", name))
 	}
 	for _, dep := range d.dependencies {
@@ -155,6 +171,10 @@ func order(entries map[string]definition, enabled map[string]bool) ([]string, er
 // conventions, leaving custom components free to use any module path.
 func importHint(name string) string {
 	switch name {
+	case "security.jwt", "security.casbin", "storage.oss", "storage.minio", "swagger":
+		return " (github.com/gblgo/contrib/" + strings.ReplaceAll(name, ".", "/") + ")"
+	case "logging":
+		return " (github.com/gblgo/contrib/logging/zap)"
 	case "cloud.rocketmq":
 		return " (github.com/gblgo/cloud-alibaba/rocketmq)"
 	case "cloud.seata":

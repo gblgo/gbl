@@ -179,6 +179,7 @@ func (e *engine) runWithLifecycle(hooks lifecycle.Lifecycle) {
 	if !claimed {
 		e.failStartup("gbl: Run called twice; the engine serves only once")
 	}
+	defer e.finishLogging()
 	defer e.runState.Store(runStateStopped)
 
 	// Startup failure must also release a Shutdown already waiting for publication.
@@ -337,6 +338,7 @@ func (e *engine) serve(server *http.Server, ln net.Listener) error {
 
 // shutdown is the instance-level counterpart of the package-level Shutdown.
 func (e *engine) shutdown(ctx context.Context) error {
+	defer e.finishLogging()
 	if e.shutdownDone.Load() {
 		return nil
 	}
