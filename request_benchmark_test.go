@@ -32,7 +32,7 @@ func BenchmarkWebRequest(b *testing.B) {
 		route      Route
 	}{
 		{"Static", "/ping", Route{Method: "GET", Path: "/ping", Handler: func() string { return "ok" }}},
-		{"PathID", "/users/42", Route{Method: "GET", Path: "/users/{id}", ParamNames: []string{"id"}, Handler: func(id int) int { return id }}},
+		{"PathId", "/users/42", Route{Method: "GET", Path: "/users/{id}", ParamNames: []string{"id"}, Handler: func(id int) int { return id }}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			e := newEngine()
