@@ -168,7 +168,8 @@ type stdLogger struct {
 // newStdLogger decides tinting once from terminal detection, VT support, TERM=dumb and nonempty NO_COLOR.
 // It runs while the package-level engine is initialized, so both environment
 // variables are read before main starts: setting NO_COLOR or TERM from main has
-// no effect on the default logger, and only SetLogger replaces it.
+// no effect on the default logger. An explicit SetLogger takes precedence
+// over automatic logger selection during Boot preparation.
 func newStdLogger() *stdLogger {
 	raw := os.Stderr
 	return &stdLogger{l: log.New(consoleWriter(raw), "", log.LstdFlags), raw: raw}
@@ -399,6 +400,11 @@ func (e *engine) setLogger(l Logger) {
 	if value.Kind() == reflect.Pointer && value.IsNil() {
 		unlock()
 		e.failStartup(fmt.Errorf("gbl: SetLogger received a typed-nil %T", l))
+		return
+	}
+	if b, ok := e.logger.(*startupLogger); ok {
+		unlock()
+		b.publish(decorateLogger(l), nil)
 		return
 	}
 	e.logger = decorateLogger(l)

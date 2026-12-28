@@ -54,8 +54,8 @@ package audit
 import (
     "context"
     "errors"
-    "log"
 
+    "github.com/gblgo/gbl"
     "github.com/gblgo/gbl/boot"
 )
 
@@ -73,11 +73,11 @@ func configure(cfg boot.Config) (boot.Component, error) {
     }
     return boot.Component{
         Start: func(context.Context) error {
-            log.Printf("opening audit log for %s", options.Label)
+            gbl.Info("Opening audit log", "label", options.Label)
             return nil
         },
         Close: func(context.Context) error {
-            log.Printf("closing audit log for %s", options.Label)
+            gbl.Info("Closing audit log", "label", options.Label)
             return nil
         },
     }, nil
