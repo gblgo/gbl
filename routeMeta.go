@@ -4,7 +4,33 @@
 
 package gbl
 
-import "slices"
+import (
+	"maps"
+	"slices"
+)
+
+// RouteDoc contains optional documentation emitted by the CLI. It has no
+// effect on request binding, authorization, response codes or route dispatch.
+type RouteDoc struct {
+	Summary, Description string
+	Tags                 []string
+	Params, Examples     map[string]string
+	Responses            map[int]string
+	Hidden               bool
+}
+
+// clone isolates the original registration and each component's snapshot.
+func (d *RouteDoc) clone() *RouteDoc {
+	if d == nil {
+		return nil
+	}
+	c := *d
+	c.Tags = slices.Clone(d.Tags)
+	c.Params = maps.Clone(d.Params)
+	c.Examples = maps.Clone(d.Examples)
+	c.Responses = maps.Clone(d.Responses)
+	return &c
+}
 
 // Route carries the handler and parameter metadata emitted by the GBL CLI.
 type Route struct {
@@ -16,6 +42,8 @@ type Route struct {
 	Handler any
 	// ParamNames preserves input slots; unnamed inputs carry an empty name.
 	ParamNames []string
+	// Doc is nil when the route has no documentation annotations.
+	Doc *RouteDoc
 }
 
 // routeMeta retains one generated registration until startup compiles its handler.
@@ -28,6 +56,7 @@ type routeMeta struct {
 	fn any
 	// paramNames is a private copy of the generated source parameter names.
 	paramNames []string
+	doc        *RouteDoc
 }
 
 // RegisterRoutes accepts the CLI-generated route table once before Run; applications use annotations.
@@ -59,14 +88,19 @@ func (e *engine) registerRoutes(routes []Route) {
 			e.failStartup("gbl: unsupported generated route method " + route.Method)
 			return
 		}
-		e.registerRoute(method, route.Path, route.Handler, route.ParamNames)
+		e.registerDocumentedRoute(method, route.Path, route.Handler, route.ParamNames, route.Doc)
 	}
 	unlock()
 }
 
 // registerRoute queues a handler with its generated parameter names.
 func (e *engine) registerRoute(method httpMethod, path string, fn any, names []string) {
+	e.registerDocumentedRoute(method, path, fn, names, nil)
+}
+
+func (e *engine) registerDocumentedRoute(method httpMethod, path string, fn any, names []string, doc *RouteDoc) {
 	e.routeMetaSlice = append(e.routeMetaSlice, &routeMeta{
 		method: method, path: path, fn: fn, paramNames: slices.Clone(names),
+		doc: doc.clone(),
 	})
 }
