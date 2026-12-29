@@ -78,45 +78,22 @@ with `Allow` for ordinary OPTIONS. Another supported method on that path
 returns 405 if unmatched. An unknown path returns 404. Requests containing an
 encoded slash (`%2F`) are rejected with 400.
 
-## Scan scope
+## Automatic discovery
 
-Without `@Scan`, the CLI scans the main package and eligible subpackages
-recursively below the application directory in the same module. No folder name
-or filename suffix is required. Go's active-file selection and build constraints
-apply. Test files do not declare routes; dependencies, nested modules, other main
-packages and packages skipped by Go's recursive package listing are excluded.
-By default, internal packages that the main package cannot import are skipped.
+Run the GBL CLI from the directory containing `func main()`. It scans every
+active source file in that package and recursively discovers importable
+non-main subpackages in the same module. Routes, HTTP clients, request hooks,
+consumers, mappers and transaction functions use the same directory tree.
+No entry annotation, folder name or filename suffix is required.
 
-To limit additional route files, put one `@Scan` directly above `func main()`:
+For example, if the entry point is `cmd/server/main.go`, the CLI includes
+`cmd/server/routes.go` and `cmd/server/orders/store.go`. A sibling directory
+such as `cmd/worker` and a module-level `orders` directory are outside the tree.
 
-```go
-// @Scan("controller", "*Handler.go")
-func main() {
-	gbl.Run()
-}
-```
-
-The entire main package is always scanned. Other packages contribute routes only
-from files matching at least one rule; a file matching several rules is scanned
-once. The example includes descendants of `controller/` and filenames ending in
-`Handler.go` at any depth. The `api/` directory has no special status.
-
-| Rule | Matches |
-| --- | --- |
-| `"controller"` | Active Go files in `controller/` and its descendants |
-| `"hello.go"` | Files named `hello.go` at any depth |
-| `"*Api.go"` | Filenames such as `UserApi.go`, with that exact case |
-| `"api_*.go"` | Filenames starting with `api_` at any depth |
-| `"api/*.go"` | Go files directly inside `api/`, not its descendants |
-| `"internal/**/*Controller.go"` | Matching files in `internal/` and its descendants |
-
-Use one or more double-quoted rules relative to the main package directory,
-with `/` separators on every platform. `*` matches within a path segment;
-`**` must be a whole directory segment and matches zero or more directories.
-Directory and filename matching is case-sensitive even on Windows. Fixed
-directory prefixes must exist with the exact spelling; filename patterns may
-match zero files. Selecting a handler in an internal package that main cannot
-import is an error. Scan rules do not override Go's active-file or package rules.
+Go build tags and platform constraints apply. Test files do not register
+application declarations. The CLI skips other main packages, nested modules,
+dependencies, inaccessible internal packages and directories excluded by
+Go's recursive package listing.
 
 ## Package route prefixes
 
@@ -129,13 +106,9 @@ package main
 
 The greeting then lives at `/v1/hello`. Declare `@Group` above the package
 declaration in **only one active non-test file per package**. It prefixes every
-selected route in that package, including routes in other files. It is only a
-path prefix: there is no `@GroupUse`, group middleware or inheritance into
-subpackages. Each subpackage declares its own prefix independently.
-
-When `@Scan` selects route files in a package, prefix metadata is still read from
-all its active non-test files, even if the file declaring `@Group` is excluded
-from route selection. Build-excluded files do not contribute that metadata.
+route in that package, including routes in other files. Each subpackage
+declares its own prefix independently. Build-excluded files contribute no
+prefix metadata. There is no `@GroupUse` or group middleware.
 Duplicate package declarations of `@Group` are errors, even with equal prefixes.
 
 ## Handler signatures and binding
