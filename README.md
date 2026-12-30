@@ -9,6 +9,12 @@
     <a href="https://gblgo.pages.dev/">Visit the official GBL documentation</a>
 </p>
 
+## Module versions · 模块版本
+
+The core and Boot target `v0.2.0`. Until both tags are published, use the [shared workspace](https://github.com/gblgo/examples/tree/main/microservices#run-from-sibling-checkouts) with the matching CLI. The installation commands below fetch the latest published versions.
+
+核心和 Boot 计划发布 `v0.2.0`，对应标签分别为 `v0.2.0` 和 `boot/v0.2.0`。发布前请使用[本地工作区](https://github.com/gblgo/examples/tree/main/microservices#run-from-sibling-checkouts)和配套 CLI。下方安装命令获取的是已发布版本。
+
 ## Annotation-only quickstart
 
 Use **Go 1.27 or later**. Install the [GBL CLI](https://github.com/gblgo/cli)

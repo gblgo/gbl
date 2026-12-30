@@ -196,6 +196,8 @@ The request, exchange and pooled GBL context expire at completion.
 
 ## Local development
 
+Boot 与核心计划发布 `v0.2.0`。发布前使用下方工作区配置。先发布核心，再核对 Boot 的依赖与校验和，最后发布 `boot/v0.2.0`。
+
 Go tests are kept locally. The test commands below require those files.
 
 Boot requires an explicit core version. For the shared source checkout, verify
@@ -205,12 +207,12 @@ create a development workspace in its root if one does not already exist.
 
 ```sh
 go work init . ./boot
-go work edit -replace=github.com/gblgo/gbl@v0.1.0-rc.1=.
+go work edit -replace=github.com/gblgo/gbl@v0.2.0=.
 go test ./... ./boot/...
 ```
 
 The version-specific mapping stays in the development workspace. It allows
-Go to load the module graph while the core candidate is unpublished. Release
-the core before Boot. Use `boot/vX.Y.Z` tags for this module. Before release,
+Go to load the module graph before the core release. Publish the core tag
+`v0.2.0` before the Boot tag `boot/v0.2.0`. Before publishing Boot,
 test an independent consumer with `GOWORK=off`, a clean cache and a module
 proxy containing the intended versions. Verify the build with `go version -m`.
