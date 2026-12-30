@@ -88,6 +88,7 @@ func (e *engine) prepareWeb(hooks lifecycle.Lifecycle) {
 				Path:       normalizedPath(strings.TrimSpace(m.path)),
 				Handler:    m.fn,
 				ParamNames: slices.Clone(m.paramNames),
+				Doc:        m.doc.clone(),
 			})
 		}
 		return routes
@@ -103,7 +104,7 @@ func (e *engine) prepareWeb(hooks lifecycle.Lifecycle) {
 		if !ok {
 			e.failStartup("gbl: unsupported component route method " + route.Method)
 		}
-		e.registerRoute(method, route.Path, route.Handler, route.ParamNames)
+		e.registerDocumentedRoute(method, route.Path, route.Handler, route.ParamNames, route.Doc)
 	}
 }
 

@@ -196,6 +196,8 @@ The request, exchange and pooled GBL context expire at completion.
 
 ## Local development
 
+Go tests are kept locally. The test commands below require those files.
+
 Boot requires an explicit core version. For the shared source checkout, verify
 that `go env GOWORK` points to the workspace file and run `go test ./...` and
 `go vet ./...` in both modules. For a checkout of only the GBL repository,

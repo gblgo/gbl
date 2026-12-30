@@ -19,27 +19,37 @@ type Logger string
 // SensitiveField keeps live and buffered redaction rules consistent.
 func SensitiveField(key string) bool { return lifecycle.SensitiveField(key) }
 
-// message suppresses messages containing MySQL resource IDs before they reach any output.
-func message(v ...any) string {
+// message suppresses messages containing connection details or branch data before they reach any output.
+func (l Logger) message(v ...any) string {
 	s := fmt.Sprint(v...)
-	// Seata uses MySQL connection strings as resource IDs.
-	if strings.Contains(s, "@tcp(") || strings.Contains(s, "@unix(") {
+	// Driver errors and Seata resource identifiers may include a full DSN.
+	lower := strings.ToLower(s)
+	if l == "seata" && (strings.Contains(lower, "actioncontext") || strings.Contains(lower, "applicationdata") ||
+		strings.Contains(lower, "setting params to stmt:") || strings.Contains(lower, "received message:") || strings.Contains(lower, "statemachine loaded:") ||
+		strings.Contains(lower, "start to execute state[") || strings.Contains(lower, "execute finish. result:")) {
+		return "[REDACTED: transaction branch data]"
+	}
+	if strings.Contains(lower, "@tcp(") || strings.Contains(lower, "@unix(") ||
+		strings.Contains(lower, "postgres://") || strings.Contains(lower, "postgresql://") ||
+		strings.Contains(lower, "password=") || strings.Contains(lower, "password =") {
 		return "[REDACTED: database connection details]"
 	}
 	return s
 }
 
 // Debug tags debug events so adapters can filter them without extending gbl.Logger.
-func (l Logger) Debug(v ...any) { gbl.Info(message(v...), "component", string(l), "sdkLevel", "debug") }
+func (l Logger) Debug(v ...any) {
+	gbl.Info(l.message(v...), "component", string(l), "sdkLevel", "debug")
+}
 
 // Info forwards an informational SDK message with its component name.
-func (l Logger) Info(v ...any) { gbl.Info(message(v...), "component", string(l)) }
+func (l Logger) Info(v ...any) { gbl.Info(l.message(v...), "component", string(l)) }
 
 // Warn forwards a recoverable SDK warning.
-func (l Logger) Warn(v ...any) { gbl.Warn(message(v...), "component", string(l)) }
+func (l Logger) Warn(v ...any) { gbl.Warn(l.message(v...), "component", string(l)) }
 
 // Error reports an SDK failure without changing process control flow.
-func (l Logger) Error(v ...any) { gbl.Error(message(v...), "component", string(l)) }
+func (l Logger) Error(v ...any) { gbl.Error(l.message(v...), "component", string(l)) }
 
 // Infof formats a message for an SDK that uses printf conventions.
 func (l Logger) Infof(format string, v ...any) { l.Info(fmt.Sprintf(format, v...)) }
