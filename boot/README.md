@@ -194,6 +194,13 @@ context, status, duration, response bytes and attempts. The server reports
 automatic writeback and recovered panics. Retain only detached values.
 The request, exchange and pooled GBL context expire at completion.
 
+## RocketMQ configuration
+
+Import `github.com/gblgo/contrib/mq/rocketmq` to register `gbl.mq.rocketmq`.
+Boot `v0.2.0` already supports this component path. The new import hint
+helps diagnose an enabled component with a missing import. The published
+Cloud Alibaba adapter still registers the original `gbl.cloud.rocketmq` path.
+
 ## Local development
 
 Go tests are kept locally. The test commands below require those files.
@@ -210,7 +217,7 @@ go test ./... ./boot/...
 ```
 
 The version-specific mapping stays in the development workspace. It allows
-Go to load the module graph before the core release. Publish the core tag
-`v0.2.0` first. Verify the dependencies and checksums before tagging Boot
-`boot/v0.2.0`. Test an independent consumer with `GOWORK=off`, a clean cache and a module
+Go to load matching local changes to the core and Boot. The core and Boot
+are published as `v0.2.0` and `boot/v0.2.0`. For a new release, test an
+independent consumer with `GOWORK=off`, a clean cache and a module
 proxy containing the intended versions. Verify the build with `go version -m`.

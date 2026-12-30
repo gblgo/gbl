@@ -171,12 +171,12 @@ func order(entries map[string]definition, enabled map[string]bool) ([]string, er
 // conventions, leaving custom components free to use any module path.
 func importHint(name string) string {
 	switch name {
-	case "security.jwt", "security.casbin", "storage.oss", "storage.minio", "swagger":
+	case "security.jwt", "security.casbin", "storage.oss", "storage.minio", "mq.rocketmq", "swagger":
 		return " (github.com/gblgo/contrib/" + strings.ReplaceAll(name, ".", "/") + ")"
 	case "logging":
 		return " (github.com/gblgo/contrib/logging/zap)"
 	case "cloud.rocketmq":
-		return " (github.com/gblgo/cloud-alibaba/rocketmq)"
+		return " (legacy github.com/gblgo/cloud-alibaba/rocketmq). For github.com/gblgo/contrib/mq/rocketmq use gbl.mq.rocketmq"
 	case "cloud.seata":
 		return " (github.com/gblgo/cloud-alibaba/seata)"
 	case "cloud.sentinel":
