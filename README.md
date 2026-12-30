@@ -11,7 +11,7 @@
 
 ## Module versions
 
-The planned tags are `v0.2.0` for the core and `boot/v0.2.0` for Boot. Until both tags are published, use the [shared workspace](https://github.com/gblgo/examples/tree/main/microservices#run-from-sibling-checkouts) with the matching CLI. The installation commands below fetch the latest published versions.
+The core and Boot are available as `v0.2.0` and `boot/v0.2.0`. Use the [shared workspace](https://github.com/gblgo/examples/tree/main/microservices#run-from-sibling-checkouts) to try unreleased adapters with the matching CLI. The installation commands below fetch the latest published versions.
 
 ## Annotation-only quickstart
 
