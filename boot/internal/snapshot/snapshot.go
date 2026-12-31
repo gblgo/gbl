@@ -68,6 +68,8 @@ func Bind[T any](r *Registry, path string, validate func(T) error) func() T {
 	}
 }
 
+// hasReferences reports whether copying a value of type t could share mutable
+// state between readers. Stop at pointers so recursive types terminate.
 func hasReferences(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Map, reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Chan, reflect.Func, reflect.UnsafePointer:
@@ -75,11 +77,13 @@ func hasReferences(t reflect.Type) bool {
 	case reflect.Array:
 		return hasReferences(t.Elem())
 	case reflect.Struct:
-		for i := 0; i < t.NumField(); i++ {
-			if hasReferences(t.Field(i).Type) {
+		for field := range t.Fields() {
+			if hasReferences(field.Type) {
 				return true
 			}
 		}
+	default:
+		// Scalars and immutable strings can be shared across reads.
 	}
 	return false
 }
