@@ -153,10 +153,20 @@ string, decoding fails with 400 before GBL applies the path value.
 - A single business parameter receives the whole JSON value. For `func save(name string)`
   the body is `"gbl"`. For `func save(name string, count int)` use
   `{"name":"gbl","count":2}`. Injected parameters do not change that count.
+  Path arguments do count. For `func save(id int, user User)` at `/users/{id}`,
+  send `{"user":{"name":"Ada"}}`. Put `@BodyKey("user")` above the corresponding
+  HTTP client method to produce this envelope without changing its signature.
 - Exported fields bind without tags. GBL lowercases only the first rune of
   each field name, so `Id` binds to `id` and `UserId` to `userId`. JSON member
   names must match exactly, even in nested structs. GBL ignores unknown names.
   A type implementing `json.Unmarshaler` controls its own decoding.
+  Give shared DTO fields explicit tags such as `` Name string `json:"name"` ``
+  so encoding/json and the default binder agree. If the whole application
+  needs Go's standard field matching, opt into `StandardJSONBinding: true` in
+  your existing `gbl.Config`. This also accepts case-insensitive matches.
+  Query, form, path and outer argument names keep their existing rules.
+- Query, path and form values can bind to `time.Time` using RFC 3339,
+  including a time zone. Invalid timestamps return HTTP 400.
 - A bound value or its pointer can implement `Validate() error`. The first
   non-nil error stops the handler and normally returns its message with 400.
   Keep validation messages safe to display. Nil pointers skip validation.

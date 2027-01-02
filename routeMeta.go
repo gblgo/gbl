@@ -12,11 +12,11 @@ import (
 // RouteDoc contains optional documentation emitted by the CLI. It has no
 // effect on request binding, authorization, response codes or route dispatch.
 type RouteDoc struct {
-	Summary, Description string
-	Tags                 []string
-	Params, Examples     map[string]string
-	Responses            map[int]string
-	Hidden               bool
+	Summary, Description string            // Short and detailed operation descriptions.
+	Tags                 []string          // Documentation groups in declaration order.
+	Params, Examples     map[string]string // Parameter descriptions and examples keyed by the declared name.
+	Responses            map[int]string    // Response descriptions keyed by HTTP status.
+	Hidden               bool              // Exclude this route from documentation only.
 }
 
 // clone isolates the original registration and each component's snapshot.

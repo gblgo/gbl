@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"reflect"
+	"time"
 )
 
 // This file holds binding plans, type classification, and request-key preparation.
@@ -264,21 +265,30 @@ func derefType(t reflect.Type) (reflect.Type, bool) {
 	return t, true
 }
 
+// Text inputs use RFC 3339 for time.Time. Treat it as a leaf in every
+// planning and decoding path, including pointers and repeated query values.
+var textTimeType = reflect.TypeFor[time.Time]()
+
+func textObject(t reflect.Type) bool { return t.Kind() == reflect.Struct && t != textTimeType }
+
 // selfDescribing reports whether reflected fields supply a business argument's binding keys.
 func selfDescribing(t reflect.Type) bool {
 	terminal, ok := derefType(t)
-	return ok && terminal.Kind() == reflect.Struct
+	return ok && textObject(terminal)
 }
 
 // pathValueCapable reports whether one path segment can fill t. A path segment
 // is a single string, so only the kinds setTextValueDepth accepts from one text
-// value qualify: scalars, pointers to scalars and byte slices. Every other shape
+// value qualify, including time.Time, scalars, pointers and byte slices. Every other shape
 // needs several values or a key structure the path cannot supply, and would fail
 // on every matching request.
 func pathValueCapable(t reflect.Type) bool {
 	terminal, ok := derefType(t)
 	if !ok {
 		return false
+	}
+	if terminal == textTimeType {
+		return true
 	}
 	switch terminal.Kind() {
 	case reflect.String, reflect.Bool,
@@ -440,7 +450,7 @@ func buildBindPlan(rt reflect.Type) (bindPlan, error) {
 			if err := validateJSONPointerTypes(t, jsonVisited); err != nil {
 				return plan, err
 			}
-			if terminal.Kind() == reflect.Struct {
+			if textObject(terminal) {
 				plan.structFields[i] = structFieldsOf(terminal)
 			}
 			if t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(validatableType) {
@@ -536,7 +546,7 @@ func appendStructQueryKeys(keys requestKeySet, t reflect.Type, visited map[refle
 		if !ok {
 			continue
 		}
-		if fieldType.Kind() == reflect.Struct {
+		if textObject(fieldType) {
 			appendStructQueryKeys(keys, fieldType, visited)
 		} else {
 			keys[field.name] = struct{}{}
@@ -547,7 +557,7 @@ func appendStructQueryKeys(keys requestKeySet, t reflect.Type, visited map[refle
 // textCapabilityAdvice explains in a startup error why a route without a body
 // cannot fill the type it declares.
 const textCapabilityAdvice = "a route without a body binds only path and query values, so " +
-	"only scalars, pointers to scalars, byte slices, slices or arrays of scalars and structs " +
+	"only scalars (including time.Time), pointers to scalars, byte slices, slices or arrays of scalars and structs " +
 	"of those can be bound; register the handler on POST, PUT or PATCH to bind it from a body"
 
 // textValueCapable reports whether repeated text values can fill t. It mirrors
@@ -629,7 +639,7 @@ func validateStructTextBinding(t reflect.Type, visited map[reflect.Type]bool) er
 		if isFileHeaderType(field.typ) {
 			continue
 		}
-		if terminal, ok := derefType(field.typ); ok && terminal.Kind() == reflect.Struct {
+		if terminal, ok := derefType(field.typ); ok && textObject(terminal) {
 			if err := validateStructTextBinding(terminal, visited); err != nil {
 				return err
 			}
