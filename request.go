@@ -104,41 +104,13 @@ func parseRequestParameters(
 	replayRecordedRequestBody(r)
 
 	var (
-		form      *pooledForm
-		files     filesMap
-		bodyBuf   *bytes.Buffer
-		mediaType string
-		boundary  string
+		form    *pooledForm
+		files   filesMap
+		bodyBuf *bytes.Buffer
 	)
-
-	contentTypeHeader := r.Header.Get(contentType)
-	if contentTypeHeader != empty {
-		// Fast path: a bare application/json or application/x-www-form-urlencoded
-		// has no parameters, so it skips mime parsing. Anything else (charset,
-		// boundary, +json suffix) still goes through ParseMediaType.
-		switch contentTypeHeader {
-		case applicationJson:
-			mediaType = applicationJson
-		case xWwwFormUrlencoded:
-			mediaType = xWwwFormUrlencoded
-		default:
-			if fastBoundary, ok := multipartBoundaryFast(contentTypeHeader); ok {
-				mediaType = multipartFormData
-				boundary = fastBoundary
-				break
-			}
-			var err error
-			var params map[string]string
-			mediaType, params, err = mime.ParseMediaType(contentTypeHeader)
-			if err != nil {
-				return nil, nil, nil, false, &requestClientError{
-					err: fmt.Errorf("invalid Content-Type: %w", err),
-				}
-			}
-			if mediaType == multipartFormData {
-				boundary = params["boundary"]
-			}
-		}
+	mediaType, boundary, err := requestMedia(r.Header.Get(contentType))
+	if err != nil {
+		return nil, nil, nil, false, err
 	}
 
 	jsonMedia := isJSONMediaType(mediaType)
@@ -279,18 +251,45 @@ func readJSONBuffer(reader io.Reader, length, limit int64) (*bytes.Buffer, error
 	return nil, err
 }
 
+// requestMedia avoids MIME parameter parsing for common exact values.
+func requestMedia(header string) (string, string, error) {
+	switch header {
+	case empty, applicationJson, xWwwFormUrlencoded:
+		return header, "", nil
+	}
+	if boundary, ok := multipartBoundaryFast(header); ok {
+		return multipartFormData, boundary, nil
+	}
+	media, params, err := mime.ParseMediaType(header)
+	if err != nil {
+		return "", "", &requestClientError{err: fmt.Errorf("invalid Content-Type: %w", err)}
+	}
+	return media, params["boundary"], nil
+}
+
 // minMultipartStreamSize keeps small uploads on the pooled bulk-read path.
 const minMultipartStreamSize = 64 << 10
 
-// parseMultipartBody streams only when total limits also guarantee file size and memory bounds.
+// Stream bounded uploads directly to ReadForm. Larger aggregate bodies
+// still require preflight because ReadForm silently discards unnamed parts.
 func parseMultipartBody(r *http.Request, boundary string, maxUpload, memory int64) error {
 	body := r.Body
 	if body == nil {
 		body = http.NoBody
 	}
-	if r.ContentLength >= minMultipartStreamSize &&
-		requestBodyLimit() <= min(maxUpload, memory) {
+	if (r.ContentLength >= minMultipartStreamSize || r.ContentLength < 0) && requestBodyLimit() <= maxUpload {
 		return parseMultipartStream(r, body, boundary, memory)
+	}
+	// A known length below the file cap makes a second full body buffer
+	// unnecessary. Keep an independent limit for nonstandard request readers.
+	if r.ContentLength >= minMultipartStreamSize && r.ContentLength <= maxUpload && maxUpload < math.MaxInt64 {
+		limited := io.LimitedReader{R: body, N: maxUpload + 1}
+		err := parseMultipartStream(r, &limited, boundary, memory)
+		if limited.N == 0 {
+			cleanupMultipart(r)
+			return errRequestBodyTooLarge
+		}
+		return err
 	}
 	buf := bodyBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
