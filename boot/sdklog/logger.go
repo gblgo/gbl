@@ -37,9 +37,10 @@ func (l Logger) message(v ...any) string {
 	return s
 }
 
-// Debug tags debug events so adapters can filter them without extending gbl.Logger.
+// Debug forwards Info with a typed component tag. Zap restores the debug
+// level from that tag. Other sinks may display it at info level.
 func (l Logger) Debug(v ...any) {
-	gbl.Info(l.message(v...), "component", string(l), "sdkLevel", "debug")
+	gbl.Info(l.message(v...), "component", l, "sdkLevel", "debug")
 }
 
 // Info forwards an informational SDK message with its component name.
@@ -60,7 +61,7 @@ func (l Logger) Warnf(format string, v ...any) { l.Warn(fmt.Sprintf(format, v...
 // Errorf formats an error before applying the SDK message filter.
 func (l Logger) Errorf(format string, v ...any) { l.Error(fmt.Sprintf(format, v...)) }
 
-// Debugf preserves the debug level of a formatted SDK message.
+// Debugf formats its arguments before applying the same tagging as Debug.
 func (l Logger) Debugf(format string, v ...any) { l.Debug(fmt.Sprintf(format, v...)) }
 
 // Print routes critical diagnostics from the MySQL driver to the error level.
