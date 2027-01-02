@@ -35,13 +35,17 @@ type lifecycleRun struct {
 	// startMu coordinates entry into Ready with startup cancellation.
 	// After cancellation, the readyDone field no longer changes.
 	// Closing the channel signals that Ready has finished and Stopping can begin.
-	readyDone chan struct{}
-	stopping  bool // protected by shutdownMu, including retries
+	readyDone   chan struct{}
+	forced      chan struct{} // unblocks Run after forced transport shutdown
+	forcing     atomic.Bool
+	stopResult  chan error
+	closeResult chan error
+	stopping    bool // protected by shutdownMu, including retries
 }
 
 func newLifecycleRun(hooks lifecycle.Lifecycle) *lifecycleRun {
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &lifecycleRun{hooks: hooks, startup: ctx, cancel: cancel}
+	l := &lifecycleRun{hooks: hooks, startup: ctx, cancel: cancel, forced: make(chan struct{})}
 	l.grace.Store(int64(shutdownGracePeriod))
 	return l
 }
@@ -180,10 +184,20 @@ func (e *engine) serveWithLifecycle(server *http.Server, ln net.Listener) error 
 	l.readyDone = make(chan struct{})
 	e.startMu.Unlock()
 
-	err := callLifecycle("Ready", func() error {
-		return l.hooks.Ready(l.startup, ln.Addr())
-	})
-	close(l.readyDone)
+	var err error
+	go func() {
+		defer close(l.readyDone)
+		err = callLifecycle("Ready", func() error {
+			// Publish the actual listener settings, including explicit SetConfig
+			// overrides. Adapters can still advertise a different public scheme.
+			return l.hooks.Ready(context.WithValue(l.startup, http.ServerContextKey, server), ln.Addr())
+		})
+	}()
+	select {
+	case <-l.readyDone:
+	case <-l.forced:
+		return <-served
+	}
 	if l.startup.Err() == nil {
 		if err != nil {
 			// A failed registration may have partially succeeded. Undo it and
@@ -204,9 +218,25 @@ func (e *engine) cancelStartup() {
 	e.startMu.Unlock()
 }
 
-// closeComponents runs under shutdownMu only after a full or forced drain.
-func (e *engine) closeComponents(ctx context.Context) error {
-	err := e.life.close(ctx)
+// closeComponents runs under shutdownMu after a full or forced drain.
+// A timed-out caller leaves one owner of Close. A retry joins that owner,
+// even if the first caller's context was already canceled.
+func (e *engine) closeComponents(ctx context.Context, force bool) error {
+	l := e.life
+	if l.closeResult == nil {
+		l.closeResult = make(chan error, 1)
+		go func() { l.closeResult <- l.close(ctx) }()
+	}
+	var err error
+	if force {
+		err = <-l.closeResult
+	} else {
+		select {
+		case err = <-l.closeResult:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	e.shutdownDone.Store(true)
 	if err != nil {
 		e.logger.Warn("component cleanup failed", "error", err)
@@ -220,17 +250,33 @@ func (l *lifecycleRun) stopRegistration(ctx context.Context, force bool) error {
 	if l.readyDone == nil || l.stopping {
 		return nil
 	}
-	if force {
-		<-l.readyDone
-	} else {
+	if !force {
 		select {
 		case <-l.readyDone:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	} else {
+		<-l.readyDone
+	}
+	// A timeout leaves exactly one owner of Stopping. A retry waits for
+	// that owner and cannot close resources still used by health probes.
+	if l.stopResult == nil {
+		l.stopResult = make(chan error, 1)
+		go func() { l.stopResult <- callLifecycle("Stopping", func() error { return l.hooks.Stopping(ctx) }) }()
+	}
+	var err error
+	if force {
+		err = <-l.stopResult
+	} else {
+		select {
+		case err = <-l.stopResult:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	l.stopping = true
-	return callLifecycle("Stopping", func() error { return l.hooks.Stopping(ctx) })
+	return err
 }
 
 // watchSignals is installed before potentially blocking component preparation
@@ -282,16 +328,23 @@ func (e *engine) shutdownWithTimeout() {
 	}
 	e.cancelStreams()
 	e.hijacks.closeAll()
-	if e.life != nil {
-		e.shutdownMu <- struct{}{}
-		defer func() { <-e.shutdownMu }()
-		if !e.shutdownDone.Load() {
-			e.cancelStartup()
-			if stopErr := e.life.stopRegistration(ctx, true); stopErr != nil {
-				e.logger.Warn("lifecycle shutdown failed", "error", stopErr)
+	if l := e.life; l != nil && l.forcing.CompareAndSwap(false, true) {
+		e.cancelStartup()
+		// Never race a slow Ready, health check or manual shutdown. Only this
+		// finalizer may outlive the deadline, in order to release resources safely.
+		go func() {
+			// Run may already have returned while component cleanup was
+			// outstanding. The last owner must release the logging sink.
+			defer e.finishLogging()
+			e.shutdownMu <- struct{}{}
+			defer func() { <-e.shutdownMu }()
+			if !e.shutdownDone.Load() {
+				if stopErr := l.stopRegistration(ctx, true); stopErr != nil {
+					e.logger.Warn("lifecycle shutdown failed", "error", stopErr)
+				}
+				_ = e.closeComponents(ctx, true)
 			}
-			// closeComponents already logs cleanup failures.
-			_ = e.closeComponents(ctx)
-		}
+		}()
+		close(l.forced)
 	}
 }

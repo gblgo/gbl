@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,7 +112,15 @@ func (b *startupLogger) emit(write func(Logger, string, ...any), msg string, kv 
 				value := fmt.Sprint(x)
 				size += len(value)
 				if size <= maxBytes {
-					fields = append(fields, strings.Clone(value))
+					var retained any = strings.Clone(value)
+					// The SDK bridge uses a named string for its component.
+					// Preserve that tag across replay without retaining the
+					// caller's backing string or arbitrary objects.
+					if typ := reflect.TypeOf(v); i == 1 && kv[0] == "component" &&
+						typ.Kind() == reflect.String && typ.PkgPath() != "" {
+						retained = reflect.ValueOf(retained).Convert(typ).Interface()
+					}
+					fields = append(fields, retained)
 				}
 			}
 			if size > maxBytes {

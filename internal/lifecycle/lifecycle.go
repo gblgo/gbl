@@ -15,15 +15,15 @@ import (
 // Settings contains request hooks and server overrides. Nil server overrides
 // preserve engine defaults, including when a zero would disable a timeout.
 type Settings struct {
-	HTTP              []Hook
-	ClientScope       bool
-	Port              *string
-	CertFile          *string
-	KeyFile           *string
-	ReadTimeout       *time.Duration
-	ReadHeaderTimeout *time.Duration
-	WriteTimeout      *time.Duration
-	IdleTimeout       *time.Duration
+	HTTP              []Hook         // Observers in startup order.
+	ClientScope       bool           // Bind the live request context for synchronous adapters.
+	Port              *string        // Decimal port. Zero requests an ephemeral port.
+	CertFile          *string        // TLS certificate chain, paired with KeyFile.
+	KeyFile           *string        // TLS private key, paired with CertFile.
+	ReadTimeout       *time.Duration // Maximum time to read the entire request.
+	ReadHeaderTimeout *time.Duration // Header read budget. Zero inherits ReadTimeout.
+	WriteTimeout      *time.Duration // Response budget, renewed per SSE frame.
+	IdleTimeout       *time.Duration // Maximum keep-alive idle time. Zero inherits ReadTimeout.
 	ShutdownTimeout   *time.Duration // signal shutdown and startup rollback
 }
 
