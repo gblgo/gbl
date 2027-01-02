@@ -127,6 +127,13 @@ selection is fixed for the lifetime of the process.
   server configuration. `gbl.shutdown.timeout` controls the core's signal
   and rollback budget. Manual shutdown uses the caller's context.
 
+After the listener starts, a timed-out shutdown can be retried. The retry
+waits for any in-progress `Stopping` or `Close` without invoking it again.
+Forced shutdown closes the listener and allows Run to return. Pending cleanup
+waits for Ready and in-flight checks before releasing resources. Callbacks
+must honor cancellation to finish before process exit. Startup preparation
+and rollback before listener publication also require cooperative callbacks.
+
 ## Typed application settings
 
 Declare readers at package scope with `github.com/gblgo/gbl/boot/config`.
@@ -146,7 +153,8 @@ var quantity = config.Bind("business.quantity", func(n int) error {
 `quantity()` returns the current validated value. Missing fields use Go
 zero values. Use a validator to require nonzero fields. Bind related fields
 as one struct when a read must see one version. Readers return independent
-values. Types with references such as slices or maps are decoded again
+values. Simple slices of strings or ints and string-to-string maps are
+cloned from the validated value. Other mutable structures are decoded again
 on read. Validators must be pure and their errors safe to log.
 
 Adapters use `boot.RegisterSource` to declare an optional document source.
@@ -162,7 +170,13 @@ components or rebind listeners.
 
 Enabled adapters can use `Component.Reload` to validate rule changes.
 Boot checks all component candidates and typed bindings before running
-the returned commits. A failing commit must restore its own previous state.
+the returned commits. An error or panic triggers a reverse pass over
+attempted commits, including the failing one. Boot calls Reload with
+the previous configuration and runs the returned restore function.
+Implementations must tolerate restoration after a partial commit.
+The typed snapshot changes only after success. External components can
+briefly observe different versions. Restore failures are reported together
+with the original error and require operator attention.
 Sentinel uses this mechanism to reload route limits and service breakers.
 
 ## HTTP guards and routes

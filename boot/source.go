@@ -38,9 +38,12 @@ type loadFailure struct{ error }
 func (e loadFailure) Unwrap() error { return e.error }
 
 type remoteConfig struct {
-	src    Source
-	cancel context.CancelFunc
-	done   chan struct{}
+	src     Source
+	initial section
+	// A nil Reload commit leaves that adapter on its previous version.
+	applied map[string]section
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 // Only local files, environment variables and flags can bootstrap a source.
@@ -83,7 +86,8 @@ func (b *coordinator) configuration(ctx context.Context, in *inputs) (section, e
 		return nil, fmt.Errorf("boot: missing source %s", selected)
 	}
 	b.remote = &remoteConfig{src: src}
-	return b.remote.read(ctx, in)
+	b.remote.initial, err = b.remote.read(ctx, in)
+	return b.remote.initial, err
 }
 
 func (r *remoteConfig) read(ctx context.Context, in *inputs) (section, error) {
@@ -142,28 +146,84 @@ func (r *remoteConfig) refresh(ctx context.Context, in *inputs, bindings *snapsh
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var commits []func() error
-		for _, component := range components {
-			if component.Reload == nil {
-				continue
-			}
-			commit, err := component.Reload(Config{root: cfg, name: component.name})
-			if err != nil {
-				return fmt.Errorf("boot: reload %s: %w", component.name, err)
-			}
-			if commit != nil {
-				commits = append(commits, commit)
-			}
-		}
-		return bindings.Publish(Config{root: cfg}.Bind, commits...)
+		return r.publish(cfg, bindings, components)
 	})
 }
 
-func (r *remoteConfig) watch(in *inputs, bindings *snapshot.Registry, components ...instance) {
+// Rebuild the prior candidate only on failure. This preserves the existing
+// Reload contract, including components whose commit captures a prepared SDK rule.
+func (r *remoteConfig) publish(cfg section, bindings *snapshot.Registry, components []instance) error {
+	type change struct {
+		component instance
+		commit    func() error
+	}
+	var changes []change
+	for _, c := range components {
+		if c.Reload == nil {
+			continue
+		}
+		commit, err := c.Reload(Config{root: cfg, name: c.name})
+		if err != nil {
+			return fmt.Errorf("boot: reload %s: %w", c.name, err)
+		}
+		if commit != nil {
+			changes = append(changes, change{c, commit})
+		}
+	}
+	err := bindings.Publish(Config{root: cfg}.Bind, func() error {
+		for i, next := range changes {
+			if err := invoke(next.component.name, "commit", next.commit); err != nil {
+				// The failing commit may also have mutated state before panicking.
+				for j := i; j >= 0; j-- {
+					c := changes[j].component
+					err = errors.Join(err, r.restore(c))
+				}
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		if r.applied == nil {
+			r.applied = make(map[string]section)
+		}
+		for _, ch := range changes {
+			r.applied[ch.component.name] = cfg
+		}
+	}
+	return err
+}
+
+func (r *remoteConfig) restore(c instance) error {
+	return invoke(c.name, "restore", func() error {
+		previous := r.applied[c.name]
+		if previous == nil {
+			previous = r.initial
+		}
+		undo, err := c.Reload(Config{root: previous, name: c.name})
+		if err != nil {
+			return err
+		}
+		if undo == nil {
+			return errors.New("no restore action for previous configuration")
+		}
+		return undo()
+	})
+}
+
+func (r *remoteConfig) watch(in *inputs, bindings *snapshot.Registry, components ...instance) error {
+	// Only publish a stop handle once we can start its matching worker.
+	// Otherwise startup rollback could wait forever if Changes panics.
+	var changes <-chan struct{}
+	if err := invoke("configuration", "watch", func() error {
+		changes = r.src.Changes()
+		return nil
+	}); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.done = make(chan struct{})
-	changes := r.src.Changes()
 	go func() {
 		defer close(r.done)
 		const initial = 250 * time.Millisecond
@@ -187,7 +247,7 @@ func (r *remoteConfig) watch(in *inputs, bindings *snapshot.Registry, components
 				return
 			}
 			if err != nil {
-				gbl.Warn("boot: keeping previous configuration", "error", err)
+				gbl.Warn("boot: configuration refresh failed, previous bindings retained", "error", err)
 			}
 			if _, ok := errors.AsType[loadFailure](err); ok {
 				// A provider may acknowledge this notification even though the
@@ -200,6 +260,7 @@ func (r *remoteConfig) watch(in *inputs, bindings *snapshot.Registry, components
 			}
 		}
 	}()
+	return nil
 }
 
 func (r *remoteConfig) stop() {
