@@ -337,7 +337,17 @@ func (s *sseWriter) startHeartbeat() func() {
 }
 
 // writeHeartbeat sends an SSE comment and flushes it like a business event.
-func (s *sseWriter) writeHeartbeat() error {
+func (s *sseWriter) writeHeartbeat() (err error) {
+	// net/http can only recover ErrAbortHandler on the request goroutine.
+	// A heartbeat runs separately, so end the stream and wake its handler.
+	defer func() {
+		if v := recover(); v != nil {
+			if v != http.ErrAbortHandler {
+				panic(v)
+			}
+			err = s.fail(http.ErrAbortHandler)
+		}
+	}()
 	return s.writeFrame(sseHeartbeat)
 }
 
