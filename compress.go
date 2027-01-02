@@ -71,9 +71,8 @@ const (
 // partial and body-forbidden responses remain under their existing ownership.
 // A successful gzip replacement removes length, digest and range metadata tied
 // to the plaintext bytes (preserving existing Content-Range for 416) and weakens
-// a strong Etag. NoCompression explicitly requests store-only gzip and keeps that
-// behavior. Every response passing through also gains Vary: Accept-Encoding:
-// whether a cached representation fits depends on the client encoding, so
+// a strong Etag. Every response passing through gains Vary: Accept-Encoding.
+// Whether a cached representation fits depends on the client encoding, so
 // caches must key on it.
 //
 // Usage:
