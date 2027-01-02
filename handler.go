@@ -97,10 +97,13 @@ func serverExchange(r *http.Request) *lifecycle.HTTP {
 
 // Run after recovery and automatic response writeback, before recycling rw.
 func (e *engine) endExchange(x *lifecycle.HTTP, rw *pooledResponseWriter) {
-	x.Begin(e.httpHooks)
 	x.Status = rw.status()
 	x.Bytes = rw.size()
-	x.End()
+	// net/http reports a successful Write even when HEAD suppresses the body.
+	if x.Method == http.MethodHead {
+		x.Bytes = 0
+	}
+	x.EndServer(e.httpHooks)
 }
 
 // serveHTTPPipeline performs method checks, routing, body limiting, middleware

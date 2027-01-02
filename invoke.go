@@ -138,28 +138,7 @@ func (c *Context) invokeHandler() {
 			paramsBuf, in = acquireParams(rh.t.NumIn())
 			defer releaseParams(paramsBuf, in)
 		}
-		if rh.plan.queryFields != nil {
-			c.bodyParsed = true
-			in[0], err = c.bindQueryStruct()
-		} else {
-			err = injectedParameters(c, form.urlValues(), files, body, isJSON, in)
-		}
-		if err != nil {
-			// Binding errors are assembled from reflection internals (parameter
-			// names, Go type strings, numeric parsing detail), so only a generic 400 is
-			// returned and the detail stays in the server log.
-			c.logger.Error("request binding failed", "error", err)
-			abort(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
-			return
-		}
-		// Business values that opt into Validatable are checked before the
-		// handler runs. The message is authored by the application developer, so
-		// it is echoed as the 400 body: whoever wrote it owns what it discloses.
-		if vErr := validateBusiness(in, rh.plan.validatableTargets); vErr != nil {
-			c.logger.Error("request validation failed", "error", vErr)
-			abort(http.StatusBadRequest, vErr.Error())
-			return
-		}
+		c.bindHandlerArguments(in, form, files, body, isJSON)
 	}
 
 	if bodyBuf != nil {
@@ -202,6 +181,35 @@ func (c *Context) invokeHandler() {
 		c.stageHandlerResult(out[0])
 	} else {
 		c.handled = true
+	}
+}
+
+// bindHandlerArguments runs before the body buffer is returned to the
+// pool. All cleanup remains owned by invokeHandler, including during abort.
+func (c *Context) bindHandlerArguments(in []reflect.Value, form *pooledForm, files filesMap, body []byte, isJSON bool) {
+	rh := c.rh
+	var err error
+	if rh.plan.queryFields != nil {
+		c.bodyParsed = true
+		in[0], err = c.bindQueryStruct()
+	} else {
+		err = injectedParameters(c, form.urlValues(), files, body, isJSON, in)
+	}
+	if err != nil {
+		// Binding errors are assembled from reflection internals (parameter
+		// names, Go type strings, numeric parsing detail), so only a generic 400 is
+		// returned and the detail stays in the server log.
+		c.logger.Error("request binding failed", "error", err)
+		abort(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
+		return
+	}
+	// Business values that opt into Validatable are checked before the
+	// handler runs. The message is authored by the application developer, so
+	// it is echoed as the 400 body: whoever wrote it owns what it discloses.
+	if vErr := validateBusiness(in, rh.plan.validatableTargets); vErr != nil {
+		c.logger.Error("request validation failed", "error", vErr)
+		abort(http.StatusBadRequest, vErr.Error())
+		return
 	}
 }
 

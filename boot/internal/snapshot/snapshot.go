@@ -7,7 +7,9 @@ package snapshot
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -28,8 +30,8 @@ type Registry struct {
 // Default connects package-level bindings to the Boot coordinator.
 var Default Registry
 
-// Bind captures a typed accessor. Reference-bearing values are decoded from
-// the immutable input on read so callers cannot mutate the active snapshot.
+// Bind captures a typed accessor. Clone simple containers and re-decode
+// other mutable values to isolate the published snapshot from its readers.
 func Bind[T any](r *Registry, path string, validate func(T) error) func() T {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -51,6 +53,16 @@ func Bind[T any](r *Registry, path string, validate func(T) error) func() T {
 		if !copyOnRead {
 			return func() T { return v }, nil
 		}
+		// A shallow clone is complete for these exact, immutable element
+		// types. Never share nested mutable data or bypass a named decoder.
+		switch data := any(v).(type) {
+		case []string:
+			return func() T { return any(slices.Clone(data)).(T) }, nil
+		case []int:
+			return func() T { return any(slices.Clone(data)).(T) }, nil
+		case map[string]string:
+			return func() T { return any(maps.Clone(data)).(T) }, nil
+		}
 		return func() T {
 			var out T
 			if err := decode(path, &out); err != nil {
@@ -68,6 +80,8 @@ func Bind[T any](r *Registry, path string, validate func(T) error) func() T {
 	}
 }
 
+// hasReferences reports whether copying a value of type t could share mutable
+// state between readers. Stop at pointers so recursive types terminate.
 func hasReferences(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Map, reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Chan, reflect.Func, reflect.UnsafePointer:
@@ -75,24 +89,35 @@ func hasReferences(t reflect.Type) bool {
 	case reflect.Array:
 		return hasReferences(t.Elem())
 	case reflect.Struct:
-		for i := 0; i < t.NumField(); i++ {
-			if hasReferences(t.Field(i).Type) {
+		for field := range t.Fields() {
+			if hasReferences(field.Type) {
 				return true
 			}
 		}
+	default:
+		// Scalars and immutable strings can be shared across reads.
 	}
 	return false
 }
 
-// Publish validates every binding before running the component callbacks.
-// Readers keep seeing the previous snapshot until all callbacks succeed.
+// Publish validates all bindings, then runs one coordinated commit.
+// Independent callbacks have no undo information. Boot must combine them
+// with their restore actions before crossing this publication boundary.
 func (r *Registry) Publish(decode Decoder, commits ...func() error) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(commits) > 1 {
+		return fmt.Errorf("boot: group commits with rollback before publication")
+	}
 	r.frozen = true
+	stage := "validator"
+	published := false
 	defer func() {
-		if recover() != nil {
-			err = fmt.Errorf("boot: configuration validator panicked")
+		// A nil panic also returns nil from recover in panicnil=1 mode.
+		// A successful publication must have reached the atomic store.
+		if !published && err == nil {
+			_ = recover()
+			err = fmt.Errorf("boot: configuration %s panicked", stage)
 		}
 	}()
 	next := make(values, len(r.entries))
@@ -103,12 +128,14 @@ func (r *Registry) Publish(decode Decoder, commits ...func() error) (err error) 
 		}
 		next[i] = v
 	}
+	stage = "commit"
 	for _, commit := range commits {
 		if err := commit(); err != nil {
 			return err
 		}
 	}
 	r.current.Store(&next)
+	published = true
 	return nil
 }
 

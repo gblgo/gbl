@@ -2,6 +2,9 @@
 // Use of this source code is governed by a MIT style
 // license that can be found in the LICENSE file.
 
+// Package gbl serves HTTP routes compiled by the GBL CLI. Configure the
+// engine before its single Run call. Explicit SetConfig settings take
+// precedence over Boot. JSON inputs use exact field names by default.
 package gbl
 
 import (
@@ -59,9 +62,7 @@ type engine struct {
 	cfg *Config
 	// nil disables the CORS layer
 	cors *CorsConfig
-	// server and startupListener are published by Run before startup logging;
-	// startupListener keeps the bound listener visible to the Shutdown method
-	// until Run exits.
+	// Published together with startupListener before startup logging.
 	server *http.Server
 	// startupListener lets Shutdown close the bound listener before Serve starts.
 	startupListener net.Listener
@@ -102,7 +103,6 @@ const shutdownGracePeriod = 5 * time.Second
 // runState values. A failed first Run still consumes the single-use claim, while
 // runStateIdle alone allows Shutdown before Run starts without latching.
 const (
-	// runStateIdle permits the first Run and a pre-start Shutdown.
 	runStateIdle uint32 = iota
 	// runStateStarting makes concurrent Run calls fail and lets Shutdown wait.
 	runStateStarting
@@ -215,22 +215,14 @@ func (e *engine) runWithLifecycle(hooks lifecycle.Lifecycle) {
 
 	// Configuration is final before TLS loading, route compilation and bind.
 	cfg := e.cfg
-	var certificate tls.Certificate
-	if cfg.useTLS {
-		var err error
-		certificate, err = tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
-		if err != nil {
-			e.failStartup(err)
-		}
-	}
+	server := e.configuredServer(cfg)
 
 	// Build the routing trees from everything registered so far.
 	e.generateRoute()
 
 	// Listen outside startMu: callers may hold that publication lock while
 	// waiting for the listener to become observable.
-	addr := colon + cfg.Port
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", server.Addr)
 	if err != nil {
 		e.failStartup(err)
 	}
@@ -241,20 +233,7 @@ func (e *engine) runWithLifecycle(hooks lifecycle.Lifecycle) {
 		_ = ln.Close()
 	}()
 
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           e.buildHandler(),
-		ReadTimeout:       cfg.ReadTimeout,
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		WriteTimeout:      cfg.WriteTimeout,
-		IdleTimeout:       cfg.IdleTimeout,
-		// net/http would answer OPTIONS * with an empty 200; the engine answers it
-		// with 204 and an Allow header listing every supported method.
-		DisableGeneralOptionsHandler: true,
-	}
-	if cfg.useTLS {
-		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{certificate}}
-	}
+	server.Handler = e.buildHandler()
 
 	if stopWatcher == nil {
 		stopWatcher = e.watchSignals()
@@ -310,8 +289,15 @@ func (e *engine) runWithLifecycle(hooks lifecycle.Lifecycle) {
 		if e.life != nil && !e.shutdownStarted.Load() {
 			e.shutdownWithTimeout()
 		}
-		e.shutdownMu <- struct{}{}
-		<-e.shutdownMu
+		var forced <-chan struct{}
+		if e.life != nil {
+			forced = e.life.forced
+		}
+		select {
+		case e.shutdownMu <- struct{}{}:
+			<-e.shutdownMu
+		case <-forced:
+		}
 	}
 
 	// ErrServerClosed is the expected result of a graceful shutdown, not a
@@ -327,6 +313,33 @@ func (e *engine) runWithLifecycle(hooks lifecycle.Lifecycle) {
 		}
 		e.failStartup(serveErr)
 	}
+}
+
+// Load TLS material before binding a port. Handler assembly follows route
+// compilation and listener acquisition, as required by startup rollback.
+func (e *engine) configuredServer(cfg *Config) *http.Server {
+	var certificate tls.Certificate
+	if cfg.useTLS {
+		var err error
+		certificate, err = tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			e.failStartup(err)
+		}
+	}
+	server := &http.Server{
+		Addr:              colon + cfg.Port,
+		ReadTimeout:       cfg.ReadTimeout,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+		// net/http would answer OPTIONS * with an empty 200; the engine answers it
+		// with 204 and an Allow header listing every supported method.
+		DisableGeneralOptionsHandler: true,
+	}
+	if cfg.useTLS {
+		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	}
+	return server
 }
 
 func (e *engine) serve(server *http.Server, ln net.Listener) error {
@@ -427,7 +440,7 @@ func (e *engine) drainServer(ctx context.Context, server *http.Server, listener 
 	}
 	e.hijacks.closeAll()
 	if e.life != nil {
-		return errors.Join(stopErr, e.closeComponents(ctx))
+		return errors.Join(stopErr, e.closeComponents(ctx, false))
 	}
 	e.shutdownDone.Store(true)
 	return nil

@@ -102,7 +102,7 @@ func compileJSONPathFields(t reflect.Type, slots map[string]int,
 		if !ok {
 			continue
 		}
-		if child.Kind() == reflect.Struct {
+		if textObject(child) {
 			// A plan records branch-local back-edges, never type-wide reachability.
 			if active.contains(child) || hasCustomJSONDecoder(child) {
 				continue
@@ -165,7 +165,7 @@ func validateStructPathBinding(t reflect.Type, pathNames map[string]struct{},
 		if isFileHeaderType(field.typ) {
 			continue
 		}
-		if terminal, ok := derefType(field.typ); ok && terminal.Kind() == reflect.Struct {
+		if terminal, ok := derefType(field.typ); ok && textObject(terminal) {
 			if err := validateStructPathBinding(terminal, pathNames, visited); err != nil {
 				return err
 			}

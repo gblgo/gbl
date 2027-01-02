@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"time"
 )
 
 // This file holds form/query sources, reflection form binding, uploaded
@@ -180,7 +181,7 @@ func hasStructLeafSourceFields(t reflect.Type, src *nameSources,
 		if !ok {
 			continue
 		}
-		if fieldType.Kind() == reflect.Struct {
+		if textObject(fieldType) {
 			present, err := hasStructLeafSourceFields(fieldType, src, state)
 			if err != nil || present {
 				return present, err
@@ -244,7 +245,7 @@ func bindFormParameterInto(dst reflect.Value, name string, src *nameSources, dep
 		return bindFormParameterInto(dst.Elem(), name, src, depth+1, state)
 	}
 
-	if t.Kind() == reflect.Struct {
+	if textObject(t) {
 		return bindStructFieldsInto(dst, structFieldsOf(t), src, state)
 	}
 
@@ -337,7 +338,7 @@ func bindStructFieldsInto(result reflect.Value, fields []structField, src *nameS
 			return err
 		}
 		terminal, ok := derefType(field.typ)
-		pathLeaf := !ok || terminal.Kind() != reflect.Struct
+		pathLeaf := !ok || !textObject(terminal)
 		if pathValue, ok := src.pathGet(field.name); ok && pathLeaf && !isFileHeaderType(dst.Type()) {
 			if err := setTextValue(dst, []string{pathValue}); err != nil {
 				return fmt.Errorf("path field %q: %w", field.name, err)
@@ -440,6 +441,9 @@ func setTextValueDepth(dst reflect.Value, values []string, depth int) error {
 	}
 
 	value := values[0]
+	if dst.Type() == textTimeType {
+		return dst.Addr().Interface().(*time.Time).UnmarshalText([]byte(value))
+	}
 	switch dst.Kind() {
 	case reflect.String:
 		dst.SetString(value)

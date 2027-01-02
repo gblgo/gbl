@@ -486,7 +486,11 @@ func (ch *corsHandler) handlePreflight(w http.ResponseWriter, r *http.Request) {
 // Access-Control-Allow-Origin header is retained (the origin is allowed, only
 // the specific headers are not).
 func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	origin := strings.TrimSpace(r.Header.Get(headerOrigin))
+	origins := r.Header.Values(headerOrigin)
+	var origin string
+	if len(origins) == 1 {
+		origin = strings.TrimSpace(origins[0])
+	}
 	header := w.Header()
 	varyFields := ch.originVary
 
@@ -495,16 +499,24 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	preflight := isPreflightRequest(r)
 	if preflight {
 		varyFields = ch.preflightVary
-		if len(ch.engine.httpHooks) != 0 && origin != empty {
+		if len(ch.engine.httpHooks) != 0 && len(origins) != 0 {
 			x := serverExchange(r)
 			x.Route = "<preflight>"
-			x.Begin(ch.engine.httpHooks)
 			rw := responseWriterPool.Get().(*pooledResponseWriter)
 			rw.w = w
 			w = rw
 			defer rw.recycle()
 			defer ch.engine.endExchange(x, rw)
 			defer rw.writeHeader()
+			began := false
+			defer func() {
+				if v := recover(); v != nil || !began {
+					x.Panicked = true
+					ch.engine.catchRuntimePanic(rw, v)
+				}
+			}()
+			x.Begin(ch.engine.httpHooks)
+			began = true
 		}
 	}
 	// Both vary sets are non-empty, so every request borrows a policy writer that
@@ -518,16 +530,17 @@ func (ch *corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = corsWriter
 
 	// Without Origin there is no CORS permission request to evaluate.
-	if origin == empty {
+	if len(origins) == 0 {
 		ch.engine.serveHTTP(w, r)
 		return
 	}
 
-	// Match Origin
+	// Header.Get returns only the first line. A repeated or comma-joined
+	// Origin is ambiguous even under a wildcard policy.
 	allowOrigin, allowed := ch.matchOrigin(origin)
 
 	// Not allowed origin
-	if !allowed {
+	if len(origins) != 1 || !validCORSOrigin(origin) || !allowed {
 		corsWriter.clearPolicy = true
 		if preflight {
 			http.Error(w, corsOriginNotAllowed, http.StatusForbidden)

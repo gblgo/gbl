@@ -146,7 +146,9 @@ func (b *coordinator) Prepare(ctx context.Context) (*lifecycle.Settings, error) 
 		clientHooks.Store(&settings.HTTP)
 	}
 	if b.remote != nil {
-		b.remote.watch(in, &snapshot.Default, components...)
+		if err := b.remote.watch(in, &snapshot.Default, components...); err != nil {
+			return nil, err
+		}
 	}
 	b.health.start()
 	return settings, nil

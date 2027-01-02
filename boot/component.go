@@ -37,12 +37,15 @@ type Component struct {
 	HTTP func(*HTTP) func()
 	// Reload validates dynamic settings without mutating live state. The
 	// returned commit runs only after all validators accept this version.
+	// On failure Boot calls Reload with the previous configuration in reverse
+	// commit order. Commits must support restoring that version. A nil
+	// commit preserves the last configuration actually applied to this adapter.
 	Reload   func(Config) (func() error, error)
-	Start    func(context.Context) error
-	Ready    func(context.Context, net.Addr) error
-	Stopping func(context.Context) error
-	Close    func(context.Context) error
-	Check    func(context.Context) error
+	Start    func(context.Context) error           // Acquire resources in dependency order. Honor startup cancellation.
+	Ready    func(context.Context, net.Addr) error // Publish the actual listener address after HTTP starts accepting requests.
+	Stopping func(context.Context) error           // Withdraw registration before draining requests. May follow a partial Ready.
+	Close    func(context.Context) error           // Release resources in reverse order, even after a partial Start.
+	Check    func(context.Context) error           // Check readiness concurrently and stop promptly on cancellation.
 }
 
 // HTTP is valid until the component's completion callback returns.
@@ -175,6 +178,8 @@ func importHint(name string) string {
 		return " (github.com/gblgo/contrib/" + strings.ReplaceAll(name, ".", "/") + ")"
 	case "logging":
 		return " (github.com/gblgo/contrib/logging/zap)"
+	case "cloud.client":
+		return " (github.com/gblgo/cloud/client)"
 	case "cloud.rocketmq":
 		return " (legacy github.com/gblgo/cloud-alibaba/rocketmq). For github.com/gblgo/contrib/mq/rocketmq use gbl.mq.rocketmq"
 	case "cloud.seata":

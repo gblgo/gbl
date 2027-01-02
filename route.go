@@ -301,7 +301,9 @@ func (e *engine) compileRouteBinding(
 	if method.isBodyMethod() {
 		handler.plan.jsonPlans = make([]jsonArgumentPlan, len(plan.types))
 		for _, i := range plan.businessIndexes {
-			handler.plan.jsonPlans[i] = planJSONArgument(plan.types[i])
+			if !e.cfg.StandardJSONBinding {
+				handler.plan.jsonPlans[i] = planJSONArgument(plan.types[i])
+			}
 		}
 		handler.jsonPaths = prepareJSONPathPlans(&handler.plan, segmentMetas)
 	} else {

@@ -16,8 +16,8 @@ import (
 // Snapshot contains only data that may outlive the request. Trace must be
 // detached from the server's context and its cancellation tree.
 type Snapshot struct {
-	Headers http.Header
-	Trace   context.Context
+	Headers http.Header     // Shared read-only snapshot. Clone the map and values before editing.
+	Trace   context.Context // Detached trace parent without the live request deadline.
 }
 
 type binding struct {

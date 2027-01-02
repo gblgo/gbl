@@ -35,6 +35,10 @@ type Config struct {
 	WriteTimeout time.Duration
 	// maximum wait for the next keep-alive request; zero inherits ReadTimeout
 	IdleTimeout time.Duration
+	// StandardJSONBinding opts into encoding/json field matching on input,
+	// including case-insensitive matches. The default uses exact GBL keys.
+	// Path precedence and multi-argument body envelopes are unchanged.
+	StandardJSONBinding bool
 	// derived: true when both CertFile and KeyFile are set
 	useTLS bool
 }
